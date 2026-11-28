@@ -3,6 +3,7 @@ import json
 from typing import Any
 from unittest.mock import patch
 
+import aiohttp
 import pytest
 
 from kon.config import Config, reset_config, set_config
@@ -132,7 +133,7 @@ async def test_get_valid_openai_token_returns_access_from_valid_credentials(monk
 
 
 @pytest.mark.asyncio
-async def test_refresh_session_keeps_certificate_verification(tmp_path, monkeypatch):
+async def test_refresh_session_wires_shared_tls_connector(tmp_path, monkeypatch):
     monkeypatch.setattr(
         openai_oauth, "get_openai_auth_path", lambda: tmp_path / "openai_auth.json"
     )
@@ -146,16 +147,27 @@ async def test_refresh_session_keeps_certificate_verification(tmp_path, monkeypa
                     "expires_in": 3600,
                 }
             )
-        ],
+        ]
+        * 3,
         connectors,
     )
     monkeypatch.setattr(openai_oauth.aiohttp, "ClientSession", session_cls)
     creds = OpenAICredentials(refresh="old-refresh", access="old", expires=0, account_id="old")
 
-    set_config(Config({"llm": {"tls": {"insecure_skip_verify": True}}}))
     try:
+        set_config(Config({}))
+        await openai_oauth.refresh_openai_token(creds)
+        assert connectors[-1] is None
+
+        set_config(Config({"llm": {"tls": {"insecure_skip_verify": True}}}))
         refreshed = await openai_oauth.refresh_openai_token(creds)
         assert refreshed.refresh == "new-refresh"
         assert connectors[-1] is None
+
+        set_config(Config({"llm": {"tls": {"system_certs": True}}}))
+        await openai_oauth.refresh_openai_token(creds)
+        connector = connectors[-1]
+        assert isinstance(connector, aiohttp.TCPConnector)
+        assert type(connector._ssl).__module__.startswith("truststore")
     finally:
         reset_config()
