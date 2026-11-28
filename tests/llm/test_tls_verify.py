@@ -1,7 +1,11 @@
 import asyncio
+import ssl
+from typing import cast
 
 import httpx
 import pytest
+import truststore
+from pydantic import ValidationError
 
 from kon.config import Config, reset_config, set_config
 from kon.llm.base import make_http_client
@@ -13,9 +17,19 @@ def _restore_config():
     reset_config()
 
 
-def test_default_insecure_skip_verify_is_false():
+def _pool_ssl_context(client: httpx.AsyncClient) -> ssl.SSLContext:
+    transport = cast(httpx.AsyncHTTPTransport, client._transport)
+    context = transport._pool._ssl_context
+    assert context is not None
+    return context
+
+
+def test_default_tls_options_preserve_default_trust():
     set_config(Config({}))
 
+    tls = Config({}).llm.tls
+    assert tls.insecure_skip_verify is False
+    assert tls.system_certs is False
     assert make_http_client() is None
 
 
@@ -25,6 +39,7 @@ def test_make_http_client_skips_verify_when_enabled():
     client = make_http_client()
     try:
         assert client is not None
+        assert _pool_ssl_context(client).verify_mode == ssl.CERT_NONE
     finally:
         if client is not None:
             asyncio.run(client.aclose())
@@ -42,3 +57,33 @@ def test_make_http_client_honors_request_timeout():
     finally:
         if client is not None:
             asyncio.run(client.aclose())
+
+
+def test_make_http_client_uses_truststore_when_system_certs_enabled(monkeypatch):
+    calls: list[int] = []
+    contexts: list[ssl.SSLContext] = []
+
+    def fake_ssl_context(protocol: int) -> ssl.SSLContext:
+        calls.append(protocol)
+        context = ssl.create_default_context()
+        contexts.append(context)
+        return context
+
+    monkeypatch.setattr(truststore, "SSLContext", fake_ssl_context)
+    set_config(Config({"llm": {"tls": {"system_certs": True}, "request_timeout_seconds": 4321}}))
+
+    client = make_http_client()
+    try:
+        assert calls == [ssl.PROTOCOL_TLS_CLIENT]
+        assert client is not None
+        assert client.timeout == httpx.Timeout(4321)
+        assert _pool_ssl_context(client) is contexts[0]
+        assert _pool_ssl_context(client).verify_mode == ssl.CERT_REQUIRED
+    finally:
+        if client is not None:
+            asyncio.run(client.aclose())
+
+
+def test_conflicting_tls_options_are_rejected():
+    with pytest.raises(ValidationError, match="cannot both be true"):
+        Config({"llm": {"tls": {"system_certs": True, "insecure_skip_verify": True}}})

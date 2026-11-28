@@ -1,4 +1,5 @@
 import os
+import ssl
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -7,6 +8,7 @@ from typing import Literal
 from urllib.parse import urlparse
 
 import httpx
+import truststore
 
 from kon import config as kon_config
 
@@ -63,12 +65,18 @@ def is_local_base_url(base_url: str | None) -> bool:
 
 
 def make_http_client() -> httpx.AsyncClient | None:
-    # Returns None when verify is required so the SDK uses its own default client.
-    if not kon_config.llm.tls.insecure_skip_verify:
-        return None
-    return httpx.AsyncClient(
-        verify=False, timeout=httpx.Timeout(kon_config.llm.request_timeout_seconds)
-    )
+    # Returns None when default verification is used so the SDK builds its own client.
+    tls = kon_config.llm.tls
+    if tls.insecure_skip_verify:
+        return httpx.AsyncClient(
+            verify=False, timeout=httpx.Timeout(kon_config.llm.request_timeout_seconds)
+        )
+    if tls.system_certs:
+        ssl_context = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        return httpx.AsyncClient(
+            verify=ssl_context, timeout=httpx.Timeout(kon_config.llm.request_timeout_seconds)
+        )
+    return None
 
 
 def resolve_api_key(

@@ -11,7 +11,7 @@ from importlib import resources
 from pathlib import Path
 from typing import Any, Literal, get_args
 
-from pydantic import BaseModel, Field, ValidationError, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
 from .themes import ColorsConfig, get_theme, get_theme_ids
 
@@ -90,6 +90,16 @@ class AuthConfig(BaseModel):
 
 class TLSConfig(BaseModel):
     insecure_skip_verify: bool = False
+    system_certs: bool = False
+
+    @model_validator(mode="after")
+    def _reject_conflicting_trust_options(self) -> "TLSConfig":
+        if self.insecure_skip_verify and self.system_certs:
+            raise ValueError(
+                "llm.tls.system_certs and llm.tls.insecure_skip_verify "
+                "cannot both be true; pick one trust strategy"
+            )
+        return self
 
 
 class LLMConfig(BaseModel):
