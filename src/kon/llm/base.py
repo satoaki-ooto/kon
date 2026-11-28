@@ -1,16 +1,21 @@
 import os
+import ssl
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from ipaddress import ip_address
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 from urllib.parse import urlparse
 
 import httpx
+import truststore
 
 from kon import config as kon_config
 
 from ..core.types import Message, StreamPart, ToolDefinition, Usage
+
+if TYPE_CHECKING:
+    import aiohttp
 
 DEFAULT_THINKING_LEVELS: list[str] = [
     "none",
@@ -62,13 +67,53 @@ def is_local_base_url(base_url: str | None) -> bool:
     return addr.is_loopback or addr.is_private or addr.is_link_local
 
 
+def resolve_tls_setting() -> ssl.SSLContext | bool | None:
+    # None means "keep the caller's default trust": SDK callers build their own
+    # client, aiohttp treats None as its default, and httpx callers must not
+    # pass verify=None.
+    tls = kon_config.llm.tls
+    if tls.insecure_skip_verify:
+        return False
+    if tls.system_certs:
+        return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    return None
+
+
+def llm_timeout() -> httpx.Timeout:
+    # One timeout policy for every SDK constructor and custom client: use the
+    # configured request timeout for httpx's read/write/pool timeouts, while
+    # connect keeps the SDK default 5s (capped by the configured value when it
+    # is smaller). These are per-operation limits, not an end-to-end deadline;
+    # streaming responses may run longer while data continues to arrive.
+    timeout_seconds = kon_config.llm.request_timeout_seconds
+    return httpx.Timeout(timeout_seconds, connect=min(5.0, timeout_seconds))
+
+
 def make_http_client() -> httpx.AsyncClient | None:
-    # Returns None when verify is required so the SDK uses its own default client.
-    if not kon_config.llm.tls.insecure_skip_verify:
+    verify = resolve_tls_setting()
+    if verify is None:
+        # Returns None when default verification is used so the SDK builds its own client.
         return None
+    # Match the SDK default clients (openai/anthropic _constants) so enabling a
+    # custom client does not change connection behavior.
     return httpx.AsyncClient(
-        verify=False, timeout=httpx.Timeout(kon_config.llm.request_timeout_seconds)
+        verify=verify,
+        timeout=llm_timeout(),
+        limits=httpx.Limits(max_connections=1000, max_keepalive_connections=100),
+        follow_redirects=True,
     )
+
+
+def make_aiohttp_connector(*, allow_insecure: bool = True) -> "aiohttp.TCPConnector | None":
+    # OAuth endpoints are public and credential-bearing, so callers pass
+    # allow_insecure=False to keep certificate verification on there even
+    # when insecure_skip_verify targets a local LLM endpoint.
+    import aiohttp
+
+    setting = resolve_tls_setting()
+    if setting is None or (setting is False and not allow_insecure):
+        return None
+    return aiohttp.TCPConnector(ssl=setting)
 
 
 def resolve_api_key(

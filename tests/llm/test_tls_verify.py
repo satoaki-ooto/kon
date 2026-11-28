@@ -1,10 +1,14 @@
 import asyncio
+import ssl
+from typing import cast
 
 import httpx
 import pytest
+import truststore
+from pydantic import ValidationError
 
 from kon.config import Config, reset_config, set_config
-from kon.llm.base import make_http_client
+from kon.llm.base import make_http_client, resolve_tls_setting
 
 
 @pytest.fixture(autouse=True)
@@ -13,9 +17,19 @@ def _restore_config():
     reset_config()
 
 
-def test_default_insecure_skip_verify_is_false():
+def _pool_ssl_context(client: httpx.AsyncClient) -> ssl.SSLContext:
+    transport = cast(httpx.AsyncHTTPTransport, client._transport)
+    context = transport._pool._ssl_context
+    assert context is not None
+    return context
+
+
+def test_default_tls_options_preserve_default_trust():
     set_config(Config({}))
 
+    tls = Config({}).llm.tls
+    assert tls.insecure_skip_verify is False
+    assert tls.system_certs is False
     assert make_http_client() is None
 
 
@@ -25,6 +39,8 @@ def test_make_http_client_skips_verify_when_enabled():
     client = make_http_client()
     try:
         assert client is not None
+        assert client.follow_redirects is True
+        assert _pool_ssl_context(client).verify_mode == ssl.CERT_NONE
     finally:
         if client is not None:
             asyncio.run(client.aclose())
@@ -38,7 +54,77 @@ def test_make_http_client_honors_request_timeout():
     client = make_http_client()
     try:
         assert client is not None
-        assert client.timeout == httpx.Timeout(1234)
+        assert client.timeout == httpx.Timeout(1234, connect=5.0)
     finally:
         if client is not None:
             asyncio.run(client.aclose())
+
+
+def test_make_http_client_connect_timeout_capped_by_configured_value():
+    set_config(
+        Config({"llm": {"tls": {"insecure_skip_verify": True}, "request_timeout_seconds": 2}})
+    )
+
+    client = make_http_client()
+    try:
+        assert client is not None
+        assert client.timeout == httpx.Timeout(2, connect=2.0)
+    finally:
+        if client is not None:
+            asyncio.run(client.aclose())
+
+
+def test_make_http_client_uses_truststore_when_system_certs_enabled(monkeypatch):
+    calls: list[int] = []
+    contexts: list[ssl.SSLContext] = []
+
+    def fake_ssl_context(protocol: int) -> ssl.SSLContext:
+        calls.append(protocol)
+        context = ssl.create_default_context()
+        contexts.append(context)
+        return context
+
+    monkeypatch.setattr(truststore, "SSLContext", fake_ssl_context)
+    set_config(Config({"llm": {"tls": {"system_certs": True}, "request_timeout_seconds": 4321}}))
+
+    client = make_http_client()
+    try:
+        assert calls == [ssl.PROTOCOL_TLS_CLIENT]
+        assert client is not None
+        assert client.timeout == httpx.Timeout(4321, connect=5.0)
+        assert client.follow_redirects is True
+        assert _pool_ssl_context(client) is contexts[0]
+        assert _pool_ssl_context(client).verify_mode == ssl.CERT_REQUIRED
+    finally:
+        if client is not None:
+            asyncio.run(client.aclose())
+
+
+def test_make_http_client_wires_real_truststore_context():
+    set_config(Config({"llm": {"tls": {"system_certs": True}}}))
+
+    client = make_http_client()
+    try:
+        assert client is not None
+        context = _pool_ssl_context(client)
+        assert type(context).__module__.startswith("truststore")
+        assert context.verify_mode == ssl.CERT_REQUIRED
+    finally:
+        if client is not None:
+            asyncio.run(client.aclose())
+
+
+def test_resolve_tls_setting_by_mode():
+    set_config(Config({}))
+    assert resolve_tls_setting() is None
+
+    set_config(Config({"llm": {"tls": {"insecure_skip_verify": True}}}))
+    assert resolve_tls_setting() is False
+
+    set_config(Config({"llm": {"tls": {"system_certs": True}}}))
+    assert isinstance(resolve_tls_setting(), ssl.SSLContext)
+
+
+def test_conflicting_tls_options_are_rejected():
+    with pytest.raises(ValidationError, match="cannot both be true"):
+        Config({"llm": {"tls": {"system_certs": True, "insecure_skip_verify": True}}})

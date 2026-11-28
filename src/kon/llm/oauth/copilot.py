@@ -15,6 +15,9 @@ from typing import Any
 import aiohttp
 
 from kon import get_config_dir
+from kon.config import atomic_write_text
+
+from ..base import make_aiohttp_connector
 
 # GitHub OAuth client ID (same as VS Code Copilot extension)
 _CLIENT_ID = b64decode("SXYxLmI1MDdhMDhjODdlY2ZlOTg=").decode()
@@ -78,8 +81,7 @@ def save_credentials(creds: CopilotCredentials) -> None:
     if creds.enterprise_domain:
         data["enterprise_domain"] = creds.enterprise_domain
 
-    path.write_text(json.dumps(data, indent=2))
-    path.chmod(0o600)
+    atomic_write_text(path, json.dumps(data, indent=2))
 
 
 def clear_credentials() -> None:
@@ -125,7 +127,7 @@ async def start_device_flow(domain: str = "github.com") -> DeviceCodeResponse:
     urls = _get_urls(domain)
 
     async with (
-        aiohttp.ClientSession() as session,
+        aiohttp.ClientSession(connector=make_aiohttp_connector(allow_insecure=False)) as session,
         session.post(
             urls["device_code"],
             headers={
@@ -167,7 +169,9 @@ async def poll_for_github_token(
     deadline = time.time() + expires_in
     poll_interval = max(1, interval)
 
-    async with aiohttp.ClientSession() as session:
+    async with aiohttp.ClientSession(
+        connector=make_aiohttp_connector(allow_insecure=False)
+    ) as session:
         while time.time() < deadline:
             if on_poll:
                 on_poll()
@@ -217,7 +221,7 @@ async def exchange_for_copilot_token(
     urls = _get_urls(domain)
 
     async with (
-        aiohttp.ClientSession() as session,
+        aiohttp.ClientSession(connector=make_aiohttp_connector(allow_insecure=False)) as session,
         session.get(
             urls["copilot_token"],
             headers={
@@ -287,7 +291,9 @@ async def _enable_copilot_model(
 
     try:
         async with (
-            aiohttp.ClientSession() as session,
+            aiohttp.ClientSession(
+                connector=make_aiohttp_connector(allow_insecure=False)
+            ) as session,
             session.post(
                 url,
                 headers={

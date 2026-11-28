@@ -4,7 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
-- No changes yet.
+### Added
+
+- Added opt-in `llm.tls.system_certs` to build LLM HTTP clients on the operating system certificate store for enterprise networks with TLS inspection; mutually exclusive with `insecure_skip_verify` - @satoaki-ooto.
+- Extended `llm.tls` options to the Copilot SDK clients, Codex streaming transports, and OAuth token flows; OAuth endpoints always keep certificate verification even with `insecure_skip_verify`. httpx-based providers now share one timeout policy (`request_timeout_seconds` with the SDK 5s connect default), while the aiohttp-based Codex transports retain their existing 30s connect timeout and use `request_timeout_seconds` for socket reads. Custom LLM HTTP clients follow SDK connection limits and redirect behavior.
 
 ## 0.4.3 - 2026-09-21
 

@@ -72,6 +72,10 @@ def main() -> None:
         parser.error("-c/--continue and -r/--resume are not supported with -p/--prompt")
 
     if args.insecure_skip_verify:
+        if config.llm.tls.system_certs:
+            parser.error(
+                "--insecure-skip-verify conflicts with llm.tls.system_certs = true in config"
+            )
         config.llm.tls.insecure_skip_verify = True
 
     if args.prompt is None:

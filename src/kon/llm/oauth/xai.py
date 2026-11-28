@@ -10,6 +10,9 @@ from urllib.parse import urlparse
 import aiohttp
 
 from kon import get_config_dir
+from kon.config import atomic_write_text
+
+from ..base import make_aiohttp_connector
 
 _CLIENT_ID = "b1a00492-073a-47ea-816f-4c329264a828"
 _SCOPE = "openid profile email offline_access grok-cli:access api:access"
@@ -57,7 +60,8 @@ def load_xai_credentials() -> XaiCredentials | None:
 def save_xai_credentials(credentials: XaiCredentials) -> None:
     path = get_xai_auth_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
+    atomic_write_text(
+        path,
         json.dumps(
             {
                 "access": credentials.access,
@@ -65,9 +69,8 @@ def save_xai_credentials(credentials: XaiCredentials) -> None:
                 "expires": credentials.expires,
             },
             indent=2,
-        )
+        ),
     )
-    path.chmod(0o600)
 
 
 def clear_xai_credentials() -> None:
@@ -115,7 +118,7 @@ def _request_error(action: str, status: int, data: dict[str, Any]) -> RuntimeErr
 
 async def _post_form(url: str, fields: dict[str, str]) -> tuple[int, dict[str, Any]]:
     async with (
-        aiohttp.ClientSession() as session,
+        aiohttp.ClientSession(connector=make_aiohttp_connector(allow_insecure=False)) as session,
         session.post(
             url,
             headers={

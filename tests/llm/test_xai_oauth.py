@@ -1,11 +1,16 @@
 import json
+import ssl
 import time
 from pathlib import Path
 from typing import Any
 
+import aiohttp
 import pytest
 
+from kon.config import Config, reset_config, set_config
 from kon.llm.oauth import xai as xai_oauth
+
+_TLS_REQUEST_KEYS = {"ssl", "verify_ssl", "ssl_context", "fingerprint"}
 
 
 class MockResponse:
@@ -64,7 +69,7 @@ def mock_session(
 ) -> list[dict[str, Any]]:
     requests: list[dict[str, Any]] = []
     monkeypatch.setattr(
-        xai_oauth.aiohttp, "ClientSession", lambda: MockSession(responses, requests)
+        xai_oauth.aiohttp, "ClientSession", lambda **_: MockSession(responses, requests)
     )
     return requests
 
@@ -156,3 +161,65 @@ async def test_xai_login_rejects_untrusted_verification_uri(
 
     with pytest.raises(RuntimeError, match="Untrusted verification URI"):
         await xai_oauth.start_xai_device_flow()
+
+
+@pytest.mark.asyncio
+async def test_save_xai_credentials_updates_symlink_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "real_xai_auth.json"
+    target.write_text(json.dumps({"access": "old", "refresh": "old", "expires": 0}))
+    auth_path = tmp_path / "xai_auth.json"
+    auth_path.symlink_to(target)
+    monkeypatch.setattr(xai_oauth, "get_xai_auth_path", lambda: auth_path)
+    xai_oauth.save_xai_credentials(
+        xai_oauth.XaiCredentials(access="new", refresh="new-refresh", expires=1)
+    )
+
+    assert auth_path.is_symlink()
+    data = json.loads(target.read_text())
+    assert data["refresh"] == "new-refresh"
+    assert target.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.asyncio
+async def test_oauth_sessions_wire_shared_tls_connector(monkeypatch: pytest.MonkeyPatch) -> None:
+    connectors: list[Any] = []
+    requests: list[dict[str, Any]] = []
+
+    class ProbeSession:
+        def __init__(self, **kwargs: Any) -> None:
+            connectors.append(kwargs.get("connector"))
+
+        async def __aenter__(self) -> "ProbeSession":
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        def post(self, url: str, **kwargs: Any) -> MockResponse:
+            requests.append({"url": url, **kwargs})
+            return MockResponse(token_data())
+
+    monkeypatch.setattr(xai_oauth.aiohttp, "ClientSession", ProbeSession)
+    url = "https://auth.x.ai/oauth2/token"
+
+    try:
+        set_config(Config({}))
+        await xai_oauth._post_form(url, {})
+        assert connectors[-1] is None
+
+        set_config(Config({"llm": {"tls": {"insecure_skip_verify": True}}}))
+        await xai_oauth._post_form(url, {})
+        assert connectors[-1] is None
+
+        set_config(Config({"llm": {"tls": {"system_certs": True}}}))
+        await xai_oauth._post_form(url, {})
+        connector = connectors[-1]
+        assert isinstance(connector, aiohttp.TCPConnector)
+        assert isinstance(connector._ssl, ssl.SSLContext)
+    finally:
+        reset_config()
+
+    for request in requests:
+        assert not _TLS_REQUEST_KEYS & request.keys()

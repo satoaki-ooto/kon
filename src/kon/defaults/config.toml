@@ -27,6 +27,10 @@ anthropic_compat = "auto" # "auto", "required", or "none"
 # Skip TLS verification for LLM HTTP requests. Enables self-signed certs
 # on local providers.
 insecure_skip_verify = false
+# Trust the operating system's certificate store for LLM HTTP requests.
+# Useful on enterprise networks with TLS inspection where the OS trusts
+# the corporate CA. Mutually exclusive with insecure_skip_verify.
+system_certs = false
 
 [llm.system_prompt]
 git_context = true

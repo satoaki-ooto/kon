@@ -4,8 +4,6 @@ from typing import Any
 
 from openai import APIConnectionError, APIStatusError, AsyncOpenAI, RateLimitError
 
-from kon import config as kon_config
-
 from ...core.errors import format_error
 from ...core.types import (
     AssistantMessage,
@@ -32,6 +30,7 @@ from ..base import (
     BaseProvider,
     LLMStream,
     ProviderConfig,
+    llm_timeout,
     make_http_client,
 )
 from .openai_compat import supports_developer_role
@@ -60,7 +59,7 @@ class OpenAIResponsesProvider(BaseProvider):
                 api_key=self.config.api_key,
                 base_url=self.config.base_url,
                 default_headers=self._headers,
-                timeout=kon_config.llm.request_timeout_seconds,
+                timeout=llm_timeout(),
                 http_client=make_http_client(),
             )
         return self._client

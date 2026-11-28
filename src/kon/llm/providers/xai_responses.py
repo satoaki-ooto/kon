@@ -2,10 +2,8 @@ from typing import Any
 
 from openai import AsyncOpenAI
 
-from kon import config as kon_config
-
 from ...core.types import Message, ToolDefinition
-from ..base import LLMStream, make_http_client
+from ..base import LLMStream, llm_timeout, make_http_client
 from ..oauth.xai import get_valid_xai_credentials
 from .openai_responses import OpenAIResponsesProvider
 
@@ -36,7 +34,7 @@ class XaiResponsesProvider(OpenAIResponsesProvider):
             api_key=credentials.access,
             base_url=self.config.base_url,
             default_headers=headers,
-            timeout=kon_config.llm.request_timeout_seconds,
+            timeout=llm_timeout(),
             http_client=make_http_client(),
         )
         return await super()._stream_impl(
