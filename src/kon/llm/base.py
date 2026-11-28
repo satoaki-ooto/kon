@@ -92,12 +92,13 @@ def make_http_client() -> httpx.AsyncClient | None:
     )
 
 
-def make_aiohttp_connector() -> "aiohttp.TCPConnector":
+def make_aiohttp_connector() -> "aiohttp.TCPConnector | None":
+    # None keeps aiohttp's default connector, matching the no-TLS-option behavior.
     import aiohttp
 
     setting = resolve_tls_setting()
     if setting is None:
-        return aiohttp.TCPConnector()
+        return None
     return aiohttp.TCPConnector(ssl=setting)
 
 

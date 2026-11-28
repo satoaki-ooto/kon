@@ -11,6 +11,8 @@ import aiohttp
 
 from kon import get_config_dir
 
+from ..base import make_aiohttp_connector
+
 _CLIENT_ID = "b1a00492-073a-47ea-816f-4c329264a828"
 _SCOPE = "openid profile email offline_access grok-cli:access api:access"
 _DEVICE_CODE_URL = "https://auth.x.ai/oauth2/device/code"
@@ -115,7 +117,7 @@ def _request_error(action: str, status: int, data: dict[str, Any]) -> RuntimeErr
 
 async def _post_form(url: str, fields: dict[str, str]) -> tuple[int, dict[str, Any]]:
     async with (
-        aiohttp.ClientSession() as session,
+        aiohttp.ClientSession(connector=make_aiohttp_connector()) as session,
         session.post(
             url,
             headers={

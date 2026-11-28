@@ -64,7 +64,7 @@ def mock_session(
 ) -> list[dict[str, Any]]:
     requests: list[dict[str, Any]] = []
     monkeypatch.setattr(
-        xai_oauth.aiohttp, "ClientSession", lambda: MockSession(responses, requests)
+        xai_oauth.aiohttp, "ClientSession", lambda **_: MockSession(responses, requests)
     )
     return requests
 

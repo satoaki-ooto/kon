@@ -16,6 +16,8 @@ import aiohttp
 
 from kon import get_config_dir
 
+from ..base import make_aiohttp_connector
+
 # GitHub OAuth client ID (same as VS Code Copilot extension)
 _CLIENT_ID = b64decode("SXYxLmI1MDdhMDhjODdlY2ZlOTg=").decode()
 
@@ -125,7 +127,7 @@ async def start_device_flow(domain: str = "github.com") -> DeviceCodeResponse:
     urls = _get_urls(domain)
 
     async with (
-        aiohttp.ClientSession() as session,
+        aiohttp.ClientSession(connector=make_aiohttp_connector()) as session,
         session.post(
             urls["device_code"],
             headers={
@@ -167,7 +169,7 @@ async def poll_for_github_token(
     deadline = time.time() + expires_in
     poll_interval = max(1, interval)
 
-    async with aiohttp.ClientSession() as session:
+    async with aiohttp.ClientSession(connector=make_aiohttp_connector()) as session:
         while time.time() < deadline:
             if on_poll:
                 on_poll()
@@ -217,7 +219,7 @@ async def exchange_for_copilot_token(
     urls = _get_urls(domain)
 
     async with (
-        aiohttp.ClientSession() as session,
+        aiohttp.ClientSession(connector=make_aiohttp_connector()) as session,
         session.get(
             urls["copilot_token"],
             headers={
@@ -287,7 +289,7 @@ async def _enable_copilot_model(
 
     try:
         async with (
-            aiohttp.ClientSession() as session,
+            aiohttp.ClientSession(connector=make_aiohttp_connector()) as session,
             session.post(
                 url,
                 headers={
