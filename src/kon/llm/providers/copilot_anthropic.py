@@ -11,7 +11,7 @@ from anthropic import AsyncAnthropic
 from anthropic.types import ThinkingConfigEnabledParam
 
 from ...core.types import Message, ToolDefinition
-from ..base import BaseProvider, LLMStream, ProviderConfig
+from ..base import BaseProvider, LLMStream, ProviderConfig, make_http_client
 from ..oauth import COPILOT_HEADERS, get_base_url_from_token, get_valid_token, load_credentials
 from .anthropic import AnthropicProvider, _adjust_max_tokens_for_thinking
 from .anthropic_capabilities import lookup_capabilities
@@ -32,6 +32,8 @@ class CopilotAnthropicProvider(AnthropicProvider):
     def __init__(self, config: ProviderConfig):
         # Skip AnthropicProvider.__init__ since we need custom client setup
         BaseProvider.__init__(self, config)
+        # Shared across client rebuilds so tls config applies to every request.
+        self._http_client = make_http_client()
         self._client: AsyncAnthropic | None = None
         self._current_token: str | None = None
 
@@ -53,6 +55,7 @@ class CopilotAnthropicProvider(AnthropicProvider):
                 "Authorization": f"Bearer {token}",
                 "anthropic-beta": "interleaved-thinking-2025-05-14",
             },
+            http_client=self._http_client,
         )
 
         return self._client

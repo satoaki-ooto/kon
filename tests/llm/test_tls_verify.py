@@ -8,7 +8,7 @@ import truststore
 from pydantic import ValidationError
 
 from kon.config import Config, reset_config, set_config
-from kon.llm.base import make_http_client
+from kon.llm.base import make_http_client, resolve_tls_setting
 
 
 @pytest.fixture(autouse=True)
@@ -39,6 +39,7 @@ def test_make_http_client_skips_verify_when_enabled():
     client = make_http_client()
     try:
         assert client is not None
+        assert client.follow_redirects is True
         assert _pool_ssl_context(client).verify_mode == ssl.CERT_NONE
     finally:
         if client is not None:
@@ -77,11 +78,37 @@ def test_make_http_client_uses_truststore_when_system_certs_enabled(monkeypatch)
         assert calls == [ssl.PROTOCOL_TLS_CLIENT]
         assert client is not None
         assert client.timeout == httpx.Timeout(4321)
+        assert client.follow_redirects is True
         assert _pool_ssl_context(client) is contexts[0]
         assert _pool_ssl_context(client).verify_mode == ssl.CERT_REQUIRED
     finally:
         if client is not None:
             asyncio.run(client.aclose())
+
+
+def test_make_http_client_wires_real_truststore_context():
+    set_config(Config({"llm": {"tls": {"system_certs": True}}}))
+
+    client = make_http_client()
+    try:
+        assert client is not None
+        context = _pool_ssl_context(client)
+        assert type(context).__module__.startswith("truststore")
+        assert context.verify_mode == ssl.CERT_REQUIRED
+    finally:
+        if client is not None:
+            asyncio.run(client.aclose())
+
+
+def test_resolve_tls_setting_by_mode():
+    set_config(Config({}))
+    assert resolve_tls_setting() is None
+
+    set_config(Config({"llm": {"tls": {"insecure_skip_verify": True}}}))
+    assert resolve_tls_setting() is False
+
+    set_config(Config({"llm": {"tls": {"system_certs": True}}}))
+    assert isinstance(resolve_tls_setting(), ssl.SSLContext)
 
 
 def test_conflicting_tls_options_are_rejected():

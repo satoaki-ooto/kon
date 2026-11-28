@@ -7,7 +7,7 @@ Uses the OpenAI-compatible API with Copilot-specific headers and OAuth tokens.
 from openai import AsyncOpenAI
 
 from ...core.types import Message, ToolDefinition
-from ..base import BaseProvider, LLMStream, ProviderConfig
+from ..base import BaseProvider, LLMStream, ProviderConfig, make_http_client
 from ..oauth import COPILOT_HEADERS, get_base_url_from_token, get_valid_token, load_credentials
 from .github_copilot_headers import build_copilot_dynamic_headers
 from .openai_completions import OpenAICompletionsProvider
@@ -37,6 +37,8 @@ class CopilotProvider(OpenAICompletionsProvider):
         # Skip OpenAIProvider.__init__ since we need custom client setup
         BaseProvider.__init__(self, config)
 
+        # Shared across client rebuilds so tls config applies to every request.
+        self._http_client = make_http_client()
         # We'll initialize the client lazily when we have a valid token
         self._client: AsyncOpenAI | None = None
         self._current_token: str | None = None
@@ -52,7 +54,10 @@ class CopilotProvider(OpenAICompletionsProvider):
             creds = load_credentials()
             base_url = get_base_url_from_token(token, creds.enterprise_domain if creds else None)
             self._client = AsyncOpenAI(
-                api_key=token, base_url=base_url, default_headers=COPILOT_HEADERS
+                api_key=token,
+                base_url=base_url,
+                default_headers=COPILOT_HEADERS,
+                http_client=self._http_client,
             )
 
         return self._client
@@ -72,6 +77,7 @@ class CopilotProvider(OpenAICompletionsProvider):
             api_key=self._current_token,
             base_url=str(self._client.base_url),
             default_headers={**COPILOT_HEADERS, **dynamic_headers},
+            http_client=self._http_client,
         )
         return await super()._stream_impl(
             messages,
@@ -96,6 +102,7 @@ class CopilotResponsesProvider(OpenAIResponsesProvider):
         # Skip parent __init__ since we need custom client setup
         BaseProvider.__init__(self, config)
         self._headers = COPILOT_HEADERS.copy()
+        self._http_client = make_http_client()
         self._client: AsyncOpenAI | None = None
         self._current_token: str | None = None
 
@@ -109,7 +116,10 @@ class CopilotResponsesProvider(OpenAIResponsesProvider):
             creds = load_credentials()
             base_url = get_base_url_from_token(token, creds.enterprise_domain if creds else None)
             self._client = AsyncOpenAI(
-                api_key=token, base_url=base_url, default_headers=self._headers
+                api_key=token,
+                base_url=base_url,
+                default_headers=self._headers,
+                http_client=self._http_client,
             )
 
         return self._client
@@ -134,6 +144,7 @@ class CopilotResponsesProvider(OpenAIResponsesProvider):
             api_key=self._current_token,
             base_url=str(self._client.base_url),
             default_headers={**COPILOT_HEADERS, **dynamic_headers},
+            http_client=self._http_client,
         )
         return await super()._stream_impl(
             messages,

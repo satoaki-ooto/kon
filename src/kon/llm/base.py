@@ -4,7 +4,7 @@ from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from ipaddress import ip_address
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 from urllib.parse import urlparse
 
 import httpx
@@ -13,6 +13,9 @@ import truststore
 from kon import config as kon_config
 
 from ..core.types import Message, StreamPart, ToolDefinition, Usage
+
+if TYPE_CHECKING:
+    import aiohttp
 
 DEFAULT_THINKING_LEVELS: list[str] = [
     "none",
@@ -64,19 +67,38 @@ def is_local_base_url(base_url: str | None) -> bool:
     return addr.is_loopback or addr.is_private or addr.is_link_local
 
 
-def make_http_client() -> httpx.AsyncClient | None:
-    # Returns None when default verification is used so the SDK builds its own client.
+def resolve_tls_setting() -> ssl.SSLContext | bool | None:
+    # None means "keep the caller's default trust": SDK callers build their own
+    # client, aiohttp treats None as its default, and httpx callers must not
+    # pass verify=None.
     tls = kon_config.llm.tls
     if tls.insecure_skip_verify:
-        return httpx.AsyncClient(
-            verify=False, timeout=httpx.Timeout(kon_config.llm.request_timeout_seconds)
-        )
+        return False
     if tls.system_certs:
-        ssl_context = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        return httpx.AsyncClient(
-            verify=ssl_context, timeout=httpx.Timeout(kon_config.llm.request_timeout_seconds)
-        )
+        return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     return None
+
+
+def make_http_client() -> httpx.AsyncClient | None:
+    verify = resolve_tls_setting()
+    if verify is None:
+        # Returns None when default verification is used so the SDK builds its own client.
+        return None
+    return httpx.AsyncClient(
+        verify=verify,
+        timeout=httpx.Timeout(kon_config.llm.request_timeout_seconds),
+        # Match the SDK default clients, which follow redirects.
+        follow_redirects=True,
+    )
+
+
+def make_aiohttp_connector() -> "aiohttp.TCPConnector":
+    import aiohttp
+
+    setting = resolve_tls_setting()
+    if setting is None:
+        return aiohttp.TCPConnector()
+    return aiohttp.TCPConnector(ssl=setting)
 
 
 def resolve_api_key(

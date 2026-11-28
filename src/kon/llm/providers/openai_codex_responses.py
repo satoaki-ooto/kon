@@ -27,7 +27,7 @@ from ...core.types import (
     ToolDefinition,
     Usage,
 )
-from ..base import DEFAULT_THINKING_LEVELS, BaseProvider, LLMStream
+from ..base import DEFAULT_THINKING_LEVELS, BaseProvider, LLMStream, make_aiohttp_connector
 from ..models import get_model
 from ..oauth.openai import get_valid_openai_credentials
 
@@ -639,7 +639,8 @@ class OpenAICodexResponsesProvider(BaseProvider):
         timeout = aiohttp.ClientTimeout(
             sock_connect=_CONNECT_TIMEOUT_SECONDS, sock_read=kon_config.llm.request_timeout_seconds
         )
-        async with aiohttp.ClientSession(timeout=timeout) as session:
+        connector = make_aiohttp_connector()
+        async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
             response: aiohttp.ClientResponse | None = None
             for attempt in range(_MAX_RETRIES + 1):
                 try:
@@ -677,7 +678,7 @@ class OpenAICodexResponsesProvider(BaseProvider):
             sock_connect=_CONNECT_TIMEOUT_SECONDS, sock_read=kon_config.llm.request_timeout_seconds
         )
         ws_timeout = aiohttp.ClientWSTimeout(ws_receive=kon_config.llm.request_timeout_seconds)  # type: ignore[call-arg]
-        session = aiohttp.ClientSession(timeout=timeout)
+        session = aiohttp.ClientSession(timeout=timeout, connector=make_aiohttp_connector())
         try:
             ws = await session.ws_connect(
                 self._resolve_websocket_url(),
