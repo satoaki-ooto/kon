@@ -7,7 +7,7 @@ Uses the OpenAI-compatible API with Copilot-specific headers and OAuth tokens.
 from openai import AsyncOpenAI
 
 from ...core.types import Message, ToolDefinition
-from ..base import BaseProvider, LLMStream, ProviderConfig, make_http_client
+from ..base import BaseProvider, LLMStream, ProviderConfig, llm_timeout, make_http_client
 from ..oauth import COPILOT_HEADERS, get_base_url_from_token, get_valid_token, load_credentials
 from .github_copilot_headers import build_copilot_dynamic_headers
 from .openai_completions import OpenAICompletionsProvider
@@ -57,6 +57,7 @@ class CopilotProvider(OpenAICompletionsProvider):
                 api_key=token,
                 base_url=base_url,
                 default_headers=COPILOT_HEADERS,
+                timeout=llm_timeout(),
                 http_client=self._http_client,
             )
 
@@ -77,6 +78,7 @@ class CopilotProvider(OpenAICompletionsProvider):
             api_key=self._current_token,
             base_url=str(self._client.base_url),
             default_headers={**COPILOT_HEADERS, **dynamic_headers},
+            timeout=llm_timeout(),
             http_client=self._http_client,
         )
         return await super()._stream_impl(
@@ -119,6 +121,7 @@ class CopilotResponsesProvider(OpenAIResponsesProvider):
                 api_key=token,
                 base_url=base_url,
                 default_headers=self._headers,
+                timeout=llm_timeout(),
                 http_client=self._http_client,
             )
 
@@ -144,6 +147,7 @@ class CopilotResponsesProvider(OpenAIResponsesProvider):
             api_key=self._current_token,
             base_url=str(self._client.base_url),
             default_headers={**COPILOT_HEADERS, **dynamic_headers},
+            timeout=llm_timeout(),
             http_client=self._http_client,
         )
         return await super()._stream_impl(

@@ -79,6 +79,14 @@ def resolve_tls_setting() -> ssl.SSLContext | bool | None:
     return None
 
 
+def llm_timeout() -> httpx.Timeout:
+    # One timeout policy for every SDK constructor and custom client: the
+    # configured request timeout governs total time, connect keeps the SDK
+    # default 5s (capped by the configured value when it is smaller).
+    timeout_seconds = kon_config.llm.request_timeout_seconds
+    return httpx.Timeout(timeout_seconds, connect=min(5.0, timeout_seconds))
+
+
 def make_http_client() -> httpx.AsyncClient | None:
     verify = resolve_tls_setting()
     if verify is None:
@@ -88,7 +96,7 @@ def make_http_client() -> httpx.AsyncClient | None:
     # custom client does not change connection behavior.
     return httpx.AsyncClient(
         verify=verify,
-        timeout=httpx.Timeout(kon_config.llm.request_timeout_seconds, connect=5.0),
+        timeout=llm_timeout(),
         limits=httpx.Limits(max_connections=1000, max_keepalive_connections=100),
         follow_redirects=True,
     )

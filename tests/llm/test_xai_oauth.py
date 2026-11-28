@@ -164,6 +164,25 @@ async def test_xai_login_rejects_untrusted_verification_uri(
 
 
 @pytest.mark.asyncio
+async def test_save_xai_credentials_updates_symlink_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "real_xai_auth.json"
+    target.write_text(json.dumps({"access": "old", "refresh": "old", "expires": 0}))
+    auth_path = tmp_path / "xai_auth.json"
+    auth_path.symlink_to(target)
+    monkeypatch.setattr(xai_oauth, "get_xai_auth_path", lambda: auth_path)
+    xai_oauth.save_xai_credentials(
+        xai_oauth.XaiCredentials(access="new", refresh="new-refresh", expires=1)
+    )
+
+    assert auth_path.is_symlink()
+    data = json.loads(target.read_text())
+    assert data["refresh"] == "new-refresh"
+    assert target.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.asyncio
 async def test_oauth_sessions_wire_shared_tls_connector(monkeypatch: pytest.MonkeyPatch) -> None:
     connectors: list[Any] = []
     requests: list[dict[str, Any]] = []

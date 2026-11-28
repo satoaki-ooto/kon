@@ -11,7 +11,7 @@ from anthropic import AsyncAnthropic
 from anthropic.types import ThinkingConfigEnabledParam
 
 from ...core.types import Message, ToolDefinition
-from ..base import BaseProvider, LLMStream, ProviderConfig, make_http_client
+from ..base import BaseProvider, LLMStream, ProviderConfig, llm_timeout, make_http_client
 from ..oauth import COPILOT_HEADERS, get_base_url_from_token, get_valid_token, load_credentials
 from .anthropic import AnthropicProvider, _adjust_max_tokens_for_thinking
 from .anthropic_capabilities import lookup_capabilities
@@ -55,6 +55,7 @@ class CopilotAnthropicProvider(AnthropicProvider):
                 "Authorization": f"Bearer {token}",
                 "anthropic-beta": "interleaved-thinking-2025-05-14",
             },
+            timeout=llm_timeout(),
             http_client=self._http_client,
         )
 

@@ -2,7 +2,7 @@ import os
 
 from anthropic import AsyncAnthropic
 
-from ..base import ProviderConfig, get_env_api_key, make_http_client
+from ..base import ProviderConfig, get_env_api_key, llm_timeout, make_http_client
 from .anthropic import AnthropicProvider
 
 
@@ -28,5 +28,8 @@ class AzureAIFoundryProvider(AnthropicProvider):
             )
 
         self._client = AsyncAnthropic(
-            api_key=api_key, base_url=base_url, http_client=make_http_client()
+            api_key=api_key,
+            base_url=base_url,
+            timeout=llm_timeout(),
+            http_client=make_http_client(),
         )

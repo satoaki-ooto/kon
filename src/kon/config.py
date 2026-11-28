@@ -505,6 +505,9 @@ def _serialize_config_toml(data: dict[str, Any]) -> str:
 
 
 def atomic_write_text(path: Path, content: str) -> None:
+    # Resolve symlinks so a replace updates the link target instead of
+    # swapping the link for a plain file (dotfiles-style symlinked configs).
+    path = Path(os.path.realpath(path))
     fd, tmp_name = tempfile.mkstemp(prefix=f"{path.name}.", suffix=".tmp", dir=path.parent)
     tmp_path = Path(tmp_name)
     try:

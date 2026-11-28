@@ -60,6 +60,20 @@ def test_make_http_client_honors_request_timeout():
             asyncio.run(client.aclose())
 
 
+def test_make_http_client_connect_timeout_capped_by_configured_value():
+    set_config(
+        Config({"llm": {"tls": {"insecure_skip_verify": True}, "request_timeout_seconds": 2}})
+    )
+
+    client = make_http_client()
+    try:
+        assert client is not None
+        assert client.timeout == httpx.Timeout(2, connect=2.0)
+    finally:
+        if client is not None:
+            asyncio.run(client.aclose())
+
+
 def test_make_http_client_uses_truststore_when_system_certs_enabled(monkeypatch):
     calls: list[int] = []
     contexts: list[ssl.SSLContext] = []

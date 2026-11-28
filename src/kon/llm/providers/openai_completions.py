@@ -10,8 +10,6 @@ from openai.types.chat import (
     ChatCompletionToolParam,
 )
 
-from kon import config as kon_config
-
 from ...core.errors import format_error
 from ...core.types import (
     AssistantMessage,
@@ -38,6 +36,7 @@ from ..base import (
     LLMStream,
     ProviderConfig,
     is_local_base_url,
+    llm_timeout,
     make_http_client,
     resolve_api_key,
 )
@@ -159,7 +158,7 @@ class OpenAICompletionsProvider(BaseProvider):
         self._client = AsyncOpenAI(
             api_key=api_key,
             base_url=config.base_url,
-            timeout=kon_config.llm.request_timeout_seconds,
+            timeout=llm_timeout(),
             http_client=make_http_client(),
         )
         self._compat = _detect_compat(
