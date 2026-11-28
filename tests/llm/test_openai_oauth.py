@@ -16,6 +16,8 @@ from kon.llm.oauth.openai import (
     save_openai_credentials,
 )
 
+_TLS_REQUEST_KEYS = {"ssl", "verify_ssl", "ssl_context", "fingerprint"}
+
 
 def _access_token_with_account(account_id: str) -> str:
     payload = {"https://api.openai.com/auth": {"chatgpt_account_id": account_id}}
@@ -41,7 +43,11 @@ class _ProbeResponse:
         return json.dumps(self._data)
 
 
-def _probe_session_factory(responses: list[_ProbeResponse], connectors: list[Any]):
+def _probe_session_factory(
+    responses: list[_ProbeResponse],
+    connectors: list[Any],
+    requests: list[dict[str, Any]] | None = None,
+):
     class _ProbeSession:
         def __init__(self, **kwargs: Any) -> None:
             connectors.append(kwargs.get("connector"))
@@ -53,6 +59,8 @@ def _probe_session_factory(responses: list[_ProbeResponse], connectors: list[Any
             return None
 
         def post(self, url: str, **kwargs: Any) -> _ProbeResponse:
+            if requests is not None:
+                requests.append({"url": url, **kwargs})
             return responses.pop(0)
 
     return _ProbeSession
@@ -138,6 +146,7 @@ async def test_refresh_session_wires_shared_tls_connector(tmp_path, monkeypatch)
         openai_oauth, "get_openai_auth_path", lambda: tmp_path / "openai_auth.json"
     )
     connectors: list[Any] = []
+    requests: list[dict[str, Any]] = []
     session_cls = _probe_session_factory(
         [
             _ProbeResponse(
@@ -150,6 +159,7 @@ async def test_refresh_session_wires_shared_tls_connector(tmp_path, monkeypatch)
         ]
         * 3,
         connectors,
+        requests,
     )
     monkeypatch.setattr(openai_oauth.aiohttp, "ClientSession", session_cls)
     creds = OpenAICredentials(refresh="old-refresh", access="old", expires=0, account_id="old")
@@ -171,3 +181,6 @@ async def test_refresh_session_wires_shared_tls_connector(tmp_path, monkeypatch)
         assert type(connector._ssl).__module__.startswith("truststore")
     finally:
         reset_config()
+
+    for request in requests:
+        assert not _TLS_REQUEST_KEYS & request.keys()

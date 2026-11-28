@@ -5,6 +5,8 @@ import pytest
 from kon.config import Config, reset_config, set_config
 from kon.llm.oauth import copilot as copilot_oauth
 
+_TLS_REQUEST_KEYS = {"ssl", "verify_ssl", "ssl_context", "fingerprint"}
+
 
 class _ProbeResponse:
     def __init__(self, data: dict[str, Any], status: int = 200):
@@ -25,7 +27,11 @@ class _ProbeResponse:
             raise RuntimeError(f"HTTP {self.status}")
 
 
-def _probe_session_factory(responses: list[_ProbeResponse], connectors: list[Any]):
+def _probe_session_factory(
+    responses: list[_ProbeResponse],
+    connectors: list[Any],
+    requests: list[dict[str, Any]] | None = None,
+):
     class _ProbeSession:
         def __init__(self, **kwargs: Any) -> None:
             connectors.append(kwargs.get("connector"))
@@ -37,6 +43,8 @@ def _probe_session_factory(responses: list[_ProbeResponse], connectors: list[Any
             return None
 
         def get(self, url: str, **kwargs: Any) -> _ProbeResponse:
+            if requests is not None:
+                requests.append({"url": url, **kwargs})
             return responses.pop(0)
 
     return _ProbeSession
@@ -47,8 +55,9 @@ async def test_token_exchange_session_keeps_certificate_verification(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     connectors: list[Any] = []
+    requests: list[dict[str, Any]] = []
     session_cls = _probe_session_factory(
-        [_ProbeResponse({"token": "copilot-token", "expires_at": 123})], connectors
+        [_ProbeResponse({"token": "copilot-token", "expires_at": 123})], connectors, requests
     )
     monkeypatch.setattr(copilot_oauth.aiohttp, "ClientSession", session_cls)
 
@@ -59,6 +68,9 @@ async def test_token_exchange_session_keeps_certificate_verification(
         assert connectors[-1] is None
     finally:
         reset_config()
+
+    for request in requests:
+        assert not _TLS_REQUEST_KEYS & request.keys()
 
 
 @pytest.mark.asyncio

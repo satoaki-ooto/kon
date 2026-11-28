@@ -10,6 +10,8 @@ import pytest
 from kon.config import Config, reset_config, set_config
 from kon.llm.oauth import xai as xai_oauth
 
+_TLS_REQUEST_KEYS = {"ssl", "verify_ssl", "ssl_context", "fingerprint"}
+
 
 class MockResponse:
     def __init__(self, data: dict[str, Any], status: int = 200):
@@ -164,6 +166,7 @@ async def test_xai_login_rejects_untrusted_verification_uri(
 @pytest.mark.asyncio
 async def test_oauth_sessions_wire_shared_tls_connector(monkeypatch: pytest.MonkeyPatch) -> None:
     connectors: list[Any] = []
+    requests: list[dict[str, Any]] = []
 
     class ProbeSession:
         def __init__(self, **kwargs: Any) -> None:
@@ -176,6 +179,7 @@ async def test_oauth_sessions_wire_shared_tls_connector(monkeypatch: pytest.Monk
             return None
 
         def post(self, url: str, **kwargs: Any) -> MockResponse:
+            requests.append({"url": url, **kwargs})
             return MockResponse(token_data())
 
     monkeypatch.setattr(xai_oauth.aiohttp, "ClientSession", ProbeSession)
@@ -197,3 +201,6 @@ async def test_oauth_sessions_wire_shared_tls_connector(monkeypatch: pytest.Monk
         assert isinstance(connector._ssl, ssl.SSLContext)
     finally:
         reset_config()
+
+    for request in requests:
+        assert not _TLS_REQUEST_KEYS & request.keys()
