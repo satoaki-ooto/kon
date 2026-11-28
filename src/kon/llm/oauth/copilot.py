@@ -15,6 +15,7 @@ from typing import Any
 import aiohttp
 
 from kon import get_config_dir
+from kon.config import atomic_write_text
 
 from ..base import make_aiohttp_connector
 
@@ -80,8 +81,7 @@ def save_credentials(creds: CopilotCredentials) -> None:
     if creds.enterprise_domain:
         data["enterprise_domain"] = creds.enterprise_domain
 
-    path.write_text(json.dumps(data, indent=2))
-    path.chmod(0o600)
+    atomic_write_text(path, json.dumps(data, indent=2))
 
 
 def clear_credentials() -> None:

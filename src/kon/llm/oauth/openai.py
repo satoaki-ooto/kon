@@ -19,6 +19,7 @@ from urllib.parse import parse_qs, urlencode, urlparse
 import aiohttp
 
 from kon import get_config_dir
+from kon.config import atomic_write_text
 
 from ..base import make_aiohttp_connector
 
@@ -67,7 +68,8 @@ def load_openai_credentials() -> OpenAICredentials | None:
 def save_openai_credentials(creds: OpenAICredentials) -> None:
     path = get_openai_auth_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
+    atomic_write_text(
+        path,
         json.dumps(
             {
                 "refresh": creds.refresh,
@@ -76,9 +78,8 @@ def save_openai_credentials(creds: OpenAICredentials) -> None:
                 "account_id": creds.account_id,
             },
             indent=2,
-        )
+        ),
     )
-    path.chmod(0o600)
 
 
 def clear_openai_credentials() -> None:

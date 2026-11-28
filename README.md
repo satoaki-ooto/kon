@@ -273,6 +273,8 @@ volume = 0.5                      # 0.0 (muted) to 1.0 (full)
 
 The `ui.hidden_models` list trims the `/model` picker. Use a provider name (`"github-copilot"`) to hide every model from that provider, or `"provider:model"` (`"github-copilot:gpt-5.6-sol"`) to hide a single model. Hidden models stay usable via config defaults or session resume — they're just removed from the picker.
 
+`llm.tls` applies to LLM API requests — including the Codex streaming transports and the Copilot SDK clients — and to OAuth token flows. OAuth endpoints (`github.com`, `auth.openai.com`, `auth.x.ai`) always verify certificates: `insecure_skip_verify` never disables verification there, while `system_certs` still applies. httpx-based providers honor proxy environment variables; the aiohttp-based Codex streaming and OAuth flows currently do not.
+
 ### Core tools
 
 These are enabled by default:

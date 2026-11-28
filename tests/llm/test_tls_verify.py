@@ -54,7 +54,7 @@ def test_make_http_client_honors_request_timeout():
     client = make_http_client()
     try:
         assert client is not None
-        assert client.timeout == httpx.Timeout(1234)
+        assert client.timeout == httpx.Timeout(1234, connect=5.0)
     finally:
         if client is not None:
             asyncio.run(client.aclose())
@@ -77,7 +77,7 @@ def test_make_http_client_uses_truststore_when_system_certs_enabled(monkeypatch)
     try:
         assert calls == [ssl.PROTOCOL_TLS_CLIENT]
         assert client is not None
-        assert client.timeout == httpx.Timeout(4321)
+        assert client.timeout == httpx.Timeout(4321, connect=5.0)
         assert client.follow_redirects is True
         assert _pool_ssl_context(client) is contexts[0]
         assert _pool_ssl_context(client).verify_mode == ssl.CERT_REQUIRED

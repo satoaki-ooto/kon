@@ -504,7 +504,7 @@ def _serialize_config_toml(data: dict[str, Any]) -> str:
     return _toml_dump_dict(data) + "\n"
 
 
-def _atomic_write_text(path: Path, content: str) -> None:
+def atomic_write_text(path: Path, content: str) -> None:
     fd, tmp_name = tempfile.mkstemp(prefix=f"{path.name}.", suffix=".tmp", dir=path.parent)
     tmp_path = Path(tmp_name)
     try:
@@ -521,7 +521,7 @@ def _backup_and_write_migrated_config(config_file: Path, data: dict[str, Any]) -
     timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
     backup_path = config_file.with_name(f"{config_file.name}.bak.{timestamp}")
     shutil.copy2(config_file, backup_path)
-    _atomic_write_text(config_file, _serialize_config_toml(data))
+    atomic_write_text(config_file, _serialize_config_toml(data))
     return backup_path
 
 
@@ -629,7 +629,7 @@ def set_theme(theme: str) -> Config:
     ui.pop("colors", None)
     _set_config_version(data)
 
-    _atomic_write_text(config_file, _serialize_config_toml(data))
+    atomic_write_text(config_file, _serialize_config_toml(data))
     return reload_config()
 
 
@@ -645,7 +645,7 @@ def set_show_welcome_shortcuts(enabled: bool) -> Config:
     ui["show_welcome_shortcuts"] = enabled
     _set_config_version(data)
 
-    _atomic_write_text(config_file, _serialize_config_toml(data))
+    atomic_write_text(config_file, _serialize_config_toml(data))
     return reload_config()
 
 
@@ -661,7 +661,7 @@ def set_permissions_mode(mode: PermissionMode) -> Config:
     perms["mode"] = mode
     _set_config_version(data)
 
-    _atomic_write_text(config_file, _serialize_config_toml(data))
+    atomic_write_text(config_file, _serialize_config_toml(data))
 
     # ContextVars are copied when Textual starts the agent worker. Mutate the
     # shared config instance so an already-running worker sees the new mode,
@@ -682,7 +682,7 @@ def set_thinking_lines(lines: ThinkingLinesOption) -> Config:
     ui["thinking_lines"] = lines
     _set_config_version(data)
 
-    _atomic_write_text(config_file, _serialize_config_toml(data))
+    atomic_write_text(config_file, _serialize_config_toml(data))
     return reload_config()
 
 
@@ -703,7 +703,7 @@ def set_git_context(enabled: bool) -> Config:
     system_prompt["git_context"] = enabled
     _set_config_version(data)
 
-    _atomic_write_text(config_file, _serialize_config_toml(data))
+    atomic_write_text(config_file, _serialize_config_toml(data))
     return reload_config()
 
 
@@ -719,7 +719,7 @@ def set_colored_tool_badge(enabled: bool) -> Config:
     ui["colored_tool_badge"] = enabled
     _set_config_version(data)
 
-    _atomic_write_text(config_file, _serialize_config_toml(data))
+    atomic_write_text(config_file, _serialize_config_toml(data))
     return reload_config()
 
 
@@ -735,7 +735,7 @@ def set_notifications_enabled(enabled: bool) -> Config:
     notifications["enabled"] = enabled
     _set_config_version(data)
 
-    _atomic_write_text(config_file, _serialize_config_toml(data))
+    atomic_write_text(config_file, _serialize_config_toml(data))
     return reload_config()
 
 

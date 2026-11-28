@@ -10,6 +10,7 @@ from urllib.parse import urlparse
 import aiohttp
 
 from kon import get_config_dir
+from kon.config import atomic_write_text
 
 from ..base import make_aiohttp_connector
 
@@ -59,7 +60,8 @@ def load_xai_credentials() -> XaiCredentials | None:
 def save_xai_credentials(credentials: XaiCredentials) -> None:
     path = get_xai_auth_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
+    atomic_write_text(
+        path,
         json.dumps(
             {
                 "access": credentials.access,
@@ -67,9 +69,8 @@ def save_xai_credentials(credentials: XaiCredentials) -> None:
                 "expires": credentials.expires,
             },
             indent=2,
-        )
+        ),
     )
-    path.chmod(0o600)
 
 
 def clear_xai_credentials() -> None:

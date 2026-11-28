@@ -84,10 +84,12 @@ def make_http_client() -> httpx.AsyncClient | None:
     if verify is None:
         # Returns None when default verification is used so the SDK builds its own client.
         return None
+    # Match the SDK default clients (openai/anthropic _constants) so enabling a
+    # custom client does not change connection behavior.
     return httpx.AsyncClient(
         verify=verify,
-        timeout=httpx.Timeout(kon_config.llm.request_timeout_seconds),
-        # Match the SDK default clients, which follow redirects.
+        timeout=httpx.Timeout(kon_config.llm.request_timeout_seconds, connect=5.0),
+        limits=httpx.Limits(max_connections=1000, max_keepalive_connections=100),
         follow_redirects=True,
     )
 
