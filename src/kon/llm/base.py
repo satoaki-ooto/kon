@@ -92,12 +92,14 @@ def make_http_client() -> httpx.AsyncClient | None:
     )
 
 
-def make_aiohttp_connector() -> "aiohttp.TCPConnector | None":
-    # None keeps aiohttp's default connector, matching the no-TLS-option behavior.
+def make_aiohttp_connector(*, allow_insecure: bool = True) -> "aiohttp.TCPConnector | None":
+    # OAuth endpoints are public and credential-bearing, so callers pass
+    # allow_insecure=False to keep certificate verification on there even
+    # when insecure_skip_verify targets a local LLM endpoint.
     import aiohttp
 
     setting = resolve_tls_setting()
-    if setting is None:
+    if setting is None or (setting is False and not allow_insecure):
         return None
     return aiohttp.TCPConnector(ssl=setting)
 

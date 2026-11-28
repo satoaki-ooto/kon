@@ -117,7 +117,7 @@ def _request_error(action: str, status: int, data: dict[str, Any]) -> RuntimeErr
 
 async def _post_form(url: str, fields: dict[str, str]) -> tuple[int, dict[str, Any]]:
     async with (
-        aiohttp.ClientSession(connector=make_aiohttp_connector()) as session,
+        aiohttp.ClientSession(connector=make_aiohttp_connector(allow_insecure=False)) as session,
         session.post(
             url,
             headers={

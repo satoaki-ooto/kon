@@ -7,7 +7,7 @@ All notable changes to this project will be documented in this file.
 ### Added
 
 - Added opt-in `llm.tls.system_certs` to build LLM HTTP clients on the operating system certificate store for enterprise networks with TLS inspection; mutually exclusive with `insecure_skip_verify` - @satoaki-ooto.
-- Extended `llm.tls` options to the Copilot SDK clients, Codex streaming transports, and OAuth token flows, and made custom LLM HTTP clients follow redirects like the SDK defaults.
+- Extended `llm.tls` options to the Copilot SDK clients, Codex streaming transports, and OAuth token flows; OAuth endpoints always keep certificate verification even with `insecure_skip_verify`. Custom LLM HTTP clients now follow redirects like the SDK defaults.
 
 ## 0.4.3 - 2026-09-21
 

@@ -1,10 +1,13 @@
 import json
+import ssl
 import time
 from pathlib import Path
 from typing import Any
 
+import aiohttp
 import pytest
 
+from kon.config import Config, reset_config, set_config
 from kon.llm.oauth import xai as xai_oauth
 
 
@@ -156,3 +159,41 @@ async def test_xai_login_rejects_untrusted_verification_uri(
 
     with pytest.raises(RuntimeError, match="Untrusted verification URI"):
         await xai_oauth.start_xai_device_flow()
+
+
+@pytest.mark.asyncio
+async def test_oauth_sessions_wire_shared_tls_connector(monkeypatch: pytest.MonkeyPatch) -> None:
+    connectors: list[Any] = []
+
+    class ProbeSession:
+        def __init__(self, **kwargs: Any) -> None:
+            connectors.append(kwargs.get("connector"))
+
+        async def __aenter__(self) -> "ProbeSession":
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        def post(self, url: str, **kwargs: Any) -> MockResponse:
+            return MockResponse(token_data())
+
+    monkeypatch.setattr(xai_oauth.aiohttp, "ClientSession", ProbeSession)
+    url = "https://auth.x.ai/oauth2/token"
+
+    try:
+        set_config(Config({}))
+        await xai_oauth._post_form(url, {})
+        assert connectors[-1] is None
+
+        set_config(Config({"llm": {"tls": {"insecure_skip_verify": True}}}))
+        await xai_oauth._post_form(url, {})
+        assert connectors[-1] is None
+
+        set_config(Config({"llm": {"tls": {"system_certs": True}}}))
+        await xai_oauth._post_form(url, {})
+        connector = connectors[-1]
+        assert isinstance(connector, aiohttp.TCPConnector)
+        assert isinstance(connector._ssl, ssl.SSLContext)
+    finally:
+        reset_config()

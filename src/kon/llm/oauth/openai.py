@@ -151,7 +151,7 @@ def _build_authorize_url(code_challenge: str, state: str, originator: str) -> st
 
 async def _exchange_code_for_tokens(code: str, verifier: str) -> OpenAICredentials:
     async with (
-        aiohttp.ClientSession(connector=make_aiohttp_connector()) as session,
+        aiohttp.ClientSession(connector=make_aiohttp_connector(allow_insecure=False)) as session,
         session.post(
             _TOKEN_URL,
             headers={"Content-Type": "application/x-www-form-urlencoded"},
@@ -193,7 +193,7 @@ async def _exchange_code_for_tokens(code: str, verifier: str) -> OpenAICredentia
 
 async def refresh_openai_token(creds: OpenAICredentials) -> OpenAICredentials:
     async with (
-        aiohttp.ClientSession(connector=make_aiohttp_connector()) as session,
+        aiohttp.ClientSession(connector=make_aiohttp_connector(allow_insecure=False)) as session,
         session.post(
             _TOKEN_URL,
             headers={"Content-Type": "application/x-www-form-urlencoded"},
