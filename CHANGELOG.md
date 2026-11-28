@@ -4,7 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
-- No changes yet.
+### Added
+
+- Added opt-in `llm.tls.system_certs` to build LLM HTTP clients on the operating system certificate store for enterprise networks with TLS inspection; mutually exclusive with `insecure_skip_verify` - @satoaki-ooto.
 
 ## 0.4.3 - 2026-09-21
 

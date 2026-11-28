@@ -235,6 +235,7 @@ openai_compat = "auto"
 anthropic_compat = "auto"
 
 [llm.tls]
+system_certs = false              # trust the OS certificate store (e.g. enterprise TLS inspection)
 insecure_skip_verify = false      # allow self-signed certs on local providers
 
 [llm.system_prompt]
