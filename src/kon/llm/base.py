@@ -80,9 +80,11 @@ def resolve_tls_setting() -> ssl.SSLContext | bool | None:
 
 
 def llm_timeout() -> httpx.Timeout:
-    # One timeout policy for every SDK constructor and custom client: the
-    # configured request timeout governs total time, connect keeps the SDK
-    # default 5s (capped by the configured value when it is smaller).
+    # One timeout policy for every SDK constructor and custom client: use the
+    # configured request timeout for httpx's read/write/pool timeouts, while
+    # connect keeps the SDK default 5s (capped by the configured value when it
+    # is smaller). These are per-operation limits, not an end-to-end deadline;
+    # streaming responses may run longer while data continues to arrive.
     timeout_seconds = kon_config.llm.request_timeout_seconds
     return httpx.Timeout(timeout_seconds, connect=min(5.0, timeout_seconds))
 
