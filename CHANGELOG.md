@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- Switched versioning from semantic versioning to CalVer (`YY.M.D.MICRO`).
+- Replaced the block-art logo with the plain text `kon`, defined in one place.
+
+### Removed
+
+- Removed the startup PyPI update check and the update-available notice.
+
 ### Added
 
 - Added opt-in `llm.tls.system_certs` to build LLM HTTP clients on the operating system certificate store for enterprise networks with TLS inspection; mutually exclusive with `insecure_skip_verify` - @satoaki-ooto.

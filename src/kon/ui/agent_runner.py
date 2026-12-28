@@ -70,7 +70,6 @@ class AgentRunnerMixin:
 
         def _update_queue_display(self) -> None: ...
         def _clear_approval_state(self) -> None: ...
-        def _show_pending_update_notice_if_idle(self) -> None: ...
         def _format_tool_result_text(
             self, message: ToolResultMessage
         ) -> tuple[str, str | None]: ...
@@ -104,7 +103,6 @@ class AgentRunnerMixin:
             chat.add_info_message("Agent not initialized")
             status.set_status("idle")
             self._is_running = False
-            self._show_pending_update_notice_if_idle()
             return
         current_prompt = prompt
         current_images = images
@@ -171,8 +169,6 @@ class AgentRunnerMixin:
             session_id = self._pending_session_switch_id
             self._pending_session_switch_id = None
             self.run_worker(self._load_session_by_id(session_id), exclusive=True)
-
-        self._show_pending_update_notice_if_idle()
 
     def _dequeue_next_prompt(self) -> tuple[str, str, list[ImageContent]] | None:
         # Steer messages take priority — drain steer queue first

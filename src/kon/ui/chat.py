@@ -21,10 +21,10 @@ from .blocks import (
     LaunchWarningsBlock,
     ThinkingBlock,
     ToolBlock,
-    UpdateAvailableBlock,
     UserBlock,
     stylize_badge_markers,
 )
+from .logo import LOGO
 
 MAX_CHILDREN = 300
 PRUNE_TO = 200
@@ -195,12 +195,8 @@ class ChatLog(VerticalScroll):
         muted = config.ui.colors.muted
 
         # Logo
-        logo_lines = ("░█░█░█▀█░█▀█", "░█▀▄░█░█░█░█", "░▀░▀░▀▀▀░▀░▀")
-        for i, line in enumerate(logo_lines):
-            info_text.append(line, style=accent)
-            if i == len(logo_lines) - 1:
-                info_text.append(f" v{version}", style=dim)
-            info_text.append("\n")
+        info_text.append(LOGO, style=accent)
+        info_text.append(f" v{version}\n", style=dim)
 
         if config.ui.show_welcome_shortcuts:
             info_text.append("\n")
@@ -412,15 +408,6 @@ class ChatLog(VerticalScroll):
         block = HandoffLinkBlock(
             label=label, target_session_id=target_session_id, query=query, direction=direction
         )
-        self.mount(block)
-        self._scroll_if_anchored(animate=False)
-        self._prune_if_needed()
-        return block
-
-    def add_update_available_message(
-        self, latest_version: str, changelog_url: str | None = None
-    ) -> UpdateAvailableBlock:
-        block = UpdateAvailableBlock(latest_version, changelog_url=changelog_url)
         self.mount(block)
         self._scroll_if_anchored(animate=False)
         self._prune_if_needed()

@@ -1,4 +1,4 @@
-"""Background startup chores: binary download, update check, file-path scan,
+"""Background startup chores: binary download, file-path scan,
 git-branch refresh and launch warnings."""
 
 from __future__ import annotations
@@ -10,15 +10,11 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from kon import update_available_binaries
 from kon.tools_manager import ensure_tools
-from kon.version import PACKAGE_NAME, VERSION
 
-from ..update_check import get_newer_pypi_version
 from .blocks import LaunchWarning
 from .chat import ChatLog
 from .input import InputBox
 from .widgets import InfoBar
-
-_CHANGELOG_URL = "https://github.com/0xku/kon/blob/main/CHANGELOG.md"
 
 
 class StartupMixin:
@@ -26,8 +22,6 @@ class StartupMixin:
     _fd_path: str | None
     _is_running: bool
     _startup_complete: bool
-    _update_notice_shown: bool
-    _pending_update_notice_version: str | None
     _git_branch_refresh_inflight: bool
     _launch_warnings: list[LaunchWarning]
 
@@ -81,27 +75,6 @@ class StartupMixin:
         if not self._fd_path and paths.get("fd"):
             self._fd_path = paths["fd"]
             self.query_one("#input-box", InputBox).set_fd_path(self._fd_path)
-
-    async def _check_for_updates(self) -> None:
-        latest = await get_newer_pypi_version(PACKAGE_NAME, VERSION)
-        if latest is None:
-            return
-
-        self._pending_update_notice_version = latest
-        self.call_later(self._show_pending_update_notice_if_idle)
-
-    def _show_pending_update_notice_if_idle(self) -> None:
-        if not self._startup_complete or self._is_running:
-            return
-        if self._update_notice_shown or self._pending_update_notice_version is None:
-            return
-
-        chat = self.query_one("#chat-log", ChatLog)
-        chat.add_update_available_message(
-            self._pending_update_notice_version, changelog_url=_CHANGELOG_URL
-        )
-        self._update_notice_shown = True
-        self._pending_update_notice_version = None
 
     def _add_launch_warning(
         self, message: str, *, severity: Literal["warning", "error"] = "warning"

@@ -18,8 +18,6 @@ class FakeChat:
         self.warnings: list[str] = []
         self.launch_warnings: list[object] = []
         self.statuses: list[str] = []
-        self.versions: list[str] = []
-        self.changelog_urls: list[str | None] = []
 
     def add_compaction_message(self, tokens_before: int) -> None:
         self.compaction_tokens = tokens_before
@@ -31,12 +29,6 @@ class FakeChat:
             self.warnings.append(message)
         else:
             self.infos.append(message)
-
-    def add_update_available_message(
-        self, latest_version: str, changelog_url: str | None = None
-    ) -> None:
-        self.versions.append(latest_version)
-        self.changelog_urls.append(changelog_url)
 
     def add_launch_warnings(self, warnings) -> None:
         self.launch_warnings.extend(warnings)
