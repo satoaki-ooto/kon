@@ -60,7 +60,7 @@ Kon is a minimal coding agent focused on a tiny core prompt, a small built-in to
 ### Install
 
 ```bash
-uv tool install kon-coding-agent
+uv tool install git+https://github.com/satoaki-ooto/kon
 ```
 
 ### Run
@@ -157,7 +157,7 @@ In this mode tools run **auto-approved** (no confirmation prompts). The final as
 ### Install from source
 
 ```bash
-git clone https://github.com/kuutsav/kon
+git clone https://github.com/satoaki-ooto/kon
 cd kon
 uv tool install .
 ```
@@ -170,7 +170,7 @@ uv tool install .
 Run the test suite through `uv` so the dev dependencies are active — `pytest-asyncio` comes from the dev group, and a bare `pytest` without it fails every async test:
 
 ```bash
-git clone https://github.com/kuutsav/kon
+git clone https://github.com/satoaki-ooto/kon
 cd kon
 uv sync --dev
 uv run python -m pytest
