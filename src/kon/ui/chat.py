@@ -21,7 +21,6 @@ from .blocks import (
     LaunchWarningsBlock,
     ThinkingBlock,
     ToolBlock,
-    UpdateAvailableBlock,
     UserBlock,
     stylize_badge_markers,
 )
@@ -412,15 +411,6 @@ class ChatLog(VerticalScroll):
         block = HandoffLinkBlock(
             label=label, target_session_id=target_session_id, query=query, direction=direction
         )
-        self.mount(block)
-        self._scroll_if_anchored(animate=False)
-        self._prune_if_needed()
-        return block
-
-    def add_update_available_message(
-        self, latest_version: str, changelog_url: str | None = None
-    ) -> UpdateAvailableBlock:
-        block = UpdateAvailableBlock(latest_version, changelog_url=changelog_url)
         self.mount(block)
         self._scroll_if_anchored(animate=False)
         self._prune_if_needed()

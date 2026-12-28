@@ -172,8 +172,6 @@ class Kon(
         self._exit_hints: list[str] = []
         self._session_start_time: float | None = None
 
-        self._pending_update_notice_version: str | None = None
-        self._update_notice_shown = False
         self._startup_complete = False
         self._git_branch_refresh_inflight = False
         self._launch_warnings: list[LaunchWarning] = []
@@ -324,7 +322,6 @@ class Kon(
             self.run_worker(self._collect_file_paths(), exclusive=False)
 
         self.run_worker(self._ensure_binaries(), exclusive=False)
-        self.run_worker(self._check_for_updates(), exclusive=False)
 
         try:
             init_result = self._runtime.initialize(
@@ -384,7 +381,6 @@ class Kon(
         self.set_interval(_GIT_BRANCH_REFRESH_INTERVAL_SECONDS, self._refresh_git_branch)
 
         self._startup_complete = True
-        self._show_pending_update_notice_if_idle()
         input_box.focus()
 
         import gc

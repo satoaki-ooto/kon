@@ -46,7 +46,6 @@ async def test_agent_initialization_failure_restores_idle_status() -> None:
     runner._is_running = True
     runner._runtime = Mock()
     runner._runtime.prepare_for_run.return_value = None
-    runner._show_pending_update_notice_if_idle = Mock()
     chat = Mock()
     status = Mock()
     info_bar = Mock()
@@ -58,7 +57,6 @@ async def test_agent_initialization_failure_restores_idle_status() -> None:
     chat.add_info_message.assert_called_once_with("Agent not initialized")
     status.set_status.assert_called_once_with("idle")
     assert runner._is_running is False
-    runner._show_pending_update_notice_if_idle.assert_called_once_with()
 
 
 @pytest.mark.asyncio

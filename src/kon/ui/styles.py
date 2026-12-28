@@ -76,7 +76,6 @@ Screen {{
 .thinking-block Label,
 .content-block Label,
 .user-block Label,
-.update-available-block Label,
 .launch-warnings-block Label,
 .tool-block Label,
 .handoff-link-block Label {{
@@ -92,14 +91,6 @@ Screen {{
 
 .user-block.skill-trigger-message {{
     background: {colors.editor};
-}}
-
-/* Update available message */
-.update-available-block {{
-    padding: 0 1;
-    margin: 1 0 0 0;
-    border-top: solid {colors.notice};
-    border-bottom: solid {colors.notice};
 }}
 
 /* Launch warnings */
