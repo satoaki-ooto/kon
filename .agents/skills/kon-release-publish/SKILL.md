@@ -9,17 +9,17 @@ Use this skill when the user asks to cut a new Kon version, tag it, publish to P
 
 ## Inputs to confirm
 
-- Target version (example: `0.2.1`)
-- Base range for notes (usually previous tag, example: `v0.2.0..HEAD`)
+- Target version (example: `26.12.28.0`)
+- Base range for notes (usually previous tag, example: `v0.4.3..HEAD`)
 - Whether to push `main`
 - Whether to publish to PyPI now
 - Whether to create GitHub release now
 
 ## Versioning requirement
 
-- Kon's update check only supports strict numeric `MAJOR.MINOR.PATCH` versions such as `0.2.7` and `0.3.0`.
-- Do **not** cut releases with PyPI/PEP 440 prerelease or suffix forms like `0.3.0rc1`, `0.3.0b1`, `0.3.0.post1`, or `0.3.0.dev1` unless the update-check logic is updated first.
-- Even though PyPI commonly allows those formats, Kon releases should continue following plain `X.Y.Z` so update detection stays correct.
+- Kon uses CalVer in the form `YY.M.D.MICRO`, for example `26.12.28.0`.
+- `YY.M.D` is the release date without zero padding. `MICRO` starts at `0` and increases for each additional release on the same day.
+- Do not add prerelease or suffix forms such as `rc1`, `.post1`, or `.dev1`.
 
 ## Files to bump
 

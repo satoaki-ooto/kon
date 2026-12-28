@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- Switched versioning from semantic versioning to CalVer (`YY.M.D.MICRO`).
+
 ### Removed
 
 - Removed the startup PyPI update check and the update-available notice.
