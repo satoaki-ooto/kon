@@ -10,8 +10,7 @@ from rich.console import Console
 from kon import config
 
 from .app import Kon
-
-_LOGO = ["░█░█░█▀█░█▀█", "░█▀▄░█░█░█░█", "░▀░▀░▀▀▀░▀░▀"]
+from .logo import LOGO
 
 
 def _format_duration(seconds: float) -> str:
@@ -63,13 +62,10 @@ def _print_exit_message(
     if not info_lines:
         return
 
-    while len(info_lines) < len(_LOGO):
-        info_lines.append("")
-
     console.print()
-    for logo_line, info_line in zip(_LOGO, info_lines, strict=False):
-        padding = "  " if info_line else ""
-        console.print(f"  [{logo_color}]{logo_line}[/{logo_color}]{padding}{info_line}")
+    for index, info_line in enumerate(info_lines):
+        label = LOGO if index == 0 else " " * len(LOGO)
+        console.print(f"  [{logo_color}]{label}[/{logo_color}]  {info_line}")
     console.print()
 
 

@@ -24,6 +24,7 @@ from .blocks import (
     UserBlock,
     stylize_badge_markers,
 )
+from .logo import LOGO
 
 MAX_CHILDREN = 300
 PRUNE_TO = 200
@@ -194,12 +195,8 @@ class ChatLog(VerticalScroll):
         muted = config.ui.colors.muted
 
         # Logo
-        logo_lines = ("░█░█░█▀█░█▀█", "░█▀▄░█░█░█░█", "░▀░▀░▀▀▀░▀░▀")
-        for i, line in enumerate(logo_lines):
-            info_text.append(line, style=accent)
-            if i == len(logo_lines) - 1:
-                info_text.append(f" v{version}", style=dim)
-            info_text.append("\n")
+        info_text.append(LOGO, style=accent)
+        info_text.append(f" v{version}\n", style=dim)
 
         if config.ui.show_welcome_shortcuts:
             info_text.append("\n")

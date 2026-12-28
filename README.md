@@ -5,11 +5,7 @@
 >
 > Kon still makes for a great study into how to make a good coding agent. Please consider forking and maintaining it if you still decide to use it.
 
-<pre align="center">
-░█░█░█▀█░█▀█
-░█▀▄░█░█░█░█
-░▀░▀░▀▀▀░▀░▀
-</pre>
+<h1 align="center">kon</h1>
 
 <p align="center">Minimal coding agent harness</p>
 <p align="center">

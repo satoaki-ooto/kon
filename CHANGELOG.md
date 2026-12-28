@@ -7,6 +7,7 @@ All notable changes to this project will be documented in this file.
 ### Changed
 
 - Switched versioning from semantic versioning to CalVer (`YY.M.D.MICRO`).
+- Replaced the block-art logo with the plain text `kon`, defined in one place.
 
 ### Removed
 
