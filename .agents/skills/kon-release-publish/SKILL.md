@@ -1,18 +1,17 @@
 ---
 name: kon-release-publish
-description: Tag, publish to PyPI, and create GitHub release for Kon with validation and rollback-safe steps
+description: Tag and create GitHub release for Kon with validation and rollback-safe steps
 ---
 
-# Kon Release + PyPI Publish
+# Kon Release
 
-Use this skill when the user asks to cut a new Kon version, tag it, publish to PyPI, and/or create a GitHub release.
+Use this skill when the user asks to cut a new Kon version, tag it, and/or create a GitHub release.
 
 ## Inputs to confirm
 
 - Target version (example: `26.12.28.0`)
 - Base range for notes (usually previous tag, example: `v0.4.3..HEAD`)
 - Whether to push `main`
-- Whether to publish to PyPI now
 - Whether to create GitHub release now
 
 ## Versioning requirement
@@ -59,18 +58,7 @@ Use this skill when the user asks to cut a new Kon version, tag it, publish to P
    - `git push origin main`
    - `git push origin v<version>`
 
-8. **Build + verify artifacts**
-   - `rm -rf dist && uv build`
-   - `uv run python -m twine check dist/*`
-
-9. **Publish to PyPI**
-   - Prefer token file if present (example `~/.pypi-token`):
-   - `TWINE_USERNAME=__token__ TWINE_PASSWORD="$(< ~/.pypi-token)" uv run python -m twine upload dist/*`
-   - Verify:
-     - `https://pypi.org/project/kon-coding-agent/<version>/`
-     - `https://pypi.org/pypi/kon-coding-agent/json` reports latest version
-
-10. **Create GitHub release**
+8. **Create GitHub release**
    - If token exists at `~/.github-token`, call Releases API:
    - `POST /repos/<owner>/<repo>/releases` with:
      - `tag_name: v<version>`
@@ -85,7 +73,7 @@ Use this skill when the user asks to cut a new Kon version, tag it, publish to P
   - Tag = git ref in repository
   - Release = GitHub object attached to a tag (notes/assets)
 - You can do either independently, but most projects do both together for user-facing releases.
-- If PyPI publish succeeds but GitHub release fails, do **not** retag/re-publish. Just fix auth and create the release for the existing tag.
+- If the tag is pushed but GitHub release fails, do **not** retag. Just fix auth and create the release for the existing tag.
 
 ## Output checklist to report
 
@@ -94,5 +82,4 @@ Use this skill when the user asks to cut a new Kon version, tag it, publish to P
 - Checks passed
 - Commit hash
 - Tag created and pushed
-- PyPI upload URL
 - GitHub release URL (or exact error + remediation)
