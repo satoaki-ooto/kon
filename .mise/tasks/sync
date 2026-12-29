@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+#MISE description="Sync Python dependencies with uv"
+set -euo pipefail
+
+exec uv sync --group dev "$@"

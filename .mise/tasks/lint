@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+#MISE description="Lint Python code with Ruff"
+set -euo pipefail
+
+if [ $# -eq 0 ]; then
+  exec uv run ruff check .
+else
+  exec uv run ruff check "$@"
+fi

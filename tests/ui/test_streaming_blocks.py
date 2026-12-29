@@ -22,8 +22,8 @@ MULTI_BLOCK_DOC = (
 
 def _capture_updates(block):
     updates: list[Text] = []
-    block._streaming_update_label = updates.append  # type: ignore[method-assign]
-    block.call_after_refresh = lambda callback: callback()  # type: ignore[method-assign]
+    block._streaming_update_label = updates.append
+    block.call_after_refresh = lambda callback: callback()
     return updates
 
 
@@ -93,8 +93,8 @@ def test_streaming_update_is_coalesced_until_refresh():
     block = ContentBlock()
     callbacks = []
     updates: list[Text] = []
-    block._streaming_update_label = updates.append  # type: ignore[method-assign]
-    block.call_after_refresh = callbacks.append  # type: ignore[method-assign]
+    block._streaming_update_label = updates.append  # ty: ignore[invalid-assignment]
+    block.call_after_refresh = callbacks.append  # ty: ignore[invalid-assignment]
 
     block._append_streaming("a\n")
     block._append_streaming("b\n")
@@ -169,8 +169,8 @@ def test_stale_flush_callback_after_finalize_is_ignored():
     block = ContentBlock()
     callbacks = []
     updates: list[Text] = []
-    block._streaming_update_label = updates.append  # type: ignore[method-assign]
-    block.call_after_refresh = callbacks.append  # type: ignore[method-assign]
+    block._streaming_update_label = updates.append  # ty: ignore[invalid-assignment]
+    block.call_after_refresh = callbacks.append  # ty: ignore[invalid-assignment]
 
     block._append_streaming("hello\n")
     block._flush_streaming()

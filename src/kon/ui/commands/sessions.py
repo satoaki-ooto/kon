@@ -225,11 +225,8 @@ class SessionCommands(CommandSupport):
         input_box.clear()
         input_box.set_autocomplete_enabled(False)
         input_box.set_completing(True)
-        selector.show(
-            tree,
-            self._runtime.session.leaf_id,
-            getattr(self, "size", None).height if getattr(self, "size", None) else 24,  # pyright: ignore[reportOptionalMemberAccess]
-        )
+        size = getattr(self, "size", None)
+        selector.show(tree, self._runtime.session.leaf_id, size.height if size else 24)
         self._selection_mode = SelectionMode.TREE
 
     def _show_resume_sessions(self) -> None:

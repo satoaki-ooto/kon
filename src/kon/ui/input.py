@@ -40,9 +40,9 @@ if TYPE_CHECKING:
 
 
 # Support both legacy ESC+CR and modern CSI-u sequences for modified Enter keys.
-ANSI_SEQUENCES_KEYS["\x1b\r"] = (SimpleNamespace(value="shift+enter"),)  # type: ignore[assignment]
-ANSI_SEQUENCES_KEYS["\x1b[13;3u"] = (SimpleNamespace(value="alt+enter"),)  # type: ignore[assignment]
-ANSI_SEQUENCES_KEYS["\x1b[13;2u"] = (SimpleNamespace(value="shift+enter"),)  # type: ignore[assignment]
+ANSI_SEQUENCES_KEYS["\x1b\r"] = (SimpleNamespace(value="shift+enter"),)  # ty: ignore[invalid-assignment]
+ANSI_SEQUENCES_KEYS["\x1b[13;3u"] = (SimpleNamespace(value="alt+enter"),)  # ty: ignore[invalid-assignment]
+ANSI_SEQUENCES_KEYS["\x1b[13;2u"] = (SimpleNamespace(value="shift+enter"),)  # ty: ignore[invalid-assignment]
 
 _PASTE_LINE_THRESHOLD = 5
 _PASTE_CHAR_THRESHOLD = 500
@@ -666,8 +666,9 @@ class InputBox(Vertical):
         if self._is_completing:
             if getattr(self.app, "_selection_mode", None) == "tree":
                 selector = self.app.query_one("#tree-selector")
-                if hasattr(selector, "action_cancel"):
-                    selector.action_cancel()  # pyright: ignore[reportAttributeAccessIssue]
+                cancel = getattr(selector, "action_cancel", None)
+                if callable(cancel):
+                    cancel()
                 return
             self._is_completing = False
             self._active_provider = None

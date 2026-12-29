@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+#MISE description="Run test suite with pytest"
+set -euo pipefail
+
+exec uv run python -m pytest "$@"

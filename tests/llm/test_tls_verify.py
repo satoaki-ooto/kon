@@ -19,7 +19,7 @@ def _restore_config():
 
 def _pool_ssl_context(client: httpx.AsyncClient) -> ssl.SSLContext:
     transport = cast(httpx.AsyncHTTPTransport, client._transport)
-    context = transport._pool._ssl_context
+    context = getattr(transport._pool, "_ssl_context", None)
     assert context is not None
     return context
 

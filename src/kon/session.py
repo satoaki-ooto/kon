@@ -14,6 +14,7 @@ Structure:
 
 from __future__ import annotations
 
+import builtins
 import json
 import re
 import uuid
@@ -242,7 +243,7 @@ class Session:
         return self._header.system_prompt if self._header else None
 
     @property
-    def tools(self) -> list[str] | None:
+    def tools(self) -> builtins.list[str] | None:
         return self._header.tools if self._header else None
 
     @property
@@ -403,14 +404,14 @@ class Session:
         self._append_entry(entry)
 
     @property
-    def entries(self) -> list[SessionEntry]:
+    def entries(self) -> builtins.list[SessionEntry]:
         return self.active_entries
 
     @property
-    def all_entries(self) -> list[SessionEntry]:
+    def all_entries(self) -> builtins.list[SessionEntry]:
         return list(self._entries)
 
-    def get_branch(self, leaf_id: str | None = None) -> list[SessionEntry]:
+    def get_branch(self, leaf_id: str | None = None) -> builtins.list[SessionEntry]:
         path: list[SessionEntry] = []
         current_id = self._leaf_id if leaf_id is None else leaf_id
         while current_id:
@@ -423,10 +424,10 @@ class Session:
         return path
 
     @property
-    def active_entries(self) -> list[SessionEntry]:
+    def active_entries(self) -> builtins.list[SessionEntry]:
         return self.get_branch()
 
-    def get_tree(self) -> list[TreeNode]:
+    def get_tree(self) -> builtins.list[TreeNode]:
         tree_entries = [entry for entry in self._entries if not isinstance(entry, LeafEntry)]
         nodes = {entry.id: TreeNode(entry=entry) for entry in tree_entries}
         roots: list[TreeNode] = []
@@ -445,7 +446,7 @@ class Session:
         return self._by_id.get(entry_id)
 
     @property
-    def messages(self) -> list[Message]:
+    def messages(self) -> builtins.list[Message]:
         """Messages for LLM context. If compaction exists, returns compacted view."""
         last_compaction: CompactionEntry | None = None
         for entry in reversed(self.active_entries):
@@ -479,7 +480,7 @@ class Session:
         return result
 
     @property
-    def all_messages(self) -> list[Message]:
+    def all_messages(self) -> builtins.list[Message]:
         """All messages regardless of compaction (for UI rendering)."""
         return [e.message for e in self.active_entries if isinstance(e, MessageEntry)]
 
@@ -612,7 +613,7 @@ class Session:
         model_id: str | None = None,
         thinking_level: str = "high",
         system_prompt: str | None = None,
-        tools: list[str] | None = None,
+        tools: builtins.list[str] | None = None,
     ) -> Session:
         session_id = str(uuid.uuid4())
         timestamp = _now_iso()
@@ -745,7 +746,7 @@ class Session:
         raise FileNotFoundError(f"Session not found: {session_id}")
 
     @classmethod
-    def list(cls, cwd: str) -> list[SessionInfo]:
+    def list(cls, cwd: str) -> builtins.list[SessionInfo]:
         sessions_dir = cls.get_sessions_dir(cwd)
         if not sessions_dir.exists():
             return []
@@ -854,7 +855,7 @@ class Session:
         model_id: str | None = None,
         thinking_level: str = "high",
         system_prompt: str | None = None,
-        tools: list[str] | None = None,
+        tools: builtins.list[str] | None = None,
     ) -> Session:
         return cls.create(
             cwd,

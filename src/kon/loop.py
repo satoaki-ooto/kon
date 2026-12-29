@@ -11,7 +11,7 @@ The loop ends on stop/error/interruption, compaction pause mode, or max turns.
 import asyncio
 import os
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -48,7 +48,7 @@ from .turn import run_single_turn
 
 
 def build_system_prompt(
-    cwd: str, context: Context | None = None, tools: list[BaseTool] | None = None
+    cwd: str, context: Context | None = None, tools: Sequence[BaseTool] | None = None
 ) -> str:
     now = datetime.now()
     date_time = now.strftime("%A, %B %d, %Y at %I:%M %p %Z").strip()

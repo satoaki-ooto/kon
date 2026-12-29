@@ -1,4 +1,4 @@
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from typing import Any, cast
 
 from anthropic import APIConnectionError, APIStatusError, AsyncAnthropic, RateLimitError
@@ -276,7 +276,7 @@ class AnthropicProvider(BaseProvider):
         except Exception as e:
             yield StreamError(error=format_error(e))
 
-    def _convert_messages(self, messages: list[Message]) -> list[MessageParam]:
+    def _convert_messages(self, messages: Sequence[Message]) -> list[MessageParam]:
         result: list[MessageParam] = []
 
         for msg in messages:
@@ -287,7 +287,7 @@ class AnthropicProvider(BaseProvider):
                 # Anthropic rejects replayed thinking blocks without signatures.
                 # Interrupted/malformed historical messages can contain such blocks,
                 # so we drop them and skip assistant entries that become empty.
-                if assistant_message["content"]:
+                if assistant_message["content"]:  # ty: ignore[truthiness-test-of-iterable]
                     result.append(assistant_message)
             elif isinstance(msg, ToolResultMessage):
                 # Anthropic requires tool results as user messages

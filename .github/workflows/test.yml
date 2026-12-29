@@ -15,13 +15,15 @@ jobs:
       with:
         python-version: "3.13"
     - name: Install dependencies
-      run: uv sync --group dev
+      run: uv sync --locked --group dev
+    - name: Lockfile check
+      run: uv lock --check
     - name: Ruff format
       run: uv run ruff format --check .
     - name: Ruff check
       run: uv run ruff check .
-    - name: Pyright
-      run: uv run python -m pyright .
+    - name: ty
+      run: uv run ty check
 
   test:
     runs-on: ubuntu-latest
@@ -35,6 +37,6 @@ jobs:
       with:
         python-version: ${{ matrix.python-version }}
     - name: Install dependencies
-      run: uv sync --group dev
+      run: uv sync --locked --group dev
     - name: Run tests
       run: uv run python -m pytest -s

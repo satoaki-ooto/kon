@@ -1,0 +1,9 @@
+[tools]
+uv = "latest"
+hk = "latest"
+
+[env]
+_.path = ["{{ config_root }}/.venv/bin"]
+
+[task_config]
+includes = [".mise/tasks"]

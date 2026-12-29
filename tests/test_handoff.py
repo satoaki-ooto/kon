@@ -72,7 +72,7 @@ class _TestCommandsApp(CommandsMixin):
         )
         self._runtime.provider = self._provider
         self._runtime.session = self._session
-        self._runtime.agent = self._agent
+        self._runtime.agent = self._agent  # ty: ignore[invalid-assignment]
         self._chat = chat
         self._input_box = input_box
         self._info_bar = info_bar or _FakeInfoBar()

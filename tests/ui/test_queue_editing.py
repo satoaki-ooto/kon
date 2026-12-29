@@ -1,6 +1,7 @@
 from collections import deque
 from typing import Any
 
+from kon.core.types import ImageContent
 from kon.ui.app import Kon
 
 
@@ -53,29 +54,29 @@ class FakeKon:
             return self.input_box
         raise AssertionError(f"Unexpected selector: {selector}")
 
-    def _queue_items(self) -> list[tuple[bool, int, str, str]]:
-        return Kon._queue_items(self)  # type: ignore[arg-type]
+    def _queue_items(self) -> list[tuple[bool, int, str, str, list[ImageContent]]]:
+        return Kon._queue_items(self)  # ty: ignore[invalid-argument-type]
 
     def _selected_queue_flat_index(self) -> int | None:
-        return Kon._selected_queue_flat_index(self)  # type: ignore[arg-type]
+        return Kon._selected_queue_flat_index(self)  # ty: ignore[invalid-argument-type]
 
     def _set_queue_selection_by_flat_index(self, flat_index: int | None) -> None:
-        Kon._set_queue_selection_by_flat_index(self, flat_index)  # type: ignore[arg-type]
+        Kon._set_queue_selection_by_flat_index(self, flat_index)  # ty: ignore[invalid-argument-type]
 
     def _update_queue_display(self) -> None:
-        Kon._update_queue_display(self)  # type: ignore[arg-type]
+        Kon._update_queue_display(self)  # ty: ignore[invalid-argument-type]
 
     def start_queue_edit(self) -> bool:
-        return Kon.start_queue_edit(self)  # type: ignore[arg-type]
+        return Kon.start_queue_edit(self)  # ty: ignore[invalid-argument-type]
 
     def finish_queue_edit(self, display_text: str, query_text: str) -> bool:
-        return Kon.finish_queue_edit(self, display_text, query_text)  # type: ignore[arg-type]
+        return Kon.finish_queue_edit(self, display_text, query_text)  # ty: ignore[invalid-argument-type]
 
     def cancel_queue_edit(self) -> bool:
-        return Kon.cancel_queue_edit(self)  # type: ignore[arg-type]
+        return Kon.cancel_queue_edit(self)  # ty: ignore[invalid-argument-type]
 
     def delete_selected_queue_item(self) -> bool:
-        return Kon.delete_selected_queue_item(self)  # type: ignore[arg-type]
+        return Kon.delete_selected_queue_item(self)  # ty: ignore[invalid-argument-type]
 
 
 def _queue(*items: str) -> deque[tuple[str, str]]:

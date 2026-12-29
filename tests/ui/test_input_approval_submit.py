@@ -32,7 +32,7 @@ class FakeInputBox:
 def test_empty_input_enter_forwards_to_pending_approval() -> None:
     input_box = FakeInputBox("")
 
-    InputBox.action_submit(input_box)  # type: ignore[arg-type]
+    InputBox.action_submit(input_box)  # ty: ignore[invalid-argument-type]
 
     assert input_box.app.keys == ["enter"]
     assert input_box.submitted is False
@@ -41,7 +41,7 @@ def test_empty_input_enter_forwards_to_pending_approval() -> None:
 def test_nonempty_input_enter_does_not_forward_to_pending_approval() -> None:
     input_box = FakeInputBox("hello")
 
-    InputBox.action_submit(input_box)  # type: ignore[arg-type]
+    InputBox.action_submit(input_box)  # ty: ignore[invalid-argument-type]
 
     assert input_box.app.keys == []
     assert input_box.submitted is True

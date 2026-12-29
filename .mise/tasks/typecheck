@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+#MISE description="Type check Python code with ty"
+#MISE alias="tc"
+set -euo pipefail
+
+exec uv run ty check "$@"

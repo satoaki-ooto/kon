@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+#MISE description="Format Python code with Ruff"
+#MISE alias="fmt"
+set -euo pipefail
+
+if [ $# -eq 0 ]; then
+  exec uv run ruff format .
+else
+  exec uv run ruff format "$@"
+fi

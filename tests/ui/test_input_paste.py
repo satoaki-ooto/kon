@@ -44,10 +44,10 @@ class _TestableInputBox(InputBox):
         self._fake_textarea = _FakeTextArea(text)
         self.posted_messages: list[InputBox.Submitted] = []
 
-    def query_one(self, *args, **kwargs):  # type: ignore[override]
+    def query_one(self, *args, **kwargs):
         return self._fake_textarea
 
-    def post_message(self, message: InputBox.Submitted):  # type: ignore[override]
+    def post_message(self, message: InputBox.Submitted):  # ty: ignore[incompatible-method-override]
         self.posted_messages.append(message)
 
 

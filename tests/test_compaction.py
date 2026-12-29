@@ -385,7 +385,7 @@ class _TestCommandsApp(CommandsMixin):
         )
         self._runtime.provider = self._provider
         self._runtime.session = self._session
-        self._runtime.agent = self._agent
+        self._runtime.agent = self._agent  # ty: ignore[invalid-assignment]
 
     def query_one(self, selector: str, cls):
         assert selector == "#chat-log"
