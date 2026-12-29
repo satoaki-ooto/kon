@@ -30,10 +30,10 @@
 
 # やること
 
-- **反復要約（Iterative Summarization）と `/handoff` の圧縮ビュー・出力予算クランプ対応**: 全生ログではなく「現在の圧縮後ビュー（前回の要約＋保持メッセージ＋新規メッセージ）」を入力として要約・引き継ぎプロンプトを生成し、出力トークン予算クランプおよび空出力／ストリームエラー時の履歴保護ガードを両方に適用する。
+- **反復要約（Iterative Summarization）と `/handoff` の圧縮ビュー・出力予算クランプ対応**: 全生ログではなく「現在の圧縮後ビュー（前回の要約＋保持メッセージ＋新規メッセージ）」を入力として要約・引き継ぎプロンプトを生成し、出力トークン予算クランプ、全経路でのストリーム解放（`aclose()`）、および非 `STOP` 終了（`LENGTH` / `ERROR` 等）・空出力・ストリームエラー時の履歴保護ガードを両方に適用する。
 - **直近コンテキスト保持（`keep_recent_tokens`）**: `[compaction] keep_recent_tokens = 20000` を設定に追加し、プロバイダのメッセージ整合性制約（ツール呼び出しと結果のペア等）を壊さない `UserMessage` 境界で直近メッセージを保持する。
 - **セッションスキーマ `version = 2`（`CURRENT_VERSION = 2`）の導入・バージョン検証・エントリ形状判別**: 旧バージョンの `kon` が新しい圧縮セッションを不完全な文脈のまま黙って再開することを防ぐため、新規セッションのバージョンを `2` に引き上げて読み込み時のバージョン範囲検証（`1`〜`2`）を導入するとともに、`CompactionEntry` はエントリ自身の形状で新旧を判別して v1 再開セッションへの追記混在も安全に扱う。
-- **要約・Handoff 時の `tools` 維持と異常系フォールバック**: 本ループと同一のツール定義を渡して Prefix Cache を維持し、モデルが誤ってツール呼び出し（`stop_reason == TOOL_USE`、前置きテキスト付きを含む）または空テキストを返した場合は `tools=None` で1回だけ再試行する（それでもツール呼び出しや空テキストなら中止して生履歴を保護する）。
+- **要約・Handoff 時の `tools` 維持と異常系フォールバック**: 本ループと同一のツール定義を渡して Prefix Cache を維持し、初回がツール呼び出し（`stop_reason == TOOL_USE`、前置きテキスト付きを含む）または（`STOP` かつ空テキスト）だった場合のみ初回ストリームを閉じて `tools=None` で1回だけ再試行する（`LENGTH` / `ERROR` 等は再試行せず即中止し、再試行結果も `STOP` かつ非空テキストでなければ中止して生履歴を保護する）。
 - **システムプロンプトの単一生成・ライフサイクル整合と静的／動的ブロック分離**:
   - `/new`・`/clear`・`/handoff` のすべてで、コンテキストを再読み込みしてシステムプロンプトを1回だけ生成し、`Agent` と新セッションヘッダの双方に同一値を設定する。
   - システムプロンプトを「静的領域（基本プロンプト・ツールガイドライン・`AGENTS.md`・名前順ソート済みスキル）」と「動的領域（Git コンテキスト・日付粒度の現在日 `%A, %Y-%m-%d`・作業ディレクトリ）」に分離し、Anthropic 系プロバイダでは静的領域の末尾にキャッシュブレークポイントを配置する。
@@ -143,20 +143,20 @@ sequenceDiagram
 
 - 新規作成するセッションヘッダの既定バージョン定数（`CURRENT_VERSION`）を `2` とする。
 - `Session` 読み込み時にヘッダバージョンの範囲検証を行う。受理するのは `1` と `2` のみとし、`version < 1` または `version > 2` の値は明示的な `ValueError` を送出して読み込みを拒否する。
-- 新形式の `CompactionEntry` は、直近保持の先頭エントリを表す nullable な識別子（`kept_from_entry_id: str | None`）を持ち、保持なしの場合も含め JSON 上に必ず `"kept_from_entry_id"` キー（文字列または `null`、`exclude_none` しない）を出力する。旧バージョンで必須文字列だった `first_kept_entry_id` フィールドは `null` としても一切出力しない。また書き出し時に選ばれる `kept_from_entry_id` は必ず現在の圧縮ビュー内（前回の圧縮境界以降）のエントリとする。
+- 新形式の `CompactionEntry` は、直近保持の先頭エントリを表す nullable な識別子（`kept_from_entry_id: str | None`）を持ち、保持なしの場合も含め JSON 上に必ず `"kept_from_entry_id"` キー（文字列または `null`、`exclude_none` しない）を出力する。旧バージョンで必須文字列だった `first_kept_entry_id` フィールドは `null` としても一切出力しない。また書き出し時に選ばれる `kept_from_entry_id` は必ず現在の圧縮ビュー内（前回の圧縮で保持された先頭エントリ、または前回保持なしなら前回の `CompactionEntry` 直後以降）のエントリとする。
 - **混在セッション・シリアライズ形状判別・不正参照フォールバックの契約**:
   - `CompactionEntry` の復元解釈はヘッダの `version` 値ではなく **エントリ自身のキー有無（形状）** で決定する。
     - `"kept_from_entry_id"` キーが存在する（値が文字列または `null`）: 新形式として扱う（手編集等で両キーが同時に存在する場合も `"kept_from_entry_id"` を優先する）。`null` なら保持なし、文字列なら指定エントリ以降を保持する。
     - `"first_kept_entry_id"` キーのみが存在する: 旧形式として常に「直近保持なし（圧縮エントリ以降のみ保持）」として扱う。
     - どちらのキーも存在しない（または型不正）: バリデーションエラーとして読み込みを拒否する。
-  - **未解決・非 `UserMessage` 参照の安全なフォールバック**: `kept_from_entry_id` が非 `null` であっても、`active_entries` 上で当該 `CompactionEntry` より前の位置に存在しない場合や、`UserMessage` を保持する `MessageEntry` 以外を指している場合（ツリー移動や手編集・破損等）は、例外で読み込みを止めず警告を記録した上で「保持なし（`None` 相当）」にフォールバックする。
+  - **未解決・範囲外・非 `UserMessage` 参照の安全なフォールバック**: `kept_from_entry_id` が非 `null` であっても、`active_entries` 上で直前の圧縮ビュー有効範囲内（前回の圧縮の実効保持開始点以降かつ当該 `CompactionEntry` より前）に存在しない場合や、`UserMessage` を保持する `MessageEntry` 以外を指している場合（ツリー移動や手編集・破損等）は、例外で読み込みを止めず警告を記録した上で「保持なし（`None` 相当）」にフォールバックする。
   - これにより、既存の `version = 1` セッションを新しい `kon` で `/resume` して追記式のまま新 Compaction を実行した場合（v1 ヘッダ＋新形式 `CompactionEntry` の混在ファイル）でも、再読み込み時に直近保持メッセージが黙って欠落しない。
   - 一方、バージョン検証を持たない既存の旧 `kon`（v1 実装）で新形式の `CompactionEntry` を含むセッション（保持なしの `"kept_from_entry_id": null` を含む）を開いた場合は、旧必須キー `first_kept_entry_id` 欠落によるバリデーションエラーで確実に停止し、中途半端な文脈での再開を防ぐ。
 
 ### 2. カットポイント探索と反復要約（`Compaction` / `Handoff` / `Config`）
 
 - **設定契約と次ターン保持予算のクランプ式**: `[compaction]` に `keep_recent_tokens = 20000`（0 以上の整数、負数はバリデーションエラーで拒否）を追加する。
-  - `usable = context_window - min(buffer_tokens, max_output_tokens, context_window // 4)`（`is_overflow` と同一）とし、要約出力予約枠 `R`（`fit_output_tokens` 適用後のプロバイダ出力上限または `buffer_tokens` の小さい方）を固定で見積もることでカット位置との循環依存を避ける。
+  - `usable = context_window - min(buffer_tokens, max_output_tokens, context_window // 4)`（`is_overflow` と同一）とし、要約出力予約枠 `R`（`fit_output_tokens` 適用後のプロバイダ出力上限、未設定時は `buffer_tokens`）を固定で見積もることでカット位置との循環依存を避ける（要約リクエスト側の `summary_max_tokens` も同じ上限 `R` 以下に抑えられるため整合する）。
   - 次ターンに持ち越す保持予算は `keep_budget = min(keep_recent_tokens, floor(usable * 0.30), usable - est(system + tools) - R - est(合成要約ペアの固定文言 + 続行メッセージ))` とする。これにより、圧縮直後の次ターンが即座に再 overflow する事態を防ぐ。
   - `keep_recent_tokens = 0`、`keep_budget <= 0`、または 1 ユーザーターン内の単一巨大ツールループで条件を満たす `UserMessage` 境界が存在しない場合は、中止せず保持なし（`kept_from_entry_id = None`）にフォールバックする。
 - **カット境界の不変条件**: 保持範囲の先頭は必ず **`UserMessage` エントリ** とする。これにより、全プロバイダで 400 エラーの原因となる「孤立した `tool_result` / `function_call_output`」「署名付き `thinking` / `redacted_thinking` や `reasoning` アイテムの分断」「要約アシスタント直後の連続アシスタントロール」を構造的に排除する。
