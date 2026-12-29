@@ -103,12 +103,14 @@ sequenceDiagram
   Comp->>Comp: 末尾から UserMessage 境界を逆順探索 (keep_recent_tokens <= min(設定値, usable * 30%))
   Comp->>LLM: カット前ビュー + 要約指示 (新規 or 更新) + 本ループと同一 tools
   Note over Comp,LLM: OpenAI 系はカット前全履歴、Anthropic 系は tools + 静的 system (および保持なし時や TTL 内のカット前境界) がヒット
-  alt stop_reason != TOOL_USE かつ非空テキストが返却された場合
-    LLM-->>Comp: 要約テキスト
-  else stop_reason == TOOL_USE または空テキストだった場合
-    LLM-->>Comp: 不完全応答 (tool_use または空テキスト)
+  alt stop_reason == STOP かつ非空テキストが返却された場合
+    LLM-->>Comp: 要約テキスト (finally で stream.aclose())
+  else stop_reason == TOOL_USE または (STOP かつ空テキスト) だった場合
+    LLM-->>Comp: ツール呼び出しまたは空テキスト (finally で初回 stream.aclose())
     Comp->>LLM: tools=None にフォールバックして1回だけ再要約
-    LLM-->>Comp: 要約テキスト（ここでも tool_use / 空なら aborted として中止・生履歴保護）
+    LLM-->>Comp: 要約テキスト（STOP かつ非空でなければ aborted として中止・生履歴保護）
+  else stop_reason が LENGTH / ERROR 等または StreamError の場合
+    LLM-->>Comp: 途中切断またはエラー (finally で stream.aclose() し再試行せず中止・生履歴保護)
   end
   Comp->>Sess: CompactionEntry (kept_from_entry_id) を追記
   Note over Sess: 次ターン以降の圧縮ビュー = 要約ペア + kept_from_entry_id 以降の履歴
@@ -141,29 +143,34 @@ sequenceDiagram
 
 - 新規作成するセッションヘッダの既定バージョン定数（`CURRENT_VERSION`）を `2` とする。
 - `Session` 読み込み時にヘッダバージョンの範囲検証を行う。受理するのは `1` と `2` のみとし、`version < 1` または `version > 2` の値は明示的な `ValueError` を送出して読み込みを拒否する。
-- 新形式の `CompactionEntry` は、直近保持の先頭エントリを表す nullable な識別子（`kept_from_entry_id: str | None`）を持ち、旧バージョンで必須文字列だった `first_kept_entry_id` フィールドは出力しない。
-- **混在セッションと追記不変条件（append-only）の整合**:
-  - `CompactionEntry` の復元解釈はヘッダの `version` 値ではなく **エントリ自身の形状** で決定する。すなわち `first_kept_entry_id` のみを持つ旧形式エントリは常に「直近保持なし（圧縮エントリ以降のみ保持）」として扱い、`kept_from_entry_id` を持つ新形式エントリは `None` なら保持なし、ID があればその `UserMessage` エントリ以降を保持する。
+- 新形式の `CompactionEntry` は、直近保持の先頭エントリを表す nullable な識別子（`kept_from_entry_id: str | None`）を持ち、保持なしの場合も含め JSON 上に必ず `"kept_from_entry_id"` キー（文字列または `null`、`exclude_none` しない）を出力する。旧バージョンで必須文字列だった `first_kept_entry_id` フィールドは `null` としても一切出力しない。また書き出し時に選ばれる `kept_from_entry_id` は必ず現在の圧縮ビュー内（前回の圧縮境界以降）のエントリとする。
+- **混在セッション・シリアライズ形状判別・不正参照フォールバックの契約**:
+  - `CompactionEntry` の復元解釈はヘッダの `version` 値ではなく **エントリ自身のキー有無（形状）** で決定する。
+    - `"kept_from_entry_id"` キーが存在する（値が文字列または `null`）: 新形式として扱う（手編集等で両キーが同時に存在する場合も `"kept_from_entry_id"` を優先する）。`null` なら保持なし、文字列なら指定エントリ以降を保持する。
+    - `"first_kept_entry_id"` キーのみが存在する: 旧形式として常に「直近保持なし（圧縮エントリ以降のみ保持）」として扱う。
+    - どちらのキーも存在しない（または型不正）: バリデーションエラーとして読み込みを拒否する。
+  - **未解決・非 `UserMessage` 参照の安全なフォールバック**: `kept_from_entry_id` が非 `null` であっても、`active_entries` 上で当該 `CompactionEntry` より前の位置に存在しない場合や、`UserMessage` を保持する `MessageEntry` 以外を指している場合（ツリー移動や手編集・破損等）は、例外で読み込みを止めず警告を記録した上で「保持なし（`None` 相当）」にフォールバックする。
   - これにより、既存の `version = 1` セッションを新しい `kon` で `/resume` して追記式のまま新 Compaction を実行した場合（v1 ヘッダ＋新形式 `CompactionEntry` の混在ファイル）でも、再読み込み時に直近保持メッセージが黙って欠落しない。
-  - 一方、バージョン検証を持たない既存の旧 `kon`（v1 実装）で新形式の `CompactionEntry` を含むセッション（新規 v2 セッションおよび上記の混在セッションの双方）を開いた場合は、旧必須キー `first_kept_entry_id` 欠落によるバリデーションエラーで確実に停止し、中途半端な文脈での再開を防ぐ。
+  - 一方、バージョン検証を持たない既存の旧 `kon`（v1 実装）で新形式の `CompactionEntry` を含むセッション（保持なしの `"kept_from_entry_id": null` を含む）を開いた場合は、旧必須キー `first_kept_entry_id` 欠落によるバリデーションエラーで確実に停止し、中途半端な文脈での再開を防ぐ。
 
 ### 2. カットポイント探索と反復要約（`Compaction` / `Handoff` / `Config`）
 
-- **設定契約**: `[compaction]` に `keep_recent_tokens = 20000`（0 以上の整数、負数はバリデーションエラーで拒否）を追加する。
-  - 実効保持上限は `min(keep_recent_tokens, usable_context_window * 0.30)` とし、さらに「システムプロンプト＋ツール定義＋要約見込み＋保持範囲＋続行メッセージ」が `usable_context_window` に収まるようクランプする。これにより、圧縮直後の次ターンが即座に再 overflow する事態を防ぐ。
-  - `keep_recent_tokens = 0` の場合、または 1 ユーザーターン内の単一巨大ツールループで条件を満たす `UserMessage` 境界が存在しない場合は、保持なし（`kept_from_entry_id = None`）にフォールバックする。
+- **設定契約と次ターン保持予算のクランプ式**: `[compaction]` に `keep_recent_tokens = 20000`（0 以上の整数、負数はバリデーションエラーで拒否）を追加する。
+  - `usable = context_window - min(buffer_tokens, max_output_tokens, context_window // 4)`（`is_overflow` と同一）とし、要約出力予約枠 `R`（`fit_output_tokens` 適用後のプロバイダ出力上限または `buffer_tokens` の小さい方）を固定で見積もることでカット位置との循環依存を避ける。
+  - 次ターンに持ち越す保持予算は `keep_budget = min(keep_recent_tokens, floor(usable * 0.30), usable - est(system + tools) - R - est(合成要約ペアの固定文言 + 続行メッセージ))` とする。これにより、圧縮直後の次ターンが即座に再 overflow する事態を防ぐ。
+  - `keep_recent_tokens = 0`、`keep_budget <= 0`、または 1 ユーザーターン内の単一巨大ツールループで条件を満たす `UserMessage` 境界が存在しない場合は、中止せず保持なし（`kept_from_entry_id = None`）にフォールバックする。
 - **カット境界の不変条件**: 保持範囲の先頭は必ず **`UserMessage` エントリ** とする。これにより、全プロバイダで 400 エラーの原因となる「孤立した `tool_result` / `function_call_output`」「署名付き `thinking` / `redacted_thinking` や `reasoning` アイテムの分断」「要約アシスタント直後の連続アシスタントロール」を構造的に排除する。
-- **トークン見積もり**: 個別メッセージにはトークン実測値がないため、`文字数 / 4`（画像コンテンツは固定トークン見積もり）をベースに、同一圧縮区間内に実測 `usage` を持つ `AssistantMessage` が存在する場合は `直近実測コンテキストトークン数 / 現ビュー全体の文字数見積もり`（下限 `1.0`）で保守側に較正する。
-- **反復要約・Handoff 入力・出力クランプ・空応答保護**:
-  - Compaction は `all_messages` ではなく、現在の圧縮ビューのうちカットポイントより前のメッセージ列のみを要約対象にする。対象範囲に前回の要約ペアが含まれる場合は、「既存要約を更新・統合する」旨を明示した更新用プロンプトを使用し、出力トークン予算もカット前入力見積もりに基づいてクランプする。
-  - `/handoff` も `all_messages` ではなく現在の圧縮ビュー全体を入力とし、入力トークン見積もりに基づく出力トークン予算クランプ（`summary_max_tokens` 相当）を同様に適用する。
-  - Phase 1 の時点から、要約または `/handoff` のストリームがエラー（`StreamError`）になった場合や空白除去後のテキストが空だった場合は、`CompactionEntry` の追記や新セッションへの切り替えを行わずエラー中止して既存の履歴を保護する。
+- **トークン見積もり**: 個別メッセージにはトークン実測値がないため、`文字数 / 4`（画像コンテンツは固定トークン見積もり）をベースに、同一圧縮区間内に実測 `usage` を持つ `AssistantMessage` が存在する場合は `直近実測コンテキストトークン数 / 現ビュー全体の文字数見積もり`（下限 `1.0`）で保守側に較正する（直近 `AssistantMessage` 以降に追加された未計測の `ToolResultMessage` 等も見積もりに加算する）。
+- **反復要約・Handoff 入力・リクエスト出力予算クランプ・完了判定・ストリーム解放**:
+  - Compaction は `all_messages` ではなく、現在の圧縮ビューのうちカットポイントより前のメッセージ列のみを要約対象にする。対象範囲に前回の要約ペアが含まれる場合は、「既存要約を更新・統合する」旨を明示した更新用プロンプトを使用する。`/handoff` も `all_messages` ではなく現在の圧縮ビュー全体を入力とする。
+  - **要約・Handoff リクエストの出力予算**: `input_estimate = est(system + tools) + est(送信メッセージ列) + est(要約または handoff の指示メッセージ)` を `summary_max_tokens(context_window, input_estimate, provider_max_tokens)` に渡し、`_SUMMARY_MARGIN = 256` はトークナイズ丸め誤差専用として確保する。`context_window - input_estimate - _SUMMARY_MARGIN <= 0` の場合は既存の単体テストおよび小ウィンドウ無限ループ抑止（`did_compact` 制御）との互換性を維持するため `None`（プロバイダ既定値）を返し、プロバイダ側で超過エラーとなった場合は下記の異常系ガードで履歴無変更のまま中止する。
+  - **厳密な完了判定とストリーム解放（Phase 1 から適用）**: 要約および `/handoff` が成功として採用されるのは **`StreamDone(stop_reason=StopReason.STOP)` で完了し、かつ空白除去後のテキストが非空の場合のみ** とする。`StreamError`、`StopReason.LENGTH`（出力上限到達による途中切断）、`StopReason.ERROR`、`StreamDone` 未到達、または空テキストの場合は不完全な出力で履歴を上書きせずエラー中止する。また Compaction・`/handoff` の双方は、開いたすべてのストリームを成功・例外・ガード中断・キャンセルの全経路で `try ... finally: await stream.aclose()` により確実にクローズする。
 
 ### 3. Prefix Cache の維持とシステムプロンプト構造化
 
 - **要約・Handoff での `tools` 維持と再試行条件**:
   - Compaction と `/handoff` の LLM ストリーム呼び出しに、アクティブな `Agent` と同じ `tools` 定義を渡す。`tool_choice: none` はプロバイダ側のメッセージキャッシュを無効化するため指定せず、プロンプト内で「ツールを呼び出さずプレーンテキストのみを出力すること」を指示する。
-  - モデルが `stop_reason == StopReason.TOOL_USE` で停止した場合（前置きテキストと `tool_use` を同時に返した不完全要約を含む）または空白除去後のテキストが空だった場合は、`tools=None` で1回だけ再実行する。再実行でも `TOOL_USE` または空テキストであればエラー中止して既存の履歴を保護する（最初からアクティブなツールが空の場合は再試行せず1回で中止する）。
+  - 初回ストリームが `stop_reason == StopReason.TOOL_USE` で停止した場合（前置きテキストと `tool_use` を同時に返した不完全出力を含む）、または `stop_reason == StopReason.STOP` だが空白除去後のテキストが空だった場合に限り、初回ストリームを `aclose()` した上で `tools=None` で1回だけ再実行する。`StopReason.LENGTH` や `StopReason.ERROR` 等（`tools=None` でも回復しない終了理由）では再試行せず即座に中止し、再実行の結果も `StopReason.STOP` かつ非空テキストでなければエラー中止して既存の履歴を保護する（最初からアクティブなツールが空の場合は再試行せず1回で中止する）。
   - **Anthropic 系での直近保持カットと履歴キャッシュの関係**: `/handoff`（全圧縮ビュー送信）および `keep_recent_tokens = 0` の Compaction では直前ターンの末尾キャッシュ境界がそのまま含まれるため会話全体のキャッシュがヒットし、OpenAI 系の自動 Prefix Cache でもカット前までのブロックがそのままヒットする。Anthropic Messages API 系で `keep_recent_tokens > 0` により末尾を切り詰めて要約する場合は、`tools + 静的システムプロンプト` のキャッシュは常にヒットする一方、直前ターン末尾のメッセージ境界は切り詰め範囲外となる（カット点以前の境界が TTL・lookback 内に残っている場合のみ履歴キャッシュもヒットする）。要約精度と出力トークン余白を優先し、この挙動を採用する。
 - **システムプロンプトの静的／動的分割**:
   - 静的パート: 基本プロンプト、有効ツールのガイドライン、`AGENTS.md` 群、スキル一覧（OS のディレクトリ走査順に依存しないようスキル名で決定的にソート）。
@@ -178,8 +185,8 @@ sequenceDiagram
 | セッション JSONL のスキーマ互換・バージョン管理・v1 再開時の混在解釈 | `CURRENT_VERSION` を `2` に引き上げて読み込み時のバージョン範囲検証（`1`〜`2`）を導入し、新形式の `CompactionEntry` は旧必須キーを外した `kept_from_entry_id: str \| None` とする。復元時はヘッダ `version` ではなく**エントリ自身の形状**で新旧を判別する | (1) 古い `kon`（v1）で新形式の圧縮エントリを含むセッションを開いた際に黙って直近保持分が抜け落ちる事故を、必須キー欠落エラーで確実に防いだ。(2) 既存の v1 セッションを新 `kon` で `/resume` して追記（append-only）で圧縮した混在ファイルでも、JSONL 全体の書き換えなしで直近保持が正しく復元されるようにした | セッションスキーマにさらなる破壊的変更（ツリー分岐メタデータの刷新等）が必要になったとき |
 | 直近保持トークン数（`keep_recent_tokens`）の公開とカット境界 | `[compaction] keep_recent_tokens = 20000` を設定公開（0 以上の整数、有効ウィンドウの 30% 上限クランプ、`0` で全要約）し、カット境界は `UserMessage` 直前のみに限定する | ツールループ途中の `AssistantMessage` で切断すると、孤立 `tool_result` や思考ブロック制約違反でプロバイダ API が 400 エラーを返すシナリオを構造的に防いだ。1ターン内で巨大ツール出力が続くケースは保持なしフォールバックを許容する | 1回のユーザー指示だけで数十回のツール呼び出しを行う自律長大ターンが主流になり、ターン内分割（split-turn）なしでは保持が常に 0 になる実害が確認されたとき |
 | 直近保持カット時の要約入力範囲と Anthropic 履歴キャッシュのトレードオフ | 要約入力は「カットポイントより前の圧縮ビューのみ」とする（保持範囲を含めた全文送信はしない） | 保持範囲まで要約リクエストに送ると、出力トークン余白が最大 30% 削られて小ウィンドウで溢れやすくなり、保持範囲の内容が要約に重複混入するリスクがある。これを避けるため、Anthropic 系で `keep_recent_tokens > 0` のカットが発生した際は `tools + 静的 system` のキャッシュヒットを確保しつつ、直前末尾の履歴キャッシュ境界が外れうる点を許容した（OpenAI 系や `/handoff`、`keep_recent_tokens = 0` 時は履歴キャッシュもヒットする） | Anthropic 系従量課金プロバイダにおいて、Compaction 1回あたりの履歴キャッシュミスコストが実測上のボトルネックになり、中間ブレークポイントの追加維持が必要になったとき |
-| `/handoff` の入力ソースと出力予算クランプ | Compaction と同じ段階（Phase 1）で `/handoff` の入力も全生ログから「現在の圧縮ビュー」へ変更し、入力サイズに基づく出力トークン上限クランプと空応答ガードを適用する | Compaction だけ反復対応しても、圧縮済みや上限間際のセッションで `/handoff` を実行した瞬間に 400 エラーになる同根の破綻シナリオを同時に解消するため | `/handoff` に生ログ全文からの再抽出オプションが別途求められたとき |
-| 要約・Handoff 時の `tools` 付与とモデルが `tool_use` を返した際の異常系 | 本ループと同じ `tools` を渡して Prefix Cache を維持し、`stop_reason == TOOL_USE`（前置きテキスト付きを含む）または空テキストだった場合は `tools=None` で1回だけ再試行、それでも失敗なら中止して生履歴を保護する | 前置きテキスト＋`tool_use` の不完全な要約や空文字列でセッション履歴を上書きして文脈を破壊するシナリオを防ぎつつ、まれなモデル逸脱時だけ1回分のキャッシュミスを許容して圧縮を完走させるバランスを採った | 特定モデルで `tools` 付き要約が恒常的に `tool_use` を返して毎回2回呼び出し（レイテンシ倍増）が発生する場合（モデル別の最初から `tools=None` への分岐を検討） |
+| `/handoff` の入力ソース・出力予算クランプ・予算枯渇時の挙動 | Compaction と同じ段階（Phase 1）で `/handoff` の入力も全生ログから「現在の圧縮ビュー」へ変更し、指示プロンプト込みの入力見積もりに基づく出力トークン上限クランプと `finally: aclose()` を適用する（予算が `<= 0` で枯渇した際は既存契約通り `None` を返してプロバイダ応答のエラーガードに委ねる） | Compaction だけ反復対応しても圧縮済みや上限間際のセッションで `/handoff` が 400 になる同根の破綻を防ぎつつ、小ウィンドウでの `did_compact` ループ抑止契約を壊さないようにした | 入力予算枯渇による中止が実運用で発生し、分割要約（chunked compaction）が必要になったとき |
+| 要約・Handoff の完了受理条件（`StopReason.STOP` のみ）と `tool_use` 異常系 | 採用するのは `StopReason.STOP` かつ非空テキストのみとする。本ループと同じ `tools` を渡した初回が `TOOL_USE` または（`STOP` かつ空テキスト）のときだけ初回ストリームを閉じて `tools=None` で1回再試行し、`LENGTH`（上限途中切断）や `ERROR` 等は再試行せず即中止して生履歴を保護する | 前置き＋`tool_use` や `LENGTH` で末尾（残作業・関連ファイル一覧）が切れた不完全な要約で履歴を上書きして文脈を破壊するシナリオを防ぎつつ、モデル逸脱時だけ1回分のキャッシュミスを許容して完走させるバランスを採った | 極小コンテキストウィンドウ等で `LENGTH` 中止が頻発し、途中切断された要約でも採用する縮退モードが必要になったとき、または特定モデルで `tool_use` 再試行が常態化したとき |
 | `/new`・`/clear`・`/handoff` 時のシステムプロンプト単一生成・更新方針 | 3操作すべてでコンテキストを再読み込みしてシステムプロンプトを1回だけ生成し、`Agent` と新セッションヘッダの双方に同一値を設定する | 古いプロンプトを引き継ぐと編集した `AGENTS.md` や最新 Git 状態が反映されないシナリオ、および2回別々に生成してヘッダと `Agent` が微妙にズレるシナリオの双方を避けた。動的パート変化によるキャッシュ無効化は静的／動的ブロック分離で吸収する | コンテキスト再読み込み（ファイル I/O や `git status` 実行）のレイテンシが大規模モノレポで体感遅延になったとき |
 | アクティブな Cache Warming（keepalive）と Extended Cache TTL 設定の扱い | 両方とも今回は導入せず、設定変更を伴わないパッシブな Prefix Cache 安定化のみを実装する | Copilot / Codex 等の枠・サブスク課金でのリクエスト浪費、非 adaptive 思考モデルでの API エラー、TUI 非同期排他の複雑化を避けた。5〜60分の離席コストもまずは副作用ゼロのパッシブ施策の効果を見極める | 直結 Anthropic API プロバイダを追加したとき、または Azure AI Foundry 等の従量課金経路で5分以上の離席による cache write 再課金が実測コストの主因になったとき（まず `1h` Extended TTL の opt-in 設定から再検討する） |
 | 段階分割と実行順序 | Phase 1（Compaction 完全化）と Phase 2（Prefix Cache 安定化）の2段階に分け、直列に実装・統合する | 両段階とも要約・Handoff・ランタイム境界に触れるため、並列ブランチで同時変更してマージ競合や振る舞いの食い違いを起こすリスクを避けた | Phase 1 が main にマージされた時点で Phase 2 を開始する |
@@ -196,17 +203,17 @@ sequenceDiagram
   - **確かめ方**:
     - 複数ターン＋ツール呼び出しを含むセッションで1回目の Compaction 実行後、`Session.messages` に要約ペアに加えて `keep_recent_tokens` 予算内の直近 `UserMessage` 以降のターン（対応する `AssistantMessage` / `ToolResultMessage` ペアを欠損なく含む）が保持されていることを自動テストで確認できる。
     - `keep_recent_tokens = 0` のとき、および単一ターンが保持上限を超えるときに、孤立した `ToolResultMessage` を残さず保持なしにフォールバックすること、また負の `keep_recent_tokens` が設定バリデーションで拒否されることを自動テストで確認できる。
-    - 1回目の Compaction 後にさらに履歴を積んで2回目の自動／手動 Compaction および `/handoff` を実行した際、LLM に渡される入力が全生ログではなく直前の圧縮ビューになっており、Compaction と `/handoff` の双方で出力トークン予算がコンテキスト上限内にクランプされ、空応答やストリームエラー時には履歴が変更されないことを自動テストで確認できる。
-    - 既存の `version = 1` JSONL セッションが従来通り読み込めること、`version = 1` セッションを再開して新 Compaction を追記・再読込しても直近保持メッセージが維持されること、`version < 1` および `version > 2`（例: `0`, `3`）の JSONL を読み込むと明示的な `ValueError` になること、ならびに新形式の `CompactionEntry` が旧 `first_kept_entry_id` 必須スキーマではバリデーションエラーになることを自動テストで確認できる。
+    - 1回目の Compaction 後にさらに履歴を積んで2回目の自動／手動 Compaction および `/handoff` を実行した際、LLM に渡される入力が全生ログではなく直前の圧縮ビューになっており、指示メッセージ込みの入力見積もりに基づき出力トークン予算がクランプされること、`StopReason.STOP` かつ非空テキスト以外（`LENGTH` / `ERROR` / 空応答 / `StreamError`）では履歴が変更されず中止されること、および Compaction・`/handoff` の全経路でストリームの `aclose()` が呼ばれることを自動テストで確認できる。
+    - 既存の `version = 1` JSONL セッションが従来通り読み込めること、`version = 1` セッションを再開して新 Compaction を追記・再読込しても直近保持メッセージが維持されること、保持なしの新エントリも `"kept_from_entry_id": null` を出力し未解決／非 `UserMessage` ID 参照時は警告の上で保持なしにフォールバックし両キー欠落時はバリデーションエラーになること、`version < 1` および `version > 2`（例: `0`, `3`）の JSONL を読み込むと明示的な `ValueError` になること、ならびに新形式の `CompactionEntry` が旧 `first_kept_entry_id` 必須スキーマではバリデーションエラーになることを自動テストで確認できる。
     - `mise run check` がすべて通過する。
 
 - **Phase 2 ([#40](https://github.com/satoaki-ooto/kon/issues/40)): パッシブ Prompt Prefix Cache の安定化とプロンプト整合**
   - **成果**:
-    - Compaction と `/handoff` の要約リクエストが本ループと同一の `tools` 定義を維持して Prefix Cache を再利用し、モデルが `stop_reason == TOOL_USE`（前置きテキスト付きを含む）または空テキストを返した場合は `tools=None` への1回フォールバックで安全に回復または中止できる。
+    - Compaction と `/handoff` の要約リクエストが本ループと同一の `tools` 定義を維持して Prefix Cache を再利用し、初回が `stop_reason == TOOL_USE` または（`STOP` かつ空テキスト）だった場合のみ初回ストリームを閉じた後に `tools=None` へ1回フォールバックし、再試行後も `STOP` かつ非空テキストでなければ中止できる。
     - `/new`・`/clear`・`/handoff` 実行時にコンテキストが再読み込みされてシステムプロンプトが1回だけ生成され、`SessionHeader` に保存される値と `Agent` が送信する値が常に完全一致する。
     - システムプロンプトが静的パート（基本指示・ガイドライン・`AGENTS.md`・ソート済みスキル）と動的パート（Git コンテキスト・日付 `%A, %Y-%m-%d`・cwd）に分離され、Anthropic 系プロバイダでは静的パート末尾の `cache_control` により動的パート変化時も静的 Prefix Cache が維持される。
   - **確かめ方**:
-    - 自動・手動 Compaction および `/handoff` 実行時にプロバイダの `stream()` へアクティブな `tools` 定義が渡されること、および初回ストリームが `stop_reason == TOOL_USE`（前置きテキストを伴うケースを含む）または空テキストを返した場合に `tools=None` で1回再試行して要約を取得する（2回目も `TOOL_USE` または空なら履歴を壊さず失敗する）ことを自動テストで確認できる。
+    - 自動・手動 Compaction および `/handoff` 実行時にプロバイダの `stream()` へアクティブな `tools` 定義が渡されること、初回ストリームが `TOOL_USE`（前置きテキスト付きを含む）または（`STOP` かつ空テキスト）の場合に初回ストリームが `aclose()` された後に `tools=None` で1回再試行して `STOP` かつ非空の要約を取得すること、および `LENGTH` / `ERROR` や2回目の失敗時には再試行せず（または履歴を壊さず）失敗することを自動テストで確認できる。
     - セッション開始後に `AGENTS.md` や Git 状態が変化した状態で `/new`・`/clear`・`/handoff` のいずれを実行しても、新セッションの `SessionHeader.system_prompt` と `Agent.system_prompt` が単一生成された更新後の同一内容になり、それを `/resume` しても同一のシステムプロンプトが維持されることを自動テストで確認できる。
     - Anthropic（および Copilot-Anthropic）への送信ペイロードで `system` がサニタイズ済みの静的ブロック（`cache_control: {"type": "ephemeral"}` 付き）と動的ブロックに分かれており、現在日時が分単位時刻を含まない日付形式（`%A, %Y-%m-%d`）になっていること、スキル一覧がディレクトリ走査順に依存せず名前順に並んでいることを自動テストで確認できる。
     - `mise run check` がすべて通過する。
