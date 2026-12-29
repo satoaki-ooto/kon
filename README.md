@@ -246,7 +246,7 @@ content = """You are an expert coding assistant called Kon.
 
 [compaction]
 on_overflow = "continue"          # "continue" keeps going after compaction; "pause" stops
-buffer_tokens = 20000             # compact this many tokens before the context window fills
+buffer_tokens = 20000             # compact this many tokens before the context window fills (capped at 25% of window)
 
 [agent]
 max_turns = 500

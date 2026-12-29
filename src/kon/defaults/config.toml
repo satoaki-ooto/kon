@@ -49,7 +49,7 @@ content = """You are an expert coding assistant called Kon. You help users by re
 # "continue" keeps going with a synthetic continue prompt; "pause" stops after compaction.
 on_overflow = "continue" # "continue" or "pause"
 # Safety margin reserved before the model context window is treated as full.
-# Larger values make kon compact earlier.
+# Larger values make kon compact earlier, up to a cap of 25% of the context window.
 buffer_tokens = 20000
 
 [agent]
