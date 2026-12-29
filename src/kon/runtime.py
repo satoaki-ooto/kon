@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -56,6 +58,28 @@ def _catalog_max_tokens(model: str, provider: str | None) -> int:
 
 def create_provider(api_type: ApiType, config: ProviderConfig) -> BaseProvider:
     return get_provider_class(api_type)(config)
+
+
+# Keep references so fire-and-forget close tasks are not garbage-collected mid-run.
+_pending_provider_closes: set[asyncio.Task[None]] = set()
+
+
+async def _aclose_provider(provider: BaseProvider) -> None:
+    # Replacement is synchronous UI state; a failed close must not surface there.
+    with contextlib.suppress(Exception):
+        await provider.aclose()
+
+
+def _close_provider(provider: BaseProvider) -> None:
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        # A new loop may differ from the loop that used the provider's HTTP
+        # client, so wait for the next call made from a running loop.
+        return
+    task = loop.create_task(_aclose_provider(provider))
+    _pending_provider_closes.add(task)
+    task.add_done_callback(_pending_provider_closes.discard)
 
 
 @dataclass
@@ -366,7 +390,10 @@ class ConversationRuntime:
             replacement_provider = create_provider(target_api_type, provider_config)
 
         if replacement_provider is not None:
+            discarded_provider = self.provider
             self.provider = replacement_provider
+            if discarded_provider is not None:
+                _close_provider(discarded_provider)
         elif self.provider:
             self.provider.config.model = model.id
             self.provider.config.base_url = target_base_url
@@ -427,11 +454,14 @@ class ConversationRuntime:
                 thinking_level = valid_levels[0]
 
         # Commit only after all provider construction/validation above has succeeded.
+        discarded_provider = self.provider
         self.session = session
         self.model = model
         self.model_provider = model_provider
         self.thinking_level = thinking_level
         self.provider = provider
+        if discarded_provider is not None and discarded_provider is not provider:
+            _close_provider(discarded_provider)
 
         if model_info and self.provider:
             self.provider.config.model = model

@@ -1,3 +1,5 @@
+import asyncio
+
 import pytest
 
 from kon import config as kon_config
@@ -10,6 +12,14 @@ from kon.session import Session
 
 class _FakeProvider(BaseProvider):
     name = "fake"
+
+    def __init__(self, config: ProviderConfig):
+        super().__init__(config)
+        self.close_calls = 0
+
+    async def _aclose_impl(self) -> bool:
+        self.close_calls += 1
+        return True
 
     async def _stream_impl(
         self,
@@ -104,6 +114,8 @@ def test_switch_model_recreates_provider_when_openai_compatible_base_url_changes
 
     assert len(created_configs) == 1
     assert runtime.provider is not initial_provider
+    # Without a running loop, cleanup is skipped rather than run on a new loop.
+    assert initial_provider.close_calls == 0
     assert runtime.provider is not None
     assert runtime.provider.config.provider == "deepseek"
     assert runtime.provider.config.base_url == "https://api.deepseek.com"
@@ -130,6 +142,7 @@ def test_switch_model_reuses_provider_when_openai_compatible_base_url_is_unchang
     runtime.switch_model(target)
 
     assert runtime.provider is initial_provider
+    assert initial_provider.close_calls == 0
     provider = runtime.provider
     assert provider is not None
     assert provider.config.provider == "deepseek"
@@ -270,6 +283,7 @@ def test_load_session_reuses_existing_provider_for_unknown_session_provider(tmp_
 
     assert loaded.id == saved.id
     assert runtime.provider is initial_provider
+    assert initial_provider.close_calls == 0
     assert runtime.model == "custom-unknown-model"
     assert runtime.model_provider == "custom-unknown"
 
@@ -320,5 +334,74 @@ def test_load_session_reuses_provider_when_runtime_provider_unknown_and_apis_mat
     runtime.load_session(saved.session_file)
 
     assert runtime.provider is initial_provider
+    assert initial_provider.close_calls == 0
     assert runtime.model == target.id
     assert runtime.model_provider == target.provider
+
+
+@pytest.mark.asyncio
+async def test_switch_model_schedules_replaced_provider_close_on_running_loop(monkeypatch):
+    initial_provider = _FakeProvider(
+        ProviderConfig(
+            provider="zhipu", base_url="https://api.z.ai/api/coding/paas/v4", model="glm-5.3"
+        )
+    )
+    runtime = _runtime_with_provider(initial_provider)
+    target = get_model("deepseek-flash", "deepseek")
+    assert target is not None
+
+    def fake_create_provider(api_type: ApiType, config: ProviderConfig) -> BaseProvider:
+        assert api_type == ApiType.OPENAI_COMPLETIONS
+        return _FakeProvider(config)
+
+    monkeypatch.setattr("kon.runtime.create_provider", fake_create_provider)
+
+    runtime.switch_model(target)
+
+    # The close task has not run until the running loop gets a chance to.
+    assert initial_provider.close_calls == 0
+    await asyncio.sleep(0)
+    assert initial_provider.close_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_load_session_closes_replaced_provider_on_running_loop(tmp_path, monkeypatch):
+    monkeypatch.setattr("kon.session.Session.get_sessions_dir", lambda cwd: tmp_path)
+
+    target = get_model("deepseek-flash", "deepseek")
+    assert target is not None
+
+    saved = Session.create(
+        "/test/project",
+        provider=target.provider,
+        model_id=target.id,
+        thinking_level="high",
+        system_prompt="prompt",
+    )
+    saved.append_model_change(target.provider, target.id, None)
+    assert saved.session_file is not None
+    saved.ensure_persisted()
+
+    initial_provider = _FakeProvider(
+        ProviderConfig(
+            provider="zhipu", base_url="https://api.z.ai/api/coding/paas/v4", model="glm-5.3"
+        )
+    )
+    runtime = _runtime_with_provider(initial_provider)
+
+    created_configs: list[ProviderConfig] = []
+
+    def fake_create_provider(api_type: ApiType, config: ProviderConfig) -> BaseProvider:
+        assert api_type == ApiType.OPENAI_COMPLETIONS
+        created_configs.append(config)
+        return _FakeProvider(config)
+
+    monkeypatch.setattr("kon.runtime.create_provider", fake_create_provider)
+
+    runtime.load_session(saved.session_file)
+
+    assert len(created_configs) == 1
+    assert runtime.provider is not initial_provider
+    # A running loop schedules cleanup; one yield lets the task complete.
+    await asyncio.sleep(0)
+    assert initial_provider.close_calls == 1

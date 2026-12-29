@@ -104,6 +104,13 @@ class AnthropicProvider(BaseProvider):
             http_client=make_http_client(),
         )
 
+    async def _aclose_impl(self) -> bool:
+        # OAuth subclasses may leave this unset until their first stream.
+        if self._client is None:
+            return False
+        await self._client.close()
+        return True
+
     async def _stream_impl(
         self,
         messages: list[Message],

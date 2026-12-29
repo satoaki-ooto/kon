@@ -10,7 +10,7 @@ Overflow formula:
     total_tokens >= context_window - min(buffer_tokens, max_output_tokens, context_window // 4)
 """
 
-from ..core.types import Message, TextPart, Usage, UserMessage
+from ..core.types import Message, StreamError, TextPart, Usage, UserMessage
 from ..llm.base import BaseProvider
 
 SUMMARIZATION_PROMPT = """Provide a detailed prompt for continuing our \
@@ -125,8 +125,13 @@ async def generate_summary(
     )
 
     text_parts: list[str] = []
-    async for part in stream:
-        if isinstance(part, TextPart):
-            text_parts.append(part.text)
+    try:
+        async for part in stream:
+            if isinstance(part, StreamError):
+                raise RuntimeError(f"Summary generation failed: {part.error}")
+            if isinstance(part, TextPart):
+                text_parts.append(part.text)
+    finally:
+        await stream.aclose()
 
     return "".join(text_parts)
