@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+#MISE description="Auto-fix formatting, lint, and lockfile issues via hk"
+set -euo pipefail
+
+exec hk fix --all "$@"

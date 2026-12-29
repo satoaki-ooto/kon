@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+#MISE description="Type check Python code with Pyright"
+#MISE alias="tc"
+set -euo pipefail
+
+if [ $# -eq 0 ]; then
+  exec uv run python -m pyright .
+else
+  exec uv run python -m pyright "$@"
+fi

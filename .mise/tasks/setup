@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+#MISE description="Sync dev dependencies and install hk git hooks"
+set -euo pipefail
+
+uv sync --group dev
+hk install --mise

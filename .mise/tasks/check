@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+#MISE description="Run format check, lint, typecheck, lockfile check, and tests"
+#MISE depends=["lint", "typecheck", "test"]
+set -euo pipefail
+
+uv run ruff format --check .
+uv lock --check
