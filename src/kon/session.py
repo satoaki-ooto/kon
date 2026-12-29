@@ -5,7 +5,7 @@ Sessions are stored as append-only JSONL files. Each line is a JSON entry
 with a type field. The first line is always the session header.
 
 Structure:
-    {"type": "header", "id": "...", "version": 1, "timestamp": "...",
+    {"type": "header", "id": "...", "version": 2, "timestamp": "...",
      "cwd": "...", "system_prompt": "...", "tools": ["read", "edit", ...]}
     {"type": "message", "id": "...", "parent_id": "...", "timestamp": "...", "message": {...}}
     {"type": "message", "id": "...", "parent_id": "...", "timestamp": "...", "message": {...}}
@@ -16,14 +16,15 @@ from __future__ import annotations
 
 import builtins
 import json
+import logging
 import re
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator
 
 from kon import get_config_dir
 
@@ -37,8 +38,11 @@ from .core.types import (
     UserMessage,
 )
 
-CURRENT_VERSION = 1
+MIN_SUPPORTED_VERSION = 1
+CURRENT_VERSION = 2
 _SKILL_TRIGGER_HEADER_RE = re.compile(r"^\[([a-z0-9-]+)\]\s*$")
+
+_log = logging.getLogger(__name__)
 
 
 def _now_iso() -> str:
@@ -82,9 +86,30 @@ class ModelChangeEntry(EntryBase):
 class CompactionEntry(EntryBase):
     type: Literal["compaction"] = "compaction"
     summary: str
-    first_kept_entry_id: str  # Retained for compaction metadata; messages use entry order.
+    kept_from_entry_id: str | None
     tokens_before: int
     details: dict[str, Any] | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _discriminate_retention_keys(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        if "kept_from_entry_id" in data:
+            # New format wins; drop any co-existing legacy key.
+            data = {k: v for k, v in data.items() if k != "first_kept_entry_id"}
+        elif "first_kept_entry_id" in data:
+            # Legacy v1 format: keep-nothing.
+            legacy = data["first_kept_entry_id"]
+            if not isinstance(legacy, str):
+                raise ValueError("legacy 'first_kept_entry_id' must be a string")
+            data = {k: v for k, v in data.items() if k != "first_kept_entry_id"}
+            data["kept_from_entry_id"] = None
+        else:
+            raise ValueError(
+                "CompactionEntry requires 'kept_from_entry_id' or legacy 'first_kept_entry_id'"
+            )
+        return data
 
 
 class CustomMessageEntry(EntryBase):
@@ -164,6 +189,12 @@ class SessionMessageCounts:
         return self.user_messages + self.assistant_messages
 
 
+class CompactedView(NamedTuple):
+    items: list[tuple[str | None, Message]]
+    has_summary: bool
+    segment_start: int
+
+
 class Session:
     """
     Manages conversation persistence as append-only JSONL.
@@ -216,6 +247,7 @@ class Session:
         self._entries: list[SessionEntry] = []
         self._by_id: dict[str, SessionEntry] = {}
         self._leaf_id: str | None = None
+        self._warned_compaction_targets: set[tuple[str, str]] = set()
 
         # Initial settings (used as fallback when no entries exist)
         self._initial_provider = initial_provider
@@ -350,16 +382,18 @@ class Session:
     def append_compaction(
         self,
         summary: str,
-        first_kept_entry_id: str,
+        *,
+        kept_from_entry_id: str | None = None,
         tokens_before: int,
         details: dict[str, Any] | None = None,
+        first_kept_entry_id: str | None = None,  # ignored transitional kwarg; WI-3 removes it
     ) -> str:
         entry = CompactionEntry(
             id=self._generate_entry_id(),
             parent_id=self._leaf_id,
             timestamp=_now_iso(),
             summary=summary,
-            first_kept_entry_id=first_kept_entry_id,
+            kept_from_entry_id=kept_from_entry_id,
             tokens_before=tokens_before,
             details=details,
         )
@@ -448,36 +482,83 @@ class Session:
     @property
     def messages(self) -> builtins.list[Message]:
         """Messages for LLM context. If compaction exists, returns compacted view."""
+        return [msg for _, msg in self.compacted_view_items().items]
+
+    def compacted_view_items(self) -> CompactedView:
+        active = self.active_entries
+        index_by_id = {e.id: i for i, e in enumerate(active)}
+
+        view_start_idx = 0
         last_compaction: CompactionEntry | None = None
-        for entry in reversed(self.active_entries):
-            if isinstance(entry, CompactionEntry):
-                last_compaction = entry
-                break
+        last_compaction_idx = 0
+        effective_kept_idx: int | None = None
+
+        for idx, entry in enumerate(active):
+            if not isinstance(entry, CompactionEntry):
+                continue
+            if entry.kept_from_entry_id is None:
+                # Keep-nothing compaction.
+                effective_kept_idx = None
+                view_start_idx = idx + 1
+            else:
+                target_idx = index_by_id.get(entry.kept_from_entry_id)
+                target = active[target_idx] if target_idx is not None else None
+                if (
+                    target_idx is not None
+                    and view_start_idx <= target_idx < idx
+                    and isinstance(target, MessageEntry)
+                    and isinstance(target.message, UserMessage)
+                ):
+                    effective_kept_idx = target_idx
+                    view_start_idx = target_idx
+                else:
+                    warn_key = (entry.id, entry.kept_from_entry_id)
+                    # deliberate: warning dedup is the only side effect of this query.
+                    if warn_key not in self._warned_compaction_targets:
+                        self._warned_compaction_targets.add(warn_key)
+                        _log.warning(
+                            "Compaction entry %s kept_from_entry_id %r does not resolve "
+                            "to a UserMessage inside the current view; using keep-nothing",
+                            entry.id,
+                            entry.kept_from_entry_id,
+                        )
+                    effective_kept_idx = None
+                    view_start_idx = idx + 1
+            last_compaction = entry
+            last_compaction_idx = idx
 
         if last_compaction is None:
-            return [e.message for e in self.active_entries if isinstance(e, MessageEntry)]
+            return CompactedView(
+                items=[(e.id, e.message) for e in active if isinstance(e, MessageEntry)],
+                has_summary=False,
+                segment_start=0,
+            )
 
-        # Build compacted message list:
-        # 1. Synthetic user message asking "what did we do so far?"
-        # 2. Assistant message with the compaction summary
-        # 3. All MessageEntry entries after the compaction entry
-        result: list[Message] = [
-            UserMessage(content="What did we do so far?"),
-            AssistantMessage(
-                content=[TextContent(text=last_compaction.summary)], stop_reason=StopReason.STOP
+        slice_start = (
+            effective_kept_idx if effective_kept_idx is not None else last_compaction_idx + 1
+        )
+        items: list[tuple[str | None, Message]] = [
+            (None, UserMessage(content="What did we do so far?")),
+            (
+                None,
+                AssistantMessage(
+                    content=[TextContent(text=last_compaction.summary)],
+                    stop_reason=StopReason.STOP,
+                ),
             ),
         ]
-
-        # Find the compaction entry's position and include messages after it
-        past_compaction = False
-        for entry in self.active_entries:
-            if isinstance(entry, CompactionEntry) and entry.id == last_compaction.id:
-                past_compaction = True
+        segment_start: int | None = None
+        for source_idx in range(slice_start, len(active)):
+            entry = active[source_idx]
+            if not isinstance(entry, MessageEntry):
                 continue
-            if past_compaction and isinstance(entry, MessageEntry):
-                result.append(entry.message)
+            items.append((entry.id, entry.message))
+            if segment_start is None and source_idx > last_compaction_idx:
+                segment_start = len(items) - 1
+        if segment_start is None:
+            segment_start = len(items)
 
-        return result
+        return CompactedView(items=items, has_summary=True, segment_start=segment_start)
 
     @property
     def all_messages(self) -> builtins.list[Message]:
@@ -666,6 +747,11 @@ class Session:
 
                 if entry_type == "header":
                     header = SessionHeader.model_validate(data)
+                    if not MIN_SUPPORTED_VERSION <= header.version <= CURRENT_VERSION:
+                        raise ValueError(
+                            f"Unsupported session version {header.version} "
+                            f"(supported: {MIN_SUPPORTED_VERSION}..{CURRENT_VERSION}): {path}"
+                        )
                 elif entry_type == "message":
                     entries.append(MessageEntry.model_validate(data))
                 elif entry_type == "thinking_level_change":
@@ -699,6 +785,8 @@ class Session:
             session._leaf_id = entry.target_id if isinstance(entry, LeafEntry) else entry.id
         session._flushed = True  # Already on disk
         session._persisted_entries_count = len(entries)
+        # Emit kept_from_entry_id warnings eagerly so load surfaces them once.
+        session.compacted_view_items()
 
         return session
 
@@ -812,6 +900,8 @@ class Session:
                 entry_type = data.get("type")
                 if entry_type == "header":
                     header = SessionHeader.model_validate(data)
+                    if not MIN_SUPPORTED_VERSION <= header.version <= CURRENT_VERSION:
+                        return None
                 elif entry_type == "message":
                     message_count += 1
                     msg = data.get("message", {})
