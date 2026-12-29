@@ -41,19 +41,19 @@ hooks {
     ["pre-push"] {
         fix = false
         steps {
-            ["ruff"] = ruff
-            ["ruff-format"] = ruff_format
-            ["ty"] = ty_all
+            ["ruff"] = (ruff) { env { ["UV_LOCKED"] = "1" } }
+            ["ruff-format"] = (ruff_format) { env { ["UV_LOCKED"] = "1" } }
+            ["ty"] = (ty_all) { env { ["UV_LOCKED"] = "1" } }
             ["uv-lock"] = Builtins.uv_lock
-            ["pytest"] = pytest
+            ["pytest"] = (pytest) { env { ["UV_LOCKED"] = "1" } }
         }
     }
     ["check"] {
         fix = false
         steps {
-            ["ruff"] = ruff
-            ["ruff-format"] = ruff_format
-            ["ty"] = ty
+            ["ruff"] = (ruff) { env { ["UV_LOCKED"] = "1" } }
+            ["ruff-format"] = (ruff_format) { env { ["UV_LOCKED"] = "1" } }
+            ["ty"] = (ty) { env { ["UV_LOCKED"] = "1" } }
             ["uv-lock"] = Builtins.uv_lock
         }
     }
