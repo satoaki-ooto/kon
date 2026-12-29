@@ -42,8 +42,9 @@ def test_context_window_does_not_conflict_with_continue():
     assert args.context_window == 1000
 
 
-def test_context_window_rejects_non_positive(monkeypatch):
-    monkeypatch.setattr(sys, "argv", ["kon", "--context-window", "0"])
+@pytest.mark.parametrize("value", ["0", "-1", "3", "abc"])
+def test_context_window_rejects_invalid_values(monkeypatch, value):
+    monkeypatch.setattr(sys, "argv", ["kon", "--context-window", value])
     with pytest.raises(SystemExit) as exc:
         main()
     assert exc.value.code == 2

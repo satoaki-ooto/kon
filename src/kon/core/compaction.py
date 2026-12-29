@@ -80,9 +80,11 @@ def fit_output_tokens(context_window: int, max_output_tokens: int, buffer_tokens
     Without this, a small window (e.g. a 16k local model) is entirely reserved
     for output, leaving no room for input. Larger windows are unaffected.
     """
-    small_window_reserve = context_window // 4
-    if small_window_reserve < min(buffer_tokens, max_output_tokens):
-        return small_window_reserve
+    small_window_reserve = max(1, context_window // 4)
+    if small_window_reserve < min(buffer_tokens, max_output_tokens) or (
+        max_output_tokens > context_window - max(buffer_tokens, 1)
+    ):
+        return min(max_output_tokens, small_window_reserve)
     return max_output_tokens
 
 

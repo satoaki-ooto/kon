@@ -237,22 +237,31 @@ class Agent:
                 if did_compact and stop_reason != StopReason.TOOL_USE:
                     break
 
-                # Check for context overflow after each turn.
-                # We iterate events instead of awaiting a single compaction result so
-                # CompactionStartEvent can be forwarded immediately and the UI can
-                # render a "compacting" state while summary generation is running.
-                did_compact = False
-                async for compaction_event in self._check_compaction(
-                    stop_reason, system_prompt, cancel_event
-                ):
-                    yield compaction_event
-                    if isinstance(compaction_event, CompactionEndEvent):
-                        did_compact = True
+                # If we already compacted and the very next turn still overflows,
+                # compaction didn't free enough space (e.g. prompt+tools exceed a tiny
+                # window). Skip re-compacting until usage drops below the threshold.
                 if did_compact:
-                    if kon_config.compaction.on_overflow == "pause":
-                        break
-                    # Continue mode: synthetic user message was injected, continue loop
-                    continue
+                    if not self._is_context_overflow():
+                        did_compact = False
+                else:
+                    # Check for context overflow after each turn.
+                    # We iterate events instead of awaiting a single compaction result so
+                    # CompactionStartEvent can be forwarded immediately and the UI can
+                    # render a "compacting" state while summary generation is running.
+                    async for compaction_event in self._check_compaction(
+                        stop_reason, system_prompt, cancel_event
+                    ):
+                        yield compaction_event
+                        if (
+                            isinstance(compaction_event, CompactionEndEvent)
+                            and not compaction_event.aborted
+                        ):
+                            did_compact = True
+                    if did_compact:
+                        if kon_config.compaction.on_overflow == "pause":
+                            break
+                        # Continue mode: synthetic user message was injected, continue loop
+                        continue
 
                 if stop_reason != StopReason.TOOL_USE:
                     break
@@ -266,23 +275,33 @@ class Agent:
 
         yield AgentEndEvent(stop_reason=stop_reason, total_turns=turn, total_usage=self._run_usage)
 
+    def _latest_assistant_usage(self) -> Usage | None:
+        # The most recent assistant entry can be interrupted/error and have no usage.
+        for entry in reversed(self.session.active_entries):
+            if (
+                isinstance(entry, MessageEntry)
+                and isinstance(entry.message, AssistantMessage)
+                and entry.message.usage is not None
+            ):
+                return entry.message.usage
+        return None
+
+    def _is_context_overflow(self) -> bool:
+        last_usage = self._latest_assistant_usage()
+        if last_usage is None:
+            return False
+        context_window = self.config.context_window or kon_config.agent.default_context_window
+        max_output = self.config.max_output_tokens or self.provider.config.max_tokens or 0
+        buffer_tokens = kon_config.compaction.buffer_tokens
+        return is_overflow(last_usage, context_window, max_output, buffer_tokens)
+
     async def _check_compaction(
         self, stop_reason: StopReason, system_prompt: str, cancel_event: asyncio.Event | None
     ) -> AsyncIterator[CompactionStartEvent | CompactionEndEvent]:
         if stop_reason == StopReason.ERROR:
             return
 
-        # Get the latest assistant message that has usage.
-        # The most recent assistant entry can be interrupted/error and have no usage.
-        last_usage: Usage | None = None
-        for entry in reversed(self.session.active_entries):
-            if isinstance(entry, MessageEntry) and isinstance(entry.message, AssistantMessage):
-                usage = entry.message.usage
-                if usage is None:
-                    continue
-                last_usage = usage
-                break
-
+        last_usage = self._latest_assistant_usage()
         if last_usage is None:
             return
 

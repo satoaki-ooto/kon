@@ -81,8 +81,8 @@ def main() -> None:
     if args.prompt is not None and (args.continue_recent or args.resume_session):
         parser.error("-c/--continue and -r/--resume are not supported with -p/--prompt")
 
-    if args.context_window is not None and args.context_window <= 0:
-        parser.error("--context-window must be a positive integer")
+    if args.context_window is not None and args.context_window < 4:
+        parser.error("--context-window must be an integer >= 4")
 
     if args.insecure_skip_verify:
         if config.llm.tls.system_certs:

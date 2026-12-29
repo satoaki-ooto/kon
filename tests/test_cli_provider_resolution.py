@@ -237,3 +237,54 @@ def test_load_session_rebuilds_client_for_different_provider(monkeypatch, isolat
     first = rt.provider
     rt.load_session(saved.session_file)
     assert rt.provider is first
+
+
+def test_unlisted_model_without_explicit_provider_persists_default_provider(
+    monkeypatch, isolated_sessions
+):
+    rt = _runtime(monkeypatch, default_provider="deepseek", default_base_url="")
+    rt.model = "unlisted-model"
+    rt.model_provider = None
+    rt.initialize()
+
+    assert _endpoint(rt) == ("deepseek", "deepseek-key", "https://api.deepseek.com")
+    assert rt.session is not None and rt.session.model is not None
+    assert rt.session.model[0] == "deepseek"
+    created = rt.create_session()
+    assert created.model is not None
+    assert created.model[0] == "deepseek"
+
+
+def test_prepare_for_run_respects_explicit_provider_on_colliding_model_id(
+    monkeypatch, isolated_sessions
+):
+    rt = _runtime(monkeypatch, default_provider="openai", default_base_url="")
+    rt.model = "deepseek-flash"
+    rt.model_provider = "openai"
+    rt.initialize()
+
+    agent = rt.prepare_for_run()
+    assert agent is not None
+    assert rt.provider is not None
+    assert agent.config.context_window is None
+    assert agent.config.max_output_tokens is None
+    assert rt.provider.config.max_tokens == 16_384
+
+
+def test_load_session_unrecognized_provider_preserves_client_base_url(
+    monkeypatch, isolated_sessions
+):
+    saved = Session.create(
+        "/test/project", provider="custom-legacy", model_id="some-model", thinking_level="high"
+    )
+    saved.append_model_change("custom-legacy", "some-model", "https://other.example.com/v1")
+    saved.ensure_persisted()
+    assert saved.session_file is not None
+
+    rt = _runtime(monkeypatch, default_provider="openai", default_base_url="")
+    rt.initialize()
+    assert rt.provider is not None
+    original_url = rt.provider.config.base_url
+
+    rt.load_session(saved.session_file)
+    assert rt.provider.config.base_url == original_url

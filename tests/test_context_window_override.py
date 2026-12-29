@@ -67,6 +67,17 @@ def test_fit_output_tokens(window, expected):
     assert fit_output_tokens(window, 16_384, 20_000) == expected
 
 
+def test_fit_output_tokens_caps_when_buffer_is_small(make_runtime, monkeypatch):
+    assert fit_output_tokens(8192, 16_384, 1024) == 2048
+    assert fit_output_tokens(3, 16_384, 20_000) == 1
+
+    monkeypatch.setattr(kon_config.compaction, "buffer_tokens", 1024)
+    rt = make_runtime(8192, model="unlisted-local-model", provider="openai")
+    _prepared(rt)
+    assert rt.provider is not None
+    assert rt.provider.config.max_tokens == 2048
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("window", "input_tokens", "turns", "compactions"),
@@ -100,3 +111,58 @@ async def test_small_window_does_not_loop(
     assert sum(isinstance(e, CompactionEndEvent) for e in events) == compactions
     assert isinstance(events[-1], AgentEndEvent)
     assert events[-1].total_turns == turns
+
+
+@pytest.mark.asyncio
+async def test_small_window_tool_use_does_not_compact_every_turn(make_runtime, monkeypatch):
+    async def fake_turn(*, turn, **kwargs):
+        message = AssistantMessage(
+            content=[TextContent(text="step")], usage=Usage(input_tokens=3000, output_tokens=5)
+        )
+        reason = StopReason.TOOL_USE if turn < 4 else StopReason.STOP
+        yield TurnEndEvent(
+            turn=turn, assistant_message=message, tool_results=[], stop_reason=reason
+        )
+
+    async def fake_summary(*args, **kwargs):
+        return "summary"
+
+    monkeypatch.setattr("kon.loop.run_single_turn", fake_turn)
+    monkeypatch.setattr("kon.loop.generate_summary", fake_summary)
+
+    events = [e async for e in _prepared(make_runtime(2048)).run("hi")]
+
+    assert sum(isinstance(e, CompactionEndEvent) for e in events) == 1
+    assert isinstance(events[-1], AgentEndEvent)
+    assert events[-1].total_turns == 4
+
+
+@pytest.mark.asyncio
+async def test_aborted_compaction_does_not_suppress_subsequent_retry(make_runtime, monkeypatch):
+    summary_calls = 0
+
+    async def fake_turn(*, turn, **kwargs):
+        message = AssistantMessage(
+            content=[TextContent(text="step")], usage=Usage(input_tokens=3000, output_tokens=5)
+        )
+        reason = StopReason.TOOL_USE if turn == 1 else StopReason.STOP
+        yield TurnEndEvent(
+            turn=turn, assistant_message=message, tool_results=[], stop_reason=reason
+        )
+
+    async def flaky_summary(*args, **kwargs):
+        nonlocal summary_calls
+        summary_calls += 1
+        if summary_calls == 1:
+            raise RuntimeError("transient compaction error")
+        return "summary"
+
+    monkeypatch.setattr("kon.loop.run_single_turn", fake_turn)
+    monkeypatch.setattr("kon.loop.generate_summary", flaky_summary)
+
+    events = [e async for e in _prepared(make_runtime(2048)).run("hi")]
+
+    compactions = [e for e in events if isinstance(e, CompactionEndEvent)]
+    assert len(compactions) == 2
+    assert compactions[0].aborted is True
+    assert compactions[1].aborted is False
