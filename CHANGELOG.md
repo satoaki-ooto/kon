@@ -6,6 +6,28 @@ All notable changes to this project will be documented in this file.
 
 - No changes yet.
 
+## 26.12.29.1 - 2026-12-29
+
+### Added
+
+- Added `mise run test-py <python-version>` to run pytest in an isolated virtualenv per Python version, with macOS/Linux hash fallback and variant tag validation.
+- Added Python 3.15 to the CI test matrix and upgraded C/Rust extensions with Python 3.15 binary wheels.
+
+### Changed
+
+- Upgraded `openai` to v3 (`3.76.1`), `anthropic` to v2 (`2.25.0`), and migrated SDK HTTP client/timeout handling to `httpx2`, while declaring `certifi` directly and removing the unused `httpx` dependency.
+- Upgraded `html-to-markdown` to v4, dev tooling (`ruff`, `pytest`, `pytest-asyncio`, etc.), UI/Markdown deps (`textual`, `rich`, `markdown-it-py`, etc.), web/scraping deps (`curl-cffi`, `ddgs`, `primp`, `readability-lxml`, `lxml-html-clean`), and core/HTTP deps (`anyio`, `idna`, `multidict`, etc.).
+- Updated `actions/checkout` across GitHub Actions workflows to `v7.0.1`.
+- Documented git install branch tracking, tag pinning (`@v26.12.29.0`), and upgrade commands in `README.md`.
+- Removed unused `_startup_complete` state and `call_later` type stub left after update check removal.
+
+### Fixed
+
+- Preserved Azure AI Foundry `x-api-key` authentication under `anthropic` v2 by switching to `AsyncAnthropicFoundry`.
+- Preserved `certifi`-backed default CA trust precedence (`SSL_CERT_FILE`, `SSL_CERT_DIR`, `certifi`) under `httpx2`.
+- Closed discarded SDK-backed LLM HTTP clients on provider replacement (`switch_model` / `load_session`), deferring close while streams are active, closing eager Copilot clients and replaced xAI clients, and failing compaction on `StreamError` instead of saving partial summaries.
+- Isolated `GIT_DIR` and related git environment variables in `.mise/tasks/test` and system prompt tests.
+
 ## 26.12.29.0 - 2026-12-29
 
 ### Added
