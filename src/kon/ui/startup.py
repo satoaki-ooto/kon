@@ -21,13 +21,11 @@ class StartupMixin:
     _cwd: str
     _fd_path: str | None
     _is_running: bool
-    _startup_complete: bool
     _git_branch_refresh_inflight: bool
     _launch_warnings: list[LaunchWarning]
 
     if TYPE_CHECKING:
         query_one: Any
-        call_later: Any
 
     async def _refresh_git_branch(self) -> None:
         # Skip the tick if the previous refresh is still resolving in its thread.
