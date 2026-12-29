@@ -2,7 +2,7 @@
 
 ## Purpose
 
-TBD - created by archiving change 39-iterative-compaction-and-session-v2. Update Purpose after archive.
+Defines the version-2 session persistence format. Covers header `version = 2` with `Session.load` accepting versions 1 through 2, entry-shape discrimination for `CompactionEntry` retention via `kept_from_entry_id`, safe keep-nothing fallback with deduplicated warnings for unresolved retention targets, and reconstruction of the active compacted view preserving retained recent turns across reloads and legacy-version sessions.
 
 ## Requirements
 

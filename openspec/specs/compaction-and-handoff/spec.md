@@ -2,7 +2,7 @@
 
 ## Purpose
 
-TBD - created by archiving change 39-iterative-compaction-and-session-v2. Update Purpose after archive.
+Defines how kon compresses long session contexts and produces handoff prompts. Covers iterative compaction that operates on the current compacted view rather than raw history, `UserMessage`-boundary retention of recent turns governed by `[compaction] keep_recent_tokens`, input-aware output token clamping for summarization and handoff, strict `StopReason.STOP` completion validation, and guaranteed stream cleanup for both automatic/manual compaction and `/handoff`.
 
 ## Requirements
 
