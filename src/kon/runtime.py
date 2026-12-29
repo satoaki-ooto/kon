@@ -571,9 +571,7 @@ class ConversationRuntime:
             ),
         )
         self.session.append_compaction(
-            summary=summary,
-            first_kept_entry_id=self.session.leaf_id or "",
-            tokens_before=tokens_before,
+            summary=summary, kept_from_entry_id=None, tokens_before=tokens_before
         )
         return CompactionResult(tokens_before=tokens_before)
 

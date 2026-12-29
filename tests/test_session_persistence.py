@@ -109,12 +109,12 @@ def test_round_trip_all_entry_types(tmp_path, monkeypatch):
     session = Session.create("/test/project")
 
     # Add various entry types
-    msg_id = session.append_message(UserMessage(content="Test message"))
+    session.append_message(UserMessage(content="Test message"))
     session.append_thinking_level_change("high")
     session.append_model_change("openai", "gpt-4")
     session.append_compaction(
         summary="Compacted session",
-        first_kept_entry_id=msg_id,
+        kept_from_entry_id=None,
         tokens_before=1000,
         details={"removed": 5},
     )
@@ -131,6 +131,7 @@ def test_round_trip_all_entry_types(tmp_path, monkeypatch):
     assert session.session_file is not None
     loaded_session = Session.load(session.session_file)
 
+    assert json.loads(session.session_file.read_bytes().splitlines()[0])["version"] == 2
     assert len(loaded_session.entries) == 7
 
     # Check each entry type
@@ -687,3 +688,27 @@ def test_session_list_includes_parent_session_id(tmp_path, monkeypatch):
 
     assert by_id[parent_id].parent_session_id is None
     assert by_id[child.id].parent_session_id == parent_id
+
+
+@pytest.mark.parametrize("version", [-1, 0, 3, 99, True, "2", None])
+def test_load_rejects_unsupported_session_versions(tmp_path, version):
+    path = tmp_path / "invalid.jsonl"
+    path.write_text(
+        json.dumps(dict(type="header", version=version, id="s", timestamp="t", cwd="/test"))
+    )
+    with pytest.raises(ValueError, match="version"):
+        Session.load(path)
+
+
+def test_append_to_v1_preserves_original_bytes(tmp_path, assistant_message):
+    path = tmp_path / "old.jsonl"
+    original = b'{"type":"header", "version":1,"id":"old","timestamp":"t","cwd":"/test"}\n'
+    path.write_bytes(original)
+    session = Session.load(path)
+    session.append_message(UserMessage(content="Hello"))
+    session.append_compaction(summary="summary", kept_from_entry_id=None, tokens_before=12)
+    session.append_message(assistant_message)
+    session.ensure_persisted()
+
+    assert path.read_bytes().startswith(original)
+    assert Session.load(path).entries == session.entries

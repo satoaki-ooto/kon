@@ -5,7 +5,7 @@ Sessions are stored as append-only JSONL files. Each line is a JSON entry
 with a type field. The first line is always the session header.
 
 Structure:
-    {"type": "header", "id": "...", "version": 1, "timestamp": "...",
+    {"type": "header", "id": "...", "version": 2, "timestamp": "...",
      "cwd": "...", "system_prompt": "...", "tools": ["read", "edit", ...]}
     {"type": "message", "id": "...", "parent_id": "...", "timestamp": "...", "message": {...}}
     {"type": "message", "id": "...", "parent_id": "...", "timestamp": "...", "message": {...}}
@@ -23,7 +23,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, model_validator
 
 from kon import get_config_dir
 
@@ -37,7 +37,7 @@ from .core.types import (
     UserMessage,
 )
 
-CURRENT_VERSION = 1
+CURRENT_VERSION = 2
 _SKILL_TRIGGER_HEADER_RE = re.compile(r"^\[([a-z0-9-]+)\]\s*$")
 
 
@@ -47,7 +47,7 @@ def _now_iso() -> str:
 
 class SessionHeader(BaseModel):
     type: Literal["header"] = "header"
-    version: int = CURRENT_VERSION
+    version: int = Field(default=CURRENT_VERSION, strict=True, ge=1, le=CURRENT_VERSION)
     id: str
     timestamp: str
     cwd: str
@@ -82,9 +82,21 @@ class ModelChangeEntry(EntryBase):
 class CompactionEntry(EntryBase):
     type: Literal["compaction"] = "compaction"
     summary: str
-    first_kept_entry_id: str  # Retained for compaction metadata; messages use entry order.
+    kept_from_entry_id: str | None
     tokens_before: int
     details: dict[str, Any] | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_legacy_boundary(cls, data: Any) -> Any:
+        # A resumed v1 file can contain both formats. The old ID was metadata only.
+        if isinstance(data, dict) and "kept_from_entry_id" not in data:
+            if not isinstance(data.get("first_kept_entry_id"), str):
+                raise ValueError(
+                    "Expected kept_from_entry_id or a legacy first_kept_entry_id string"
+                )
+            return {**data, "kept_from_entry_id": None}
+        return data
 
 
 class CustomMessageEntry(EntryBase):
@@ -224,7 +236,6 @@ class Session:
 
         # Track disk persistence state
         self._flushed = False
-        self._persisted_entries_count = 0
 
     @property
     def id(self) -> str:
@@ -271,28 +282,17 @@ class Session:
         if not self._persist or not self._session_file:
             return
 
-        has_assistant = any(
-            isinstance(e, MessageEntry) and e.message.role == "assistant" for e in self._entries
-        ) or isinstance(entry, LeafEntry)
-        if not has_assistant:
-            return
-
-        # If earlier entries were skipped (e.g., pre-assistant user/custom messages),
-        # rewrite to include the full sequence before appending incrementally again.
-        if self._persisted_entries_count < len(self._entries) - 1:
-            self._write_all()
-            self._flushed = True
-            self._persisted_entries_count = len(self._entries)
-            return
-
         if not self._flushed:
-            self._write_all()
-            self._flushed = True
-            self._persisted_entries_count = len(self._entries)
-        else:
-            with open(self._session_file, "a", encoding="utf-8") as f:
-                f.write(entry.model_dump_json() + "\n")
-            self._persisted_entries_count += 1
+            # Delay only the first write. Resumed files must always be appended to.
+            if isinstance(entry, LeafEntry) or any(
+                isinstance(e, MessageEntry) and e.message.role == "assistant"
+                for e in self._entries
+            ):
+                self.ensure_persisted()
+            return
+
+        with open(self._session_file, "a", encoding="utf-8") as f:
+            f.write(entry.model_dump_json() + "\n")
 
     def _write_all(self) -> None:
         if not self._session_file:
@@ -309,9 +309,10 @@ class Session:
     def ensure_persisted(self) -> None:
         if not self._persist or not self._session_file:
             return
+        if self._flushed:
+            return
         self._write_all()
         self._flushed = True
-        self._persisted_entries_count = len(self._entries)
 
     def append_message(self, message: Message) -> str:
         entry = MessageEntry(
@@ -350,7 +351,7 @@ class Session:
     def append_compaction(
         self,
         summary: str,
-        first_kept_entry_id: str,
+        kept_from_entry_id: str | None,
         tokens_before: int,
         details: dict[str, Any] | None = None,
     ) -> str:
@@ -359,7 +360,7 @@ class Session:
             parent_id=self._leaf_id,
             timestamp=_now_iso(),
             summary=summary,
-            first_kept_entry_id=first_kept_entry_id,
+            kept_from_entry_id=kept_from_entry_id,
             tokens_before=tokens_before,
             details=details,
         )
@@ -698,7 +699,6 @@ class Session:
         for entry in entries:
             session._leaf_id = entry.target_id if isinstance(entry, LeafEntry) else entry.id
         session._flushed = True  # Already on disk
-        session._persisted_entries_count = len(entries)
 
         return session
 
