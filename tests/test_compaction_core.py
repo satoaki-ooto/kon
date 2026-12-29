@@ -46,24 +46,36 @@ from kon.llm.providers.mock import MockProvider
 
 
 class _TrackingStream(LLMStream):
-    """LLMStream that counts effective aclose() executions."""
+    """Stream fake whose iteration never auto-closes.
+
+    ``LLMStream.__anext__`` closes the stream itself on exhaustion or error,
+    which would mask a missing ``finally: await stream.aclose()`` in the code
+    under test. This override iterates a fixed part list and only counts
+    explicit ``aclose()`` calls.
+    """
 
     def __init__(self, parts: list[StreamPart], *, fail_at: int | None = None) -> None:
         super().__init__()
-        self.effective_closes = 0
+        self.aclose_calls = 0
+        self._parts = parts
+        self._fail_at = fail_at
+        self._index = 0
 
-        async def _iter() -> AsyncIterator[StreamPart]:
-            for idx, part in enumerate(parts):
-                if fail_at is not None and idx == fail_at:
-                    raise RuntimeError("stream exploded")
-                yield part
+    def __aiter__(self) -> AsyncIterator[StreamPart]:
+        return self
 
-        self.set_iterator(_iter())
+    async def __anext__(self) -> StreamPart:
+        if self._index >= len(self._parts):
+            raise StopAsyncIteration
+        if self._fail_at is not None and self._index == self._fail_at:
+            self._index += 1
+            raise RuntimeError("stream exploded")
+        part = self._parts[self._index]
+        self._index += 1
+        return part
 
     async def aclose(self) -> None:
-        if not self._closed:
-            self.effective_closes += 1
-        await super().aclose()
+        self.aclose_calls += 1
 
 
 class _StreamCall(NamedTuple):
@@ -149,6 +161,42 @@ def _plan(
         tools=tools,
         include_continue_prompt=include_continue_prompt,
     )
+
+
+def _tool_turn(
+    user_text: str, user_id: str, call_id: str, result_text: str
+) -> list[tuple[str | None, Message]]:
+    """One complete tool-using turn: user -> ToolCall -> result -> reply."""
+    return [
+        (user_id, UserMessage(content=user_text)),
+        (
+            f"{call_id}-call",
+            AssistantMessage(
+                content=[ToolCall(id=call_id, name="read", arguments={"path": "f.txt"})]
+            ),
+        ),
+        (
+            f"{call_id}-result",
+            ToolResultMessage(
+                tool_call_id=call_id, tool_name="read", content=[TextContent(text=result_text)]
+            ),
+        ),
+        (f"{call_id}-done", AssistantMessage(content=[TextContent(text="done")])),
+    ]
+
+
+def _tool_exchange_ids(messages: Sequence[Message]) -> tuple[set[str], set[str]]:
+    """(ToolCall ids, ToolResultMessage tool_call_ids) within one message region."""
+    call_ids: set[str] = set()
+    result_ids: set[str] = set()
+    for msg in messages:
+        if isinstance(msg, AssistantMessage):
+            for part in msg.content:
+                if isinstance(part, ToolCall):
+                    call_ids.add(part.id)
+        elif isinstance(msg, ToolResultMessage):
+            result_ids.add(msg.tool_call_id)
+    return call_ids, result_ids
 
 
 # ---------------------------------------------------------------------------
@@ -545,6 +593,90 @@ class TestPlanCompaction:
         )
         assert plan.input_tokens_estimate > unscaled
 
+    def test_tool_exchange_stays_paired_at_user_boundary(self):
+        view = [
+            _user("old question " * 20, "u0"),
+            _assistant("old answer " * 20, "a0"),
+            *_tool_turn("inspect the files", "u1", "t1", "file body " * 40),
+            _user("latest question", "u2"),
+            _assistant("latest answer", "a2"),
+        ]
+        all_messages = [msg for _, msg in view]
+
+        # Tight budget keeps only the last turn: the tool exchange is
+        # summarized whole, call and result together.
+        tight = _plan(view, keep_recent_tokens=50)
+        assert tight.kept_from_entry_id == "u2"
+        tight_kept = all_messages[len(tight.messages_to_summarize) :]
+        assert isinstance(tight_kept[0], UserMessage)
+        assert _tool_exchange_ids(tight.messages_to_summarize) == ({"t1"}, {"t1"})
+        assert _tool_exchange_ids(tight_kept) == (set(), set())
+
+        # Looser budget cuts at the tool turn's UserMessage instead, so the
+        # exchange stays intact on the kept side.
+        loose = _plan(view, keep_recent_tokens=150)
+        assert loose.kept_from_entry_id == "u1"
+        loose_kept = all_messages[len(loose.messages_to_summarize) :]
+        assert isinstance(loose_kept[0], UserMessage)
+        assert _tool_exchange_ids(loose.messages_to_summarize) == (set(), set())
+        assert _tool_exchange_ids(loose_kept) == ({"t1"}, {"t1"})
+
+    def test_oversized_turn_fallback_summarizes_tool_exchange_together(self):
+        view = [
+            _user("old question", "u0"),
+            _assistant("old answer", "a0"),
+            *_tool_turn("inspect the files", "u1", "t1", "file body"),
+            _user("latest question", "u2"),
+            _assistant("latest answer", "a2"),
+        ]
+        plan = _plan(view, keep_recent_tokens=0)
+
+        assert plan.kept_from_entry_id is None
+        assert plan.messages_to_summarize == [msg for _, msg in view]
+        # Keep-nothing summarizes the whole view, so no ToolResultMessage is
+        # left pointing at a summarized-away ToolCall.
+        calls, results = _tool_exchange_ids(plan.messages_to_summarize)
+        assert calls == results == {"t1"}
+        assert any(isinstance(m, ToolResultMessage) for m in plan.messages_to_summarize)
+
+    def test_tools_shrink_keep_budget(self):
+        view = [
+            _user("a" * 400, "uA"),
+            _assistant("a" * 400, "aA"),
+            _user("b" * 600, "uB"),
+            _assistant("b" * 600, "aB"),
+            _user("c" * 200, "uC"),
+            _assistant("c" * 200, "aC"),
+        ]
+        small_tool = ToolDefinition(
+            name="read", description="d" * 800, parameters={"type": "object"}
+        )
+        big_tool = ToolDefinition(
+            name="read", description="d" * 2200, parameters={"type": "object"}
+        )
+
+        without_tools = _plan(
+            view, context_window=2_000, buffer_tokens=1_500, keep_recent_tokens=99_999, tools=None
+        )
+        with_small_tool = _plan(
+            view,
+            context_window=2_000,
+            buffer_tokens=1_500,
+            keep_recent_tokens=99_999,
+            tools=[small_tool],
+        )
+        with_big_tool = _plan(
+            view,
+            context_window=2_000,
+            buffer_tokens=1_500,
+            keep_recent_tokens=99_999,
+            tools=[big_tool],
+        )
+
+        assert without_tools.kept_from_entry_id == "uB"
+        assert with_small_tool.kept_from_entry_id == "uC"
+        assert with_big_tool.kept_from_entry_id is None
+
 
 # ---------------------------------------------------------------------------
 # generate_summary strict completion
@@ -566,6 +698,18 @@ _INVOCATIONS = pytest.mark.parametrize(
 )
 
 
+@pytest.mark.asyncio
+async def test_tracking_stream_never_autocloses_on_iteration():
+    stream = _TrackingStream([TextPart(text="x"), _done(StopReason.STOP)])
+
+    async for _part in stream:
+        pass
+    assert stream.aclose_calls == 0
+
+    await stream.aclose()
+    assert stream.aclose_calls == 1
+
+
 @_INVOCATIONS
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
@@ -578,7 +722,7 @@ async def test_strict_completion_rejects_non_stop(invoke, reason):
 
     with pytest.raises(RuntimeError, match="stop reason"):
         await invoke(provider)
-    assert stream.effective_closes == 1
+    assert stream.aclose_calls == 1
 
 
 @_INVOCATIONS
@@ -590,7 +734,7 @@ async def test_strict_completion_rejects_stream_error(invoke):
 
     with pytest.raises(RuntimeError, match="boom"):
         await invoke(provider)
-    assert stream.effective_closes == 1
+    assert stream.aclose_calls == 1
 
 
 @_INVOCATIONS
@@ -602,7 +746,7 @@ async def test_strict_completion_rejects_missing_done(invoke):
 
     with pytest.raises(RuntimeError, match="stop reason"):
         await invoke(provider)
-    assert stream.effective_closes == 1
+    assert stream.aclose_calls == 1
 
 
 @_INVOCATIONS
@@ -614,7 +758,7 @@ async def test_strict_completion_rejects_empty_output(invoke):
 
     with pytest.raises(RuntimeError, match="empty"):
         await invoke(provider)
-    assert stream.effective_closes == 1
+    assert stream.aclose_calls == 1
 
 
 @_INVOCATIONS
@@ -626,7 +770,7 @@ async def test_strict_completion_rejects_whitespace_output(invoke):
 
     with pytest.raises(RuntimeError, match="empty"):
         await invoke(provider)
-    assert stream.effective_closes == 1
+    assert stream.aclose_calls == 1
 
 
 @_INVOCATIONS
@@ -638,7 +782,7 @@ async def test_strict_completion_mid_iteration_exception(invoke):
 
     with pytest.raises(RuntimeError, match="stream exploded"):
         await invoke(provider)
-    assert stream.effective_closes == 1
+    assert stream.aclose_calls == 1
 
 
 @_INVOCATIONS
@@ -649,7 +793,7 @@ async def test_strict_completion_success_returns_stripped_text(invoke):
     provider.push(stream)
 
     assert await invoke(provider) == "answer"
-    assert stream.effective_closes == 1
+    assert stream.aclose_calls == 1
 
 
 # ---------------------------------------------------------------------------
