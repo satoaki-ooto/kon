@@ -67,7 +67,7 @@ class CommandSupport:
         input_box = self.query_one("#input-box", InputBox)
         was_at_bottom = self._is_chat_at_bottom()
 
-        with self.batch_update():  # type: ignore[attr-defined]
+        with self.batch_update():  # ty: ignore[missing-attribute]
             self._show_completion_list(
                 items, searchable=searchable, max_label_width=max_label_width
             )

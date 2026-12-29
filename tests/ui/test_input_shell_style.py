@@ -15,16 +15,16 @@ class _TestableInputBox(InputBox):
         self._fake_textarea = _FakeTextArea(text)
         self.added_classes: set[str] = set()
 
-    def query_one(self, *args, **kwargs):  # type: ignore[override]
+    def query_one(self, *args, **kwargs):
         return self._fake_textarea
 
-    def add_class(self, class_name: str) -> None:  # type: ignore[override]
+    def add_class(self, class_name: str) -> None:  # ty: ignore[incompatible-method-override]
         self.added_classes.add(class_name)
 
-    def remove_class(self, class_name: str) -> None:  # type: ignore[override]
+    def remove_class(self, class_name: str) -> None:  # ty: ignore[incompatible-method-override]
         self.added_classes.discard(class_name)
 
-    def post_message(self, message) -> None:  # type: ignore[override]
+    def post_message(self, message) -> None:  # ty: ignore[incompatible-method-override]
         pass
 
 

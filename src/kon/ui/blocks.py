@@ -122,7 +122,7 @@ class _StreamingMarkdownMixin:
         if self._stream_update_pending:
             return
         self._stream_update_pending = True
-        self.call_after_refresh(self._flush_streaming_update)  # pyright: ignore[reportAttributeAccessIssue]
+        self.call_after_refresh(self._flush_streaming_update)  # ty: ignore[missing-attribute]
 
     def _flush_streaming_update(self) -> None:
         self._stream_update_pending = False
@@ -134,7 +134,7 @@ class _StreamingMarkdownMixin:
         display = self._render_streaming_display()
         self._streaming_update_label(display)
         if display.plain:
-            self.remove_class("-empty")  # pyright: ignore[reportAttributeAccessIssue]
+            self.remove_class("-empty")  # ty: ignore[missing-attribute]
 
     def _append_streaming(self, text: str) -> None:
         self._pending += text
@@ -349,7 +349,7 @@ class ToolBlock(Static):
     def _format_header(self, truncate: bool = True) -> Text:
         colors = config.ui.colors
         result = Text()
-        formatted_name = self._name
+        formatted_name = self._name or ""
 
         success_style = Style(color=colors.muted, bold=True)
         icon_style: str | Style = success_style

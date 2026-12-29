@@ -60,7 +60,7 @@ def test_approval_left_right_toggles_selection_without_submitting() -> None:
     app = FakeKon(future)
 
     left = FakeKeyEvent("left")
-    Kon.on_key(app, left)  # type: ignore[arg-type]
+    Kon.on_key(app, left)  # ty: ignore[invalid-argument-type]
 
     assert app._approval_selection == ApprovalResponse.DENY
     assert not future.done()
@@ -70,7 +70,7 @@ def test_approval_left_right_toggles_selection_without_submitting() -> None:
     assert app.cleared is False
 
     right = FakeKeyEvent("right")
-    Kon.on_key(app, right)  # type: ignore[arg-type]
+    Kon.on_key(app, right)  # ty: ignore[invalid-argument-type]
 
     assert app._approval_selection == ApprovalResponse.APPROVE
     assert not future.done()
@@ -83,7 +83,7 @@ def test_approval_enter_submits_current_selection() -> None:
     app._approval_selection = ApprovalResponse.DENY
 
     event = FakeKeyEvent("enter")
-    Kon.on_key(app, event)  # type: ignore[arg-type]
+    Kon.on_key(app, event)  # ty: ignore[invalid-argument-type]
 
     assert future.result() == ApprovalResponse.DENY
     assert event.prevented is True

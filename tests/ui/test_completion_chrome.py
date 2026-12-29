@@ -297,7 +297,7 @@ def test_completion_list_is_configured_for_ten_rows() -> None:
         if isinstance(widget, FloatingList) and widget.id == "completion-list"
     )
 
-    assert floating_list._window_size == 10  # pyright: ignore[reportPrivateUsage]
+    assert floating_list._window_size == 10
 
 
 def test_show_completion_list_displaces_info_bar() -> None:

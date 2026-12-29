@@ -28,7 +28,7 @@ class _ConfigProxy:
         return getattr(get_config(), name)
 
 
-config: Config = _ConfigProxy()  # type: ignore[assignment]
+config: Config = _ConfigProxy()  # ty: ignore[invalid-assignment]
 
 __all__ = [
     "AVAILABLE_BINARIES",

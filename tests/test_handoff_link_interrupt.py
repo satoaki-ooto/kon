@@ -34,12 +34,12 @@ class _TestKon(Kon):
         self._chat = _FakeChat()
         self.worker_calls: list[tuple[object, bool]] = []
 
-    def query_one(self, selector: str, cls=None):
+    def query_one(self, selector: str, cls=None):  # ty: ignore[incompatible-method-override]
         if selector == "#chat-log":
             return self._chat
         raise AssertionError(selector)
 
-    def run_worker(self, coro, exclusive=False):
+    def run_worker(self, coro, exclusive=False):  # ty: ignore[incompatible-method-override]
         self.worker_calls.append((coro, exclusive))
         return SimpleNamespace()
 

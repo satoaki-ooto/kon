@@ -362,6 +362,9 @@ class FilePathProvider(AutocompleteProvider):
     def _query_fd(self, query: str) -> list[str]:
         import subprocess
 
+        if not self._fd_path:
+            return self._fuzzy_filter(query)
+
         try:
             cmd = [
                 self._fd_path,

@@ -677,7 +677,7 @@ class OpenAICodexResponsesProvider(BaseProvider):
         timeout = aiohttp.ClientTimeout(
             sock_connect=_CONNECT_TIMEOUT_SECONDS, sock_read=kon_config.llm.request_timeout_seconds
         )
-        ws_timeout = aiohttp.ClientWSTimeout(ws_receive=kon_config.llm.request_timeout_seconds)  # type: ignore[call-arg]
+        ws_timeout = aiohttp.ClientWSTimeout(ws_receive=kon_config.llm.request_timeout_seconds)  # ty: ignore[unknown-argument]
         session = aiohttp.ClientSession(timeout=timeout, connector=make_aiohttp_connector())
         try:
             ws = await session.ws_connect(
