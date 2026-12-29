@@ -3,8 +3,16 @@ from typing import Any, Literal, cast
 
 import pytest
 
-from kon.core.handoff import HANDOFF_PROMPT_TEMPLATE, generate_handoff_prompt
-from kon.core.types import AssistantMessage, StopReason, TextContent, TextPart, UserMessage
+from kon.core.compaction import estimate_request_input_tokens, summary_max_tokens
+from kon.core.handoff import HANDOFF_PROMPT_TEMPLATE, generate_handoff_prompt, handoff_max_tokens
+from kon.core.types import (
+    AssistantMessage,
+    StopReason,
+    StreamDone,
+    TextContent,
+    TextPart,
+    UserMessage,
+)
 from kon.llm.base import LLMStream
 from kon.llm.providers.mock import MockProvider
 from kon.loop import build_system_prompt
@@ -169,6 +177,7 @@ async def test_generate_handoff_prompt_uses_query_and_messages(monkeypatch):
 
         async def _iter():
             yield TextPart(text="Task: Continue")
+            yield StreamDone(stop_reason=StopReason.STOP)
 
         stream = LLMStream()
         stream.set_iterator(_iter())
@@ -187,6 +196,94 @@ async def test_generate_handoff_prompt_uses_query_and_messages(monkeypatch):
     assert captured["system_prompt"] == "sys"
     assert len(captured["messages"]) == 2
     assert captured["messages"][-1].content == HANDOFF_PROMPT_TEMPLATE.format(query="ship phase 2")
+
+
+@pytest.mark.asyncio
+async def test_generate_handoff_prompt_passes_max_tokens(monkeypatch):
+    provider = MockProvider()
+    captured = {}
+
+    async def _fake_stream(
+        messages, *, system_prompt=None, tools=None, temperature=None, max_tokens=None
+    ):
+        captured["max_tokens"] = max_tokens
+
+        async def _iter():
+            yield TextPart(text="Task: Continue")
+            yield StreamDone(stop_reason=StopReason.STOP)
+
+        stream = LLMStream()
+        stream.set_iterator(_iter())
+        return stream
+
+    monkeypatch.setattr(provider, "stream", _fake_stream)
+
+    result = await generate_handoff_prompt(
+        [UserMessage(content="we changed auth")],
+        provider,
+        system_prompt="sys",
+        query="ship phase 2",
+        max_tokens=4321,
+    )
+
+    assert result == "Task: Continue"
+    assert captured["max_tokens"] == 4321
+
+
+class TestHandoffMaxTokens:
+    def test_returns_none_without_context_window(self):
+        assert (
+            handoff_max_tokens(
+                [],
+                "ship it",
+                calibration_start=0,
+                context_window=None,
+                buffer_tokens=1_000,
+                provider_max_tokens=None,
+            )
+            is None
+        )
+
+    def test_clamps_against_input_including_instruction_prompt(self):
+        messages = [UserMessage(content="x" * 400)]
+        result = handoff_max_tokens(
+            messages,
+            "ship it",
+            calibration_start=0,
+            context_window=2_000,
+            buffer_tokens=2_000,
+            provider_max_tokens=None,
+        )
+
+        instruction = HANDOFF_PROMPT_TEMPLATE.format(query="ship it")
+        input_estimate = estimate_request_input_tokens(messages, instruction, calibration_start=0)
+        assert result == summary_max_tokens(2_000, input_estimate, 2_000)
+
+        # The instruction prompt is part of the estimate: dropping it would
+        # leave more room and produce a larger (or equal) max_tokens.
+        assert input_estimate > estimate_request_input_tokens(messages, "", calibration_start=0)
+
+    def test_provider_max_tokens_caps_result(self):
+        result = handoff_max_tokens(
+            [UserMessage(content="hi")],
+            "q",
+            calibration_start=0,
+            context_window=100_000,
+            buffer_tokens=20_000,
+            provider_max_tokens=8_000,
+        )
+        assert result == 8_000
+
+    def test_returns_none_when_budget_exhausted(self):
+        result = handoff_max_tokens(
+            [UserMessage(content="x" * 4000)],
+            "q",
+            calibration_start=0,
+            context_window=500,
+            buffer_tokens=10,
+            provider_max_tokens=None,
+        )
+        assert result is None
 
 
 @pytest.mark.asyncio

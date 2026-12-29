@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 
 import pytest
+from pydantic import ValidationError
 
 from kon.config import Config
 from kon.core.compaction import generate_summary, is_overflow, summary_max_tokens
@@ -26,7 +27,7 @@ class _RecordingProvider(MockProvider):
     def __init__(self, max_tokens: int) -> None:
         from kon.llm.base import ProviderConfig
 
-        super().__init__(ProviderConfig(max_tokens=max_tokens))
+        super().__init__(ProviderConfig(max_tokens=max_tokens), scenario="simple_text")
         self.stream_max_tokens: int | None = None
 
     async def stream(self, *args, max_tokens: int | None = None, **kwargs):  # type: ignore[override]
@@ -573,6 +574,15 @@ class TestCompactionConfig:
         assert cfg.compaction.on_overflow == "pause"
         assert cfg.compaction.buffer_tokens == 10_000
         assert cfg.agent.default_context_window == 200_000
+
+    def test_keep_recent_tokens_default_and_override(self):
+        assert Config({}).compaction.keep_recent_tokens == 20_000
+        cfg = Config({"compaction": {"keep_recent_tokens": 0}})
+        assert cfg.compaction.keep_recent_tokens == 0
+
+    def test_keep_recent_tokens_negative_rejected(self):
+        with pytest.raises(ValidationError):
+            Config({"compaction": {"keep_recent_tokens": -1}})
 
     def test_badge_colors_default(self):
         cfg = Config({})

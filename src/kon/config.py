@@ -117,6 +117,7 @@ class LLMConfig(BaseModel):
 class CompactionConfig(BaseModel):
     on_overflow: OnOverflowMode = "continue"
     buffer_tokens: int = 20000
+    keep_recent_tokens: int = Field(default=20000, ge=0)
 
 
 class AgentConfig(BaseModel):
