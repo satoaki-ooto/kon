@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-#MISE description="Run format check, lint, typecheck, lockfile check, and tests"
-#MISE depends=["lint", "typecheck", "test"]
+#MISE description="Run lockfile check, format check, lint, typecheck, and tests"
 set -euo pipefail
 
-uv run ruff format --check .
 uv lock --check
+uv run --locked ruff format --check .
+uv run --locked ruff check .
+uv run --locked ty check
+uv run --locked python -m pytest

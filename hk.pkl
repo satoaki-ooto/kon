@@ -18,12 +18,12 @@ local ty = (Builtins.ty) {
 }
 
 local ty_all = (Builtins.ty) {
-    glob = List("**/*.py", "**/*.pyi", "pyproject.toml")
+    glob = List("**/*.py", "**/*.pyi", "pyproject.toml", "uv.lock")
     check = "mise run -q typecheck"
 }
 
 local pytest = new Step {
-    glob = List("**/*.py", "pyproject.toml")
+    glob = List("**/*.py", "pyproject.toml", "uv.lock")
     check = "mise run -q test"
 }
 
