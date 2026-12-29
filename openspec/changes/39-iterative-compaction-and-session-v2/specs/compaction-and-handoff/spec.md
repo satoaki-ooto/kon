@@ -52,8 +52,8 @@ Automatic compaction, manual `/compact`, and `/handoff` SHALL take their input f
 Both compaction and `/handoff` SHALL estimate total request input tokens (system prompt, sent messages, and the summarization or handoff instruction prompt, calibrated on usage from the current compaction segment) and clamp `max_tokens` via `summary_max_tokens(context_window, input_estimate, reservation)`.
 
 #### Scenario: Compaction and handoff clamp max_tokens against input including instruction prompt
-- **WHEN** compaction or `/handoff` runs with a known `context_window` and `input_estimate + provider_max_tokens + 256 > context_window`
-- **THEN** `provider.stream()` receives a clamped `max_tokens` equal to `context_window - input_estimate - 256`
+- **WHEN** compaction or `/handoff` runs with a known `context_window` and `input_estimate + R + 256 > context_window`, where `R = fit_output_tokens(context_window, provider_max_tokens, buffer_tokens)` if `provider_max_tokens` is set else `buffer_tokens`
+- **THEN** `provider.stream()` receives `max_tokens = context_window - input_estimate - 256`
 
 #### Scenario: Exhausted input budget returns None for max_tokens
 - **WHEN** `context_window - input_estimate - 256 <= 0`

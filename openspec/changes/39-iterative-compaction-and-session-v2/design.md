@@ -185,9 +185,10 @@ def estimate_request_input_tokens(
     messages: Sequence[Message],
     instruction_prompt: str,
     *,
-    calibration_start: int = 0,
     system_prompt: str | None = None,
     tools: Sequence[ToolDefinition] | None = None,
+    calibration_start: int = 0,
+    scale: float | None = None,
 ) -> int: ...
 ```
 
@@ -199,8 +200,8 @@ def estimate_request_input_tokens(
   - `actual_tokens = _calculate_context_tokens(usage)`; denominator = `estimate_text_tokens(system_prompt or "") + estimate_tools_tokens(tools) + sum(estimate_message_tokens(m) for m in messages[:u_idx + 1])` (the whole prefix up to `u_idx`, including the synthetic pair and kept messages — that prefix is what was actually sent).
   - Returns `(max(1.0, actual_tokens / max(1, denominator)), actual_tokens, u_idx)`. The `1.0` floor keeps the estimate conservative.
 - `estimate_request_input_tokens` (C5 — single formula, no `reference_messages` parameter):
-  - `scale, _, _ = calibrate_token_scale(messages, calibration_start=calibration_start, system_prompt=system_prompt, tools=tools)`.
-  - Returns `math.ceil((estimate_text_tokens(system_prompt or "") + sum(estimate_message_tokens(m) for m in messages)) * scale) + estimate_text_tokens(instruction_prompt)`.
+  - Effective scale: `max(1.0, scale)` used directly when the caller passes `scale`; when `scale is None`, `calibrate_token_scale(messages, calibration_start=calibration_start, system_prompt=system_prompt, tools=tools)` per C1 — calibration considers only usage within `messages[calibration_start:]` (the current compaction segment).
+  - Returns `math.ceil((estimate_text_tokens(system_prompt or "") + sum(estimate_message_tokens(m) for m in messages)) * effective_scale) + estimate_text_tokens(instruction_prompt)`.
   - `tools` participates ONLY in the calibration ratio's denominator (Phase 1 sends `tools=None`, so tools are not part of the request estimate). The instruction prompt estimate is deliberately unscaled (fixed English prompt text).
 
 **`CompactionPlan` and `plan_compaction`** (C2 cut rules, C3 exact signature, C5 scaled overhead):
@@ -236,7 +237,7 @@ Body:
 
 1. `usable = usable_context_window(context_window, max_output_tokens, buffer_tokens)`
 2. `reservation = fit_output_tokens(context_window, provider_max_tokens, buffer_tokens) if provider_max_tokens else buffer_tokens`
-3. `scale, _, _ = calibrate_token_scale(view_messages, calibration_start=calibration_start, system_prompt=system_prompt, tools=tools)` where `view_messages = [msg for _, msg in view_items]`.
+3. `scale, _, _ = calibrate_token_scale(view_messages, calibration_start=calibration_start, system_prompt=system_prompt, tools=tools)` where `view_messages = [msg for _, msg in view_items]` — computed ONCE on the full view so usage recorded only in the kept suffix (after the cut) still calibrates the suffix walk, `keep_budget`, and `input_tokens_estimate` below.
 4. `sys_tools_tokens = math.ceil((estimate_text_tokens(system_prompt or "") + estimate_tools_tokens(tools)) * scale)` (C5: the `est(system + tools)` term is scaled by the same calibration scale — more conservative and consistent).
 5. `fixed_overhead = estimate_text_tokens(SUMMARY_USER_PROMPT) + (estimate_text_tokens(CONTINUE_PROMPT) if include_continue_prompt else 0)` (unscaled).
 6. `keep_budget = min(keep_recent_tokens, int(usable * 0.30), usable - sys_tools_tokens - reservation - fixed_overhead)`
@@ -250,7 +251,7 @@ Body:
    - Else → `kept_from_entry_id = view_items[cut_idx][0]` (guaranteed non-`None`), `messages_to_summarize = [msg for _, msg in view_items[:cut_idx]]`.
    - `is_update = has_previous_summary` (C2 ensures the synthetic pair is always inside `messages_to_summarize`, so the update prompt always sees the prior summary when one exists).
    - `instruction = UPDATE_SUMMARIZATION_PROMPT if is_update else SUMMARIZATION_PROMPT`.
-   - `input_tokens_estimate = estimate_request_input_tokens(messages_to_summarize, instruction, calibration_start=calibration_start, system_prompt=system_prompt, tools=tools)` — `calibration_start` indexes correctly because `messages_to_summarize` is a prefix of `view_items`.
+   - `input_tokens_estimate = estimate_request_input_tokens(messages_to_summarize, instruction, system_prompt=system_prompt, tools=tools, calibration_start=calibration_start, scale=scale)` — reuses the step-3 `scale` computed on the full view: the `messages_to_summarize` prefix may contain no measured usage at all (it can sit entirely in the kept suffix), so calibrating on it alone could silently fall back to `1.0`.
    - `max_tokens = summary_max_tokens(context_window, input_tokens_estimate, reservation)`.
 
 **`generate_summary` — strict completion and `aclose()` (C9)**
@@ -287,7 +288,7 @@ def handoff_max_tokens(
 ) -> int | None:
     # None if context_window is None.
     # instruction = HANDOFF_PROMPT_TEMPLATE.format(query=query.strip())
-    # input_estimate = estimate_request_input_tokens(messages, instruction, calibration_start=calibration_start, system_prompt=system_prompt, tools=tools)
+    # input_estimate = estimate_request_input_tokens(messages, instruction, system_prompt=system_prompt, tools=tools, calibration_start=calibration_start, scale=None)
     # reservation = fit_output_tokens(context_window, provider_max_tokens, buffer_tokens) if provider_max_tokens else buffer_tokens
     # return summary_max_tokens(context_window, input_estimate, reservation)
 ```
@@ -316,11 +317,11 @@ async def generate_handoff_prompt(
   - On success: `self.session.append_compaction(summary=summary, kept_from_entry_id=plan.kept_from_entry_id, tokens_before=tokens_before)`; inject `CONTINUE_PROMPT` (imported from `core.compaction`, replacing the inlined string) iff `on_overflow == "continue"`.
   - On any exception: existing `except Exception` path yields `CompactionEndEvent(tokens_before=tokens_before, aborted=True, reason=format_error(e))` — no session mutation (append happens only after success).
 - `ConversationRuntime.compact_now` (`src/kon/runtime.py`):
-  - `view = self.session.compacted_view_items()`; resolve `context_window = self.agent.config.context_window or kon_config.agent.default_context_window` and `max_output = self.agent.config.max_output_tokens or self.provider.config.max_tokens or 0` — the same expressions as `loop._is_context_overflow` applied to `agent.config`/`provider.config` (C3; `self.context_window` is already folded into `agent.config.context_window` by `prepare_for_run`).
+  - `view = self.session.compacted_view_items()`; resolve `context_window = self.context_window or self.agent.config.context_window or kon_config.agent.default_context_window` (runtime.py's existing CLI-override-first chain — `self.context_window` must win even when `prepare_for_run()` has not folded it into `agent.config.context_window`) and `max_output = self.agent.config.max_output_tokens or self.provider.config.max_tokens or 0`. `loop.py` resolves both via `self.config.*` (`Agent.config`) inside `_is_context_overflow`/`_check_compaction` with no runtime-level override; only `context_window` differs here because `ConversationRuntime.context_window` is a per-run CLI override.
   - `plan = plan_compaction(..., include_continue_prompt=False)` (manual `/compact` injects no continue message); `generate_summary(..., max_tokens=plan.max_tokens, is_update=plan.is_update)`; `append_compaction(summary=..., kept_from_entry_id=plan.kept_from_entry_id, tokens_before=tokens_before)` only after success.
 - `ConversationRuntime.create_handoff` (`src/kon/runtime.py`):
   - `view = source_session.compacted_view_items()`; `view_messages = [msg for _, msg in view.items]` (equivalent to `source_session.messages`).
-  - `max_tokens = handoff_max_tokens(view_messages, query, calibration_start=view.segment_start, context_window=<same resolution>, buffer_tokens=kon_config.compaction.buffer_tokens, provider_max_tokens=self.provider.config.max_tokens, system_prompt=self.agent.system_prompt, tools=get_tool_definitions(self.tools) if self.tools else None)`.
+  - `max_tokens = handoff_max_tokens(view_messages, query, calibration_start=view.segment_start, context_window=self.context_window or self.agent.config.context_window or kon_config.agent.default_context_window, buffer_tokens=kon_config.compaction.buffer_tokens, provider_max_tokens=self.provider.config.max_tokens, system_prompt=self.agent.system_prompt, tools=get_tool_definitions(self.tools) if self.tools else None)` — same `self.context_window`-first resolution as `compact_now`.
   - `generate_handoff_prompt(view_messages, self.provider, system_prompt=self.agent.system_prompt, query=query, max_tokens=max_tokens)`; create the new session and append link entries ONLY after it succeeds (existing order preserved).
 - `get_tool_definitions` is imported from `kon.tools` in `loop.py`/`runtime.py` only — `core/` never imports `kon.tools` (C4).
 
