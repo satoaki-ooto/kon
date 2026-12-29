@@ -12,31 +12,18 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
+env:
+  MISE_DISABLE_TOOLS: python,python3
+
 jobs:
   release:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-    - name: Verify tag matches pyproject.toml version
-      env:
-        TAG_NAME: ${{ github.ref_name }}
-      run: |
-        tag_version="${TAG_NAME#v}"
-        project_version="$(python3 -c 'import tomllib, pathlib; print(tomllib.loads(pathlib.Path("pyproject.toml").read_text())["project"]["version"])')"
-        echo "Tag version: ${tag_version}, pyproject.toml version: ${project_version}"
-        if [[ "${tag_version}" != "${project_version}" ]]; then
-          echo "::error::Tag ${TAG_NAME} does not match pyproject.toml version ${project_version}"
-          exit 1
-        fi
+    - name: Set up mise
+      uses: jdx/mise-action@52c224d3fd1306f28093070a2459b5ad26d3fcf7 # v5.8.0
     - name: Create GitHub Release
       env:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         TAG_NAME: ${{ github.ref_name }}
-      run: |
-        if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
-          echo "Release ${TAG_NAME} already exists; skipping creation."
-          exit 0
-        fi
-        gh release create "${TAG_NAME}" \
-          --title "${TAG_NAME}" \
-          --generate-notes
+      run: mise run release
