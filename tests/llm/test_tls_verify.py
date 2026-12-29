@@ -2,6 +2,7 @@ import asyncio
 import ssl
 from typing import cast
 
+import certifi
 import httpx2
 import pytest
 import truststore
@@ -36,7 +37,47 @@ def test_default_tls_options_preserve_default_trust():
     tls = Config({}).llm.tls
     assert tls.insecure_skip_verify is False
     assert tls.system_certs is False
-    assert make_http_client() is None
+    assert resolve_tls_setting() is None
+
+
+@pytest.mark.parametrize(
+    ("env", "expected_context_kwargs"),
+    [
+        pytest.param(
+            {"SSL_CERT_FILE": "/tmp/env-cert.pem", "SSL_CERT_DIR": "/tmp/env-certs"},
+            {"cafile": "/tmp/env-cert.pem"},
+            id="ssl-cert-file-wins-over-dir",
+        ),
+        pytest.param(
+            {"SSL_CERT_DIR": "/tmp/env-certs"},
+            {"capath": "/tmp/env-certs"},
+            id="ssl-cert-dir-only",
+        ),
+        pytest.param({}, {"cafile": "/tmp/certifi-bundle.pem"}, id="certifi-fallback"),
+    ],
+)
+def test_make_http_client_default_ca_precedence(monkeypatch, env, expected_context_kwargs):
+    context = ssl.create_default_context()
+    context_calls: list[dict[str, str]] = []
+
+    def fake_create_default_context(**kwargs: str) -> ssl.SSLContext:
+        context_calls.append(kwargs)
+        return context
+
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(ssl, "create_default_context", fake_create_default_context)
+    monkeypatch.setattr(certifi, "where", lambda: "/tmp/certifi-bundle.pem")
+
+    set_config(Config({}))
+    client = make_http_client()
+    try:
+        assert context_calls == [expected_context_kwargs]
+        assert _pool_ssl_context(client) is context
+    finally:
+        asyncio.run(client.aclose())
 
 
 def test_make_http_client_skips_verify_when_enabled():

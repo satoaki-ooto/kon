@@ -7,6 +7,7 @@ from ipaddress import ip_address
 from typing import TYPE_CHECKING, Literal
 from urllib.parse import urlparse
 
+import certifi
 import httpx2
 import truststore
 
@@ -89,11 +90,17 @@ def llm_timeout() -> httpx2.Timeout:
     return httpx2.Timeout(timeout_seconds, connect=min(5.0, timeout_seconds))
 
 
-def make_http_client() -> httpx2.AsyncClient | None:
+def make_http_client() -> httpx2.AsyncClient:
     verify = resolve_tls_setting()
     if verify is None:
-        # Returns None when default verification is used so the SDK builds its own client.
-        return None
+        # httpx2 defaults to the OS trust store, but these SDK callers previously
+        # got httpx's certifi-backed default. Rebuild that trust explicitly.
+        if cafile := os.environ.get("SSL_CERT_FILE"):
+            verify = ssl.create_default_context(cafile=cafile)
+        elif capath := os.environ.get("SSL_CERT_DIR"):
+            verify = ssl.create_default_context(capath=capath)
+        else:
+            verify = ssl.create_default_context(cafile=certifi.where())
     # Match the SDK default clients (openai/anthropic _constants) so enabling a
     # custom client does not change connection behavior.
     return httpx2.AsyncClient(
