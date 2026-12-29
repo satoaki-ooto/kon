@@ -42,7 +42,7 @@ from kon.llm.providers.mock import MockProvider
 from kon.loop import Agent
 from kon.session import Session
 from kon.tools import BashTool, ReadTool
-from kon.turn import run_single_turn
+from kon.turn import _finalize_tool_call_data, run_single_turn
 
 
 @pytest.fixture
@@ -548,6 +548,40 @@ async def test_run_single_turn_unknown_tool_scenario(sample_messages, tools):
     content = tool_result.result.content[0]
     assert isinstance(content, TextContent)
     assert "Unknown tool" in content.text
+
+
+def test_disabled_tool_is_not_executable():
+    pending = _finalize_tool_call_data(
+        {"id": "call-1", "name": "read", "arguments": "{}"}, [BashTool()]
+    )
+    assert pending.tool is None
+
+    active = _finalize_tool_call_data(
+        {"id": "call-2", "name": "bash", "arguments": '{"command": "echo hi"}'}, [BashTool()]
+    )
+    assert active.tool is not None
+    assert active.tool.name == "bash"
+
+
+@pytest.mark.asyncio
+async def test_run_single_turn_rejects_disabled_builtin_tool(sample_messages):
+    provider = StreamPartsProvider(
+        [
+            ToolCallStart(id="call-1", name="read", index=0),
+            ToolCallDelta(index=0, arguments_delta='{"path": "README.md"}'),
+            StreamDone(stop_reason=StopReason.TOOL_USE),
+        ]
+    )
+    events = [
+        event async for event in run_single_turn(provider, sample_messages, [BashTool()], turn=1)
+    ]
+
+    tool_result = next(e for e in events if isinstance(e, ToolResultEvent))
+    assert tool_result.result is not None
+    assert tool_result.result.is_error is True
+    content = tool_result.result.content[0]
+    assert isinstance(content, TextContent)
+    assert "Unknown tool: read" in content.text
 
 
 @pytest.mark.asyncio

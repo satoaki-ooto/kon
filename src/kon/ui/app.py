@@ -37,7 +37,7 @@ from ..llm.base import AuthMode
 from ..permissions import ApprovalResponse
 from ..runtime import ConversationRuntime
 from ..session import Session
-from ..tools import DEFAULT_TOOLS, EXTRA_TOOLS, get_tools
+from ..tools import resolve_tools
 from .agent_runner import AgentRunnerMixin
 from .autocomplete import DEFAULT_COMMANDS, SlashCommand
 from .blocks import HandoffLinkBlock, LaunchWarning
@@ -117,6 +117,7 @@ class Kon(
         extra_tools: list[str] | None = None,
         openai_compat_auth_mode: AuthMode | None = None,
         anthropic_compat_auth_mode: AuthMode | None = None,
+        context_window: int | None = None,
     ):
         super().__init__()
         self.theme = self._resolve_ansi_theme()
@@ -142,6 +143,7 @@ class Kon(
         self._anthropic_compat_auth_mode: AuthMode = (
             anthropic_compat_auth_mode or config.llm.auth.anthropic_compat
         )
+        self._context_window = context_window
         self._is_running = False
         self._last_ctrl_c_time = 0.0
         self._last_ctrl_d_time = 0.0
@@ -176,15 +178,11 @@ class Kon(
         self._git_branch_refresh_inflight = False
         self._launch_warnings: list[LaunchWarning] = []
 
-        cli_extra = extra_tools or []
-        merged = list(dict.fromkeys(config.tools.extra + cli_extra))
-        extra = [n for n in merged if n in EXTRA_TOOLS]
-        for name in merged:
-            if name not in EXTRA_TOOLS:
-                self._launch_warnings.append(
-                    LaunchWarning(message=f"Unknown extra tool: {name!r}", severity="warning")
-                )
-        self._tools = get_tools(DEFAULT_TOOLS + extra)
+        self._tools, unknown = resolve_tools(extra_tools)
+        for name in unknown:
+            self._launch_warnings.append(
+                LaunchWarning(message=f"Unknown tool: {name!r}", severity="warning")
+            )
 
         self._runtime = ConversationRuntime(
             cwd=self._cwd,
@@ -196,6 +194,7 @@ class Kon(
             tools=self._tools,
             openai_compat_auth_mode=self._openai_compat_auth_mode,
             anthropic_compat_auth_mode=self._anthropic_compat_auth_mode,
+            context_window=self._context_window,
         )
 
     def compose(self) -> ComposeResult:
@@ -208,6 +207,7 @@ class Kon(
         yield InfoBar(
             cwd=self._cwd,
             model=self._runtime.model,
+            context_window=self._context_window,
             thinking_level=self._runtime.thinking_level,
             hide_thinking=self._hide_thinking,
             id="info-bar",

@@ -12,6 +12,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--model", "-m", help="Model to use")
     parser.add_argument("--provider", choices=sorted(PROVIDER_API_BY_NAME), help="Provider to use")
     parser.add_argument(
+        "--context-window",
+        type=int,
+        default=None,
+        help=(
+            "Context window size in tokens for this run, overriding the model's "
+            "catalog value and agent.default_context_window; also applies after "
+            "switching models"
+        ),
+    )
+    parser.add_argument(
         "--prompt",
         "-p",
         nargs="?",
@@ -71,6 +81,9 @@ def main() -> None:
     if args.prompt is not None and (args.continue_recent or args.resume_session):
         parser.error("-c/--continue and -r/--resume are not supported with -p/--prompt")
 
+    if args.context_window is not None and args.context_window < 4:
+        parser.error("--context-window must be an integer >= 4")
+
     if args.insecure_skip_verify:
         if config.llm.tls.system_certs:
             parser.error(
@@ -102,6 +115,7 @@ def main() -> None:
                     openai_compat_auth_mode=args.openai_compat_auth,
                     anthropic_compat_auth_mode=args.anthropic_compat_auth,
                     extra_tools=extra_tools,
+                    context_window=args.context_window,
                 )
             )
         )

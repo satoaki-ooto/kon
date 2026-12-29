@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Added opt-in `llm.tls.system_certs` to build LLM HTTP clients on the operating system certificate store for enterprise networks with TLS inspection; mutually exclusive with `insecure_skip_verify` - @satoaki-ooto.
+- Extended `llm.tls` options to the Copilot SDK clients, Codex streaming transports, and OAuth token flows; OAuth endpoints always keep certificate verification even with `insecure_skip_verify`. httpx-based providers now share one timeout policy (`request_timeout_seconds` with the SDK 5s connect default), while the aiohttp-based Codex transports retain their existing 30s connect timeout and use `request_timeout_seconds` for socket reads. Custom LLM HTTP clients follow SDK connection limits and redirect behavior.
+- Added `--context-window` to override the model's context window for a run - @sukhbinder.
+- Added `[tools] enabled` to choose which built-in tools are exposed to the agent, e.g. a bash-only setup - @borko1945.
+
 ### Changed
 
 - Switched versioning from semantic versioning to CalVer (`YY.M.D.MICRO`).
@@ -13,10 +20,13 @@ All notable changes to this project will be documented in this file.
 
 - Removed the startup PyPI update check and the update-available notice.
 
-### Added
+### Fixed
 
-- Added opt-in `llm.tls.system_certs` to build LLM HTTP clients on the operating system certificate store for enterprise networks with TLS inspection; mutually exclusive with `insecure_skip_verify` - @satoaki-ooto.
-- Extended `llm.tls` options to the Copilot SDK clients, Codex streaming transports, and OAuth token flows; OAuth endpoints always keep certificate verification even with `insecure_skip_verify`. httpx-based providers now share one timeout policy (`request_timeout_seconds` with the SDK 5s connect default), while the aiohttp-based Codex transports retain their existing 30s connect timeout and use `request_timeout_seconds` for socket reads. Custom LLM HTTP clients follow SDK connection limits and redirect behavior.
+- Fixed unlisted OpenAI and DeepSeek models being routed to ZhiPu by using each provider's default base URL - @mvanhorn.
+- Fixed new and resumed sessions switching provider and API key when a model ID also exists in another provider's catalog.
+- Fixed `/resume` reusing the current provider's client for a session saved with a different provider or base URL.
+- Fixed endless compaction with small context windows.
+- Fixed disabled tools still being executed when the model called them by name - @borko1945.
 
 ## 0.4.3 - 2026-09-21
 

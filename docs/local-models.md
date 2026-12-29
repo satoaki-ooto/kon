@@ -81,6 +81,6 @@ default_base_url = "http://localhost:5000/v1"
 openai_compat = "none" # or "auto"
 
 [compaction]
-# Set this close to your model's context size (e.g., 30000 for a 32k window)
-buffer_tokens = 27768 # 32768 - 5000 (safety margin)
+# Reserved tokens before the context window is treated as full (capped at 25% of the window)
+buffer_tokens = 8192 # 25% of a 32768-token window
 ```

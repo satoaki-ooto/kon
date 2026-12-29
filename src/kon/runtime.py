@@ -6,31 +6,52 @@ from pathlib import Path
 
 from . import config as kon_config
 from .context import Context
-from .core.compaction import generate_summary, summary_max_tokens
+from .core.compaction import fit_output_tokens, generate_summary, summary_max_tokens
 from .core.handoff import generate_handoff_prompt
 from .core.types import AssistantMessage, TextContent, UserMessage
 from .llm import (
+    PROVIDER_API_BY_NAME,
     ApiType,
     BaseProvider,
     Model,
     ProviderConfig,
-    get_max_tokens,
     get_model,
     get_provider_class,
     resolve_provider_api_type,
 )
 from .llm.base import AuthMode
+from .llm.models import DEFAULT_MAX_TOKENS
 from .loop import Agent, build_system_prompt
 from .session import CustomMessageEntry, MessageEntry, Session
 from .tools import BaseTool
 
 
 def default_base_url_for_api(api_type: ApiType, provider: str | None = None) -> str | None:
-    if provider == "openrouter":
-        return os.environ.get("KON_BASE_URL", "https://openrouter.ai/api/v1")
     if api_type == ApiType.OPENAI_COMPLETIONS:
-        return os.environ.get("KON_BASE_URL", "https://api.z.ai/api/coding/paas/v4")
+        defaults = {
+            "openai": "https://api.openai.com/v1",
+            "deepseek": "https://api.deepseek.com",
+            "zhipu": "https://api.z.ai/api/coding/paas/v4",
+            "openrouter": "https://openrouter.ai/api/v1",
+        }
+        default_url = defaults.get(provider or "", defaults["zhipu"])
+        return os.environ.get("KON_BASE_URL", default_url)
     return None
+
+
+def _catalog_model(model: str, provider: str | None) -> Model | None:
+    # An explicit provider is authoritative. A model ID may collide with a
+    # catalog entry owned by another provider (for example, routing
+    # `deepseek-flash` through OpenRouter).
+    model_info = get_model(model, provider)
+    if provider is not None and model_info is not None and model_info.provider != provider:
+        return None
+    return model_info
+
+
+def _catalog_max_tokens(model: str, provider: str | None) -> int:
+    model_info = _catalog_model(model, provider)
+    return model_info.max_tokens if model_info is not None else DEFAULT_MAX_TOKENS
 
 
 def create_provider(api_type: ApiType, config: ProviderConfig) -> BaseProvider:
@@ -72,6 +93,7 @@ class ConversationRuntime:
         tools: list[BaseTool],
         openai_compat_auth_mode: AuthMode = "auto",
         anthropic_compat_auth_mode: AuthMode = "auto",
+        context_window: int | None = None,
     ) -> None:
         self.cwd = cwd
         self.model = model
@@ -84,6 +106,8 @@ class ConversationRuntime:
         self.tools = tools
         self.openai_compat_auth_mode: AuthMode = openai_compat_auth_mode
         self.anthropic_compat_auth_mode: AuthMode = anthropic_compat_auth_mode
+        # Explicit CLI override. Per-run only; wins over the model catalog.
+        self.context_window = context_window
 
         self.provider: BaseProvider | None = None
         self.session: Session | None = None
@@ -96,6 +120,12 @@ class ConversationRuntime:
         return (session.system_prompt if session else None) or build_system_prompt(
             self.cwd, context=context, tools=self.tools
         )
+
+    def _resolve_provider(self, model: str, provider: str | None) -> str | None:
+        model_info = _catalog_model(model, provider)
+        if model_info is not None:
+            return model_info.provider
+        return provider or kon_config.llm.default_provider or None
 
     def _provider_config(
         self,
@@ -110,7 +140,7 @@ class ConversationRuntime:
             api_key=self.api_key,
             base_url=base_url,
             model=model,
-            max_tokens=get_max_tokens(model),
+            max_tokens=_catalog_max_tokens(model, provider),
             thinking_level=thinking_level or self.thinking_level,
             provider=provider,
             session_id=session_id,
@@ -121,12 +151,7 @@ class ConversationRuntime:
     def _model_api_and_base_url(
         self, model: str, provider: str | None
     ) -> tuple[ApiType, str | None]:
-        model_info = get_model(model, provider)
-        # An explicit provider is authoritative. A model ID may collide with a
-        # catalog entry owned by another provider (for example, routing
-        # `deepseek-flash` through OpenRouter).
-        if provider is not None and model_info is not None and model_info.provider != provider:
-            model_info = None
+        model_info = _catalog_model(model, provider)
 
         # `default_base_url` is an override for the configured default provider
         # only. When a different provider is in effect (e.g. a catalog model
@@ -204,9 +229,10 @@ class ConversationRuntime:
 
         api_type, resolved_base_url = self._model_api_and_base_url(model, model_provider)
         effective_base_url = self.explicit_base_url or session_base_url or resolved_base_url
+        effective_provider = self._resolve_provider(model, model_provider)
         provider_config = self._provider_config(
             model=model,
-            provider=model_provider,
+            provider=effective_provider,
             base_url=effective_base_url,
             thinking_level=thinking_level,
             session_id=session.id if session else None,
@@ -226,12 +252,7 @@ class ConversationRuntime:
                 provider.set_thinking_level(thinking_level)
 
         if not continue_recent and not resume_session:
-            selected_model = get_model(model, model_provider)
-            model_provider = (
-                selected_model.provider
-                if selected_model
-                else (provider.name if provider else model_provider)
-            )
+            model_provider = effective_provider or (provider.name if provider else None)
             session = Session.create(
                 self.cwd,
                 provider=model_provider,
@@ -260,19 +281,35 @@ class ConversationRuntime:
     def _current_provider_api_type(self) -> ApiType | None:
         if self.provider is None:
             return None
-        if (model_info := get_model(self.model, self.model_provider)) is not None:
+        if (model_info := _catalog_model(self.model, self.model_provider)) is not None:
             return model_info.api
         try:
             return resolve_provider_api_type(self.model_provider)
         except ValueError:
             return ApiType.OPENAI_COMPLETIONS
 
+    def _endpoint_changed(
+        self,
+        current: BaseProvider,
+        target_provider: str | None,
+        target_base_url: str | None,
+        target_model: str | None = None,
+    ) -> bool:
+        # Clients bind their API key, URL, and model compat at construction, so updating the
+        # config of an existing provider does not redirect its requests or refresh compat.
+        current_provider = current.config.provider or self.model_provider
+        if current_provider not in PROVIDER_API_BY_NAME:
+            return False
+        return (
+            current_provider != target_provider
+            or (current.config.base_url or "").rstrip("/") != (target_base_url or "").rstrip("/")
+            or (target_model is not None and current.config.model != target_model)
+        )
+
     def create_session(self) -> Session:
-        selected_model = get_model(self.model, self.model_provider)
-        model_provider = (
-            selected_model.provider
-            if selected_model
-            else (self.provider.name if self.provider else self.model_provider or "openai")
+        selected_model = _catalog_model(self.model, self.model_provider)
+        model_provider = self._resolve_provider(self.model, self.model_provider) or (
+            self.provider.name if self.provider else "openai"
         )
         model_base_url = self.provider.config.base_url if self.provider else None
         if model_base_url is None and selected_model:
@@ -333,7 +370,7 @@ class ConversationRuntime:
         elif self.provider:
             self.provider.config.model = model.id
             self.provider.config.base_url = target_base_url
-            self.provider.config.max_tokens = get_max_tokens(model.id)
+            self.provider.config.max_tokens = _catalog_max_tokens(model.id, model.provider)
             self.provider.config.provider = model.provider
 
         self.model = model.id
@@ -362,13 +399,17 @@ class ConversationRuntime:
         model_info = session.model
         if model_info:
             model_provider, model, session_base_url = model_info
-            restored_model = get_model(model, model_provider)
-
-            if restored_model:
-                _, resolved_base_url = self._model_api_and_base_url(model, model_provider)
+            if provider is not None and model_provider not in PROVIDER_API_BY_NAME:
+                # Nothing to resolve for an unrecognized provider; keep the current client and URL.
+                restored_base_url = None
+            else:
+                api_type, resolved_base_url = self._model_api_and_base_url(model, model_provider)
                 restored_base_url = self.explicit_base_url or session_base_url or resolved_base_url
-                current_api_type = self._current_provider_api_type()
-                if provider is None or restored_model.api != current_api_type:
+                if (
+                    provider is None
+                    or api_type != self._current_provider_api_type()
+                    or self._endpoint_changed(provider, model_provider, restored_base_url, model)
+                ):
                     provider_config = self._provider_config(
                         model=model,
                         provider=model_provider,
@@ -376,22 +417,7 @@ class ConversationRuntime:
                         thinking_level=thinking_level,
                         session_id=session.id,
                     )
-                    provider = create_provider(restored_model.api, provider_config)
-            elif provider is None:
-                api_type, resolved_base_url = self._model_api_and_base_url(model, model_provider)
-                restored_base_url = self.explicit_base_url or session_base_url or resolved_base_url
-                provider_config = self._provider_config(
-                    model=model,
-                    provider=model_provider,
-                    base_url=restored_base_url,
-                    thinking_level=thinking_level,
-                    session_id=session.id,
-                )
-                provider = create_provider(api_type, provider_config)
-            else:
-                restored_base_url = (
-                    self.explicit_base_url or session_base_url or provider.config.base_url
-                )
+                    provider = create_provider(api_type, provider_config)
         else:
             restored_base_url = None
 
@@ -411,7 +437,7 @@ class ConversationRuntime:
             self.provider.config.model = model
             if restored_base_url:
                 self.provider.config.base_url = restored_base_url
-            self.provider.config.max_tokens = get_max_tokens(model)
+            self.provider.config.max_tokens = _catalog_max_tokens(model, model_provider)
             self.provider.config.provider = model_provider
             self.provider.config.session_id = session.id
 
@@ -457,11 +483,19 @@ class ConversationRuntime:
         if self.agent is None:
             self.agent = self._new_agent(self.provider, self.session)
 
-        model_info = get_model(self.model, self.model_provider)
+        model_info = _catalog_model(self.model, self.model_provider)
         self.agent.provider = self.provider
         self.agent.session = self.session
         self.agent.tools = self.tools
-        self.agent.config.context_window = model_info.context_window if model_info else None
+        model_context_window = model_info.context_window if model_info else None
+        self.agent.config.context_window = (
+            self.context_window if self.context_window is not None else model_context_window
+        )
+        self.provider.config.max_tokens = fit_output_tokens(
+            self.agent.config.context_window or kon_config.agent.default_context_window,
+            _catalog_max_tokens(self.model, self.model_provider),
+            kon_config.compaction.buffer_tokens,
+        )
         self.agent.config.max_output_tokens = model_info.max_tokens if model_info else None
         return self.agent
 
@@ -493,14 +527,17 @@ class ConversationRuntime:
             raise RuntimeError("Agent not initialized")
 
         tokens_before = self.latest_assistant_usage_tokens()
+        context_window = (
+            self.context_window
+            or self.agent.config.context_window
+            or kon_config.agent.default_context_window
+        )
         summary = await generate_summary(
             self.session.all_messages,
             self.provider,
             system_prompt=self.agent.system_prompt,
             max_tokens=summary_max_tokens(
-                self.agent.config.context_window or kon_config.agent.default_context_window,
-                tokens_before,
-                self.provider.config.max_tokens,
+                context_window, tokens_before, self.provider.config.max_tokens
             ),
         )
         self.session.append_compaction(
