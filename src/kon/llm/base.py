@@ -7,7 +7,8 @@ from ipaddress import ip_address
 from typing import TYPE_CHECKING, Literal
 from urllib.parse import urlparse
 
-import httpx
+import certifi
+import httpx2
 import truststore
 
 from kon import config as kon_config
@@ -69,7 +70,7 @@ def is_local_base_url(base_url: str | None) -> bool:
 
 def resolve_tls_setting() -> ssl.SSLContext | bool | None:
     # None means "keep the caller's default trust": SDK callers build their own
-    # client, aiohttp treats None as its default, and httpx callers must not
+    # client, aiohttp treats None as its default, and httpx2 callers must not
     # pass verify=None.
     tls = kon_config.llm.tls
     if tls.insecure_skip_verify:
@@ -79,27 +80,33 @@ def resolve_tls_setting() -> ssl.SSLContext | bool | None:
     return None
 
 
-def llm_timeout() -> httpx.Timeout:
+def llm_timeout() -> httpx2.Timeout:
     # One timeout policy for every SDK constructor and custom client: use the
-    # configured request timeout for httpx's read/write/pool timeouts, while
+    # configured request timeout for HTTP read/write/pool timeouts, while
     # connect keeps the SDK default 5s (capped by the configured value when it
     # is smaller). These are per-operation limits, not an end-to-end deadline;
     # streaming responses may run longer while data continues to arrive.
     timeout_seconds = kon_config.llm.request_timeout_seconds
-    return httpx.Timeout(timeout_seconds, connect=min(5.0, timeout_seconds))
+    return httpx2.Timeout(timeout_seconds, connect=min(5.0, timeout_seconds))
 
 
-def make_http_client() -> httpx.AsyncClient | None:
+def make_http_client() -> httpx2.AsyncClient:
     verify = resolve_tls_setting()
     if verify is None:
-        # Returns None when default verification is used so the SDK builds its own client.
-        return None
+        # httpx2 defaults to the OS trust store, but these SDK callers previously
+        # got httpx's certifi-backed default. Rebuild that trust explicitly.
+        if cafile := os.environ.get("SSL_CERT_FILE"):
+            verify = ssl.create_default_context(cafile=cafile)
+        elif capath := os.environ.get("SSL_CERT_DIR"):
+            verify = ssl.create_default_context(capath=capath)
+        else:
+            verify = ssl.create_default_context(cafile=certifi.where())
     # Match the SDK default clients (openai/anthropic _constants) so enabling a
     # custom client does not change connection behavior.
-    return httpx.AsyncClient(
+    return httpx2.AsyncClient(
         verify=verify,
         timeout=llm_timeout(),
-        limits=httpx.Limits(max_connections=1000, max_keepalive_connections=100),
+        limits=httpx2.Limits(max_connections=1000, max_keepalive_connections=100),
         follow_redirects=True,
     )
 
