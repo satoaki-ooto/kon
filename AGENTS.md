@@ -9,6 +9,7 @@
   - `mise run lint`: lint with Ruff
   - `mise run typecheck` (`tc`): type check with ty
   - `mise run test`: run pytest
+  - `mise run test-py <python-version> [pytest-args...]`: run pytest in an isolated venv for a specific Python version (e.g. `mise run test-py 3.14`)
   - `mise run fix`: auto-fix formatting, lint, and `uv.lock` via `hk fix --all`
   - `mise run check`: run format check, lint, typecheck, `uv lock --check`, and pytest
 

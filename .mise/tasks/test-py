@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+#MISE description="Run pytest in an isolated venv for a given Python version"
+set -euo pipefail
+
+if [ $# -eq 0 ]; then
+  echo "Usage: mise run test-py <python-version> [pytest-args...]" >&2
+  exit 1
+fi
+
+python_version="$1"
+shift
+if [ "${1:-}" = "--" ]; then
+  shift
+fi
+
+repo_root="$(git rev-parse --show-toplevel)"
+repo_hash="$(printf '%s' "$repo_root" | sha256sum | cut -c1-16)"
+export UV_PROJECT_ENVIRONMENT="${XDG_CACHE_HOME:-$HOME/.cache}/kon-test-venvs/${repo_hash}/py-${python_version}"
+export UV_PYTHON="${python_version}"
+
+uv sync --locked --group dev
+uv run --locked python --version
+exec uv run --locked python -m pytest "$@"
