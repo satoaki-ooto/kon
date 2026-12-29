@@ -7,7 +7,9 @@ from kon.core.compaction import generate_summary, is_overflow, summary_max_token
 from kon.core.types import (
     AssistantMessage,
     StopReason,
+    StreamDone,
     TextContent,
+    TextPart,
     ToolCall,
     ToolResultMessage,
     Usage,
@@ -26,7 +28,9 @@ class _RecordingProvider(MockProvider):
     def __init__(self, max_tokens: int) -> None:
         from kon.llm.base import ProviderConfig
 
-        super().__init__(ProviderConfig(max_tokens=max_tokens))
+        super().__init__(
+            ProviderConfig(max_tokens=max_tokens), scenario="leading_empty_text_then_text"
+        )
         self.stream_max_tokens: int | None = None
 
     async def stream(self, *args, max_tokens: int | None = None, **kwargs):  # type: ignore[override]
@@ -550,6 +554,7 @@ class TestCompactionUsageBacktracking:
 
         events = [e async for e in agent._check_compaction(StopReason.STOP, "system", None)]
         assert [e.type for e in events] == ["compaction_start", "compaction_end"]
+        assert events[-1].type == "compaction_end" and not events[-1].aborted
         # input (180_235) + output must stay under the 196_608 window
         assert provider.stream_max_tokens is not None
         assert provider.stream_max_tokens < 16_384
@@ -586,3 +591,52 @@ class TestCompactionConfig:
         assert cfg.ui.theme == "one-light"
         assert cfg.ui.colors.bg == "#fafafa"
         assert cfg.ui.colors.accent == "#4078f2"
+
+
+@pytest.mark.asyncio
+async def test_summary_requires_complete_response(incomplete_response):
+    provider, stream, error = incomplete_response
+    with pytest.raises(error):
+        await generate_summary([], provider)
+    stream.aclose.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_summary_closes_completed_stream(stream_provider):
+    provider, stream = stream_provider(
+        TextPart(text="first "), TextPart(text="second"), StreamDone(stop_reason=StopReason.STOP)
+    )
+    assert await generate_summary([], provider) == "first second"
+    stream.aclose.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("automatic", [False, True])
+async def test_truncated_summary_preserves_history(stream_provider, automatic):
+    session = Session.in_memory()
+    session.append_message(UserMessage(content="hi"))
+    session.append_message(
+        AssistantMessage(content=[TextContent(text="reply")], usage=Usage(input_tokens=2000))
+    )
+    before = list(session.entries)
+    provider, _ = stream_provider(
+        TextPart(text="partial"), StreamDone(stop_reason=StopReason.LENGTH)
+    )
+
+    if automatic:
+        agent = Agent(
+            provider=provider,
+            tools=[],
+            session=session,
+            system_prompt="system",
+            config=AgentConfig(context_window=1000, max_output_tokens=1),
+        )
+        events = [e async for e in agent._check_compaction(StopReason.STOP, "system", None)]
+        assert events[-1].type == "compaction_end"
+        assert events[-1].aborted
+    else:
+        app = _TestCommandsApp(session=session, provider=provider, chat=None)
+        with pytest.raises(RuntimeError, match="length"):
+            await app._runtime.compact_now()
+
+    assert session.entries == before

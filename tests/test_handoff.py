@@ -4,7 +4,14 @@ from typing import Any, Literal, cast
 import pytest
 
 from kon.core.handoff import HANDOFF_PROMPT_TEMPLATE, generate_handoff_prompt
-from kon.core.types import AssistantMessage, StopReason, TextContent, TextPart, UserMessage
+from kon.core.types import (
+    AssistantMessage,
+    StopReason,
+    StreamDone,
+    TextContent,
+    TextPart,
+    UserMessage,
+)
 from kon.llm.base import LLMStream
 from kon.llm.providers.mock import MockProvider
 from kon.loop import build_system_prompt
@@ -169,6 +176,7 @@ async def test_generate_handoff_prompt_uses_query_and_messages(monkeypatch):
 
         async def _iter():
             yield TextPart(text="Task: Continue")
+            yield StreamDone(stop_reason=StopReason.STOP)
 
         stream = LLMStream()
         stream.set_iterator(_iter())
@@ -301,3 +309,40 @@ def test_clear_conversation_creates_session_with_persisted_system_prompt(monkeyp
     assert app._session is not None
     assert captured["system_prompt"] == build_system_prompt("/test/project", tools=[])
     assert app._session.system_prompt == captured["system_prompt"]
+
+
+@pytest.mark.asyncio
+async def test_handoff_requires_complete_response(incomplete_response):
+    provider, stream, error = incomplete_response
+    with pytest.raises(error):
+        await generate_handoff_prompt([], provider, None, "continue")
+    stream.aclose.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_handoff_closes_completed_stream(stream_provider):
+    provider, stream = stream_provider(
+        TextPart(text=" continue "), StreamDone(stop_reason=StopReason.STOP)
+    )
+    assert await generate_handoff_prompt([], provider, None, "continue") == "continue"
+    stream.aclose.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_incomplete_handoff_creates_no_session_or_links(stream_provider, monkeypatch):
+    session = Session.in_memory()
+    session.append_message(UserMessage(content="hi"))
+    before = list(session.entries)
+    provider, _ = stream_provider(
+        TextPart(text="partial"), StreamDone(stop_reason=StopReason.TOOL_USE)
+    )
+    app = _TestCommandsApp(session, provider, _FakeChat(), _FakeInput())
+    monkeypatch.setattr(
+        app._runtime, "create_session", lambda: pytest.fail("unexpected session creation")
+    )
+
+    with pytest.raises(RuntimeError, match="tool_use"):
+        await app._runtime.create_handoff("continue")
+
+    assert app._runtime.session is session
+    assert session.entries == before
