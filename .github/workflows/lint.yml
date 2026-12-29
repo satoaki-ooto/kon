@@ -1,0 +1,63 @@
+name: Lint
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "tests/**"
+      - "scripts/**"
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".python-version"
+      - "mise.toml"
+      - ".mise/tasks/**"
+      - ".github/workflows/lint.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "tests/**"
+      - "scripts/**"
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".python-version"
+      - "mise.toml"
+      - ".mise/tasks/**"
+      - ".github/workflows/lint.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  MISE_DISABLE_TOOLS: python,python3
+  UV_LOCKED: "1"
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v6
+    - name: Set up mise
+      uses: jdx/mise-action@52c224d3fd1306f28093070a2459b5ad26d3fcf7 # v5.8.0
+    - name: Lockfile check
+      run: mise run lock-check
+    - name: Install dependencies
+      run: mise run sync
+    - name: Verify Python version
+      run: |
+        expected="$(head -n1 .python-version | tr -d '[:space:]')"
+        actual="$(uv run python --version)"
+        echo "Expected Python ${expected}, got: ${actual}"
+        [[ "${actual}" == "Python ${expected}" || "${actual}" == "Python ${expected}."* ]]
+    - name: Ruff format
+      run: mise run format -- --check .
+    - name: Ruff check
+      run: mise run lint
+    - name: ty
+      run: mise run typecheck

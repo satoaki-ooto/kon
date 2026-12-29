@@ -2,7 +2,7 @@
 #MISE description="Run lockfile check, format check, lint, typecheck, and tests"
 set -euo pipefail
 
-uv lock --check
+mise run -q lock-check
 uv run --locked ruff format --check .
 uv run --locked ruff check .
 uv run --locked ty check
