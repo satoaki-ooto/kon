@@ -64,6 +64,10 @@ class OpenAIResponsesProvider(BaseProvider):
             )
         return self._client
 
+    async def aclose(self) -> None:
+        if self._client is not None:
+            await self._client.close()
+
     async def _stream_impl(
         self,
         messages: list[Message],

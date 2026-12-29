@@ -241,6 +241,10 @@ class BaseProvider(ABC):
         self.config.thinking_level = new_level
         return new_level
 
+    # Deliberate no-op: providers without owned clients need no cleanup.
+    async def aclose(self) -> None:  # noqa: B027
+        pass
+
     async def stream(
         self,
         messages: list[Message],
