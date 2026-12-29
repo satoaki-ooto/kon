@@ -3,6 +3,14 @@ from kon.context import Context
 from kon.loop import build_system_prompt
 from kon.tools import all_tools
 
+_GIT_ENV_VARS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+)
+
 
 def test_system_prompt_includes_guidelines():
     set_config(Config({}))
@@ -30,7 +38,9 @@ def test_system_prompt_includes_cwd():
     assert "/test/dir" in prompt
 
 
-def test_system_prompt_excludes_git_context_by_default():
+def test_system_prompt_excludes_git_context_by_default(monkeypatch):
+    for name in _GIT_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
     set_config(Config({}))
     try:
         prompt = build_system_prompt("/tmp", Context("/tmp"))
@@ -40,7 +50,10 @@ def test_system_prompt_excludes_git_context_by_default():
     assert "<git-status>" not in prompt
 
 
-def test_system_prompt_includes_git_context_when_enabled(tmp_path):
+def test_system_prompt_includes_git_context_when_enabled(tmp_path, monkeypatch):
+    for name in _GIT_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+
     repo = tmp_path / "repo"
     repo.mkdir()
 

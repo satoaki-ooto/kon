@@ -1,15 +1,30 @@
+import os
 import subprocess
 
 from kon import Config, reset_config, set_config
 from kon.context import Context
 from kon.loop import build_system_prompt
 
+_GIT_ENV_VARS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+)
+
 
 def _run(cmd: list[str], cwd: str) -> None:
-    subprocess.run(cmd, cwd=cwd, check=True, capture_output=True, text=True)
+    env = os.environ.copy()
+    for name in _GIT_ENV_VARS:
+        env.pop(name, None)
+    subprocess.run(cmd, cwd=cwd, check=True, capture_output=True, text=True, env=env)
 
 
-def test_system_prompt_git_context_for_git_repo(tmp_path):
+def test_system_prompt_git_context_for_git_repo(tmp_path, monkeypatch):
+    for name in _GIT_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+
     repo = tmp_path / "repo"
     repo.mkdir()
 
