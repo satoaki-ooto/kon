@@ -1,19 +1,32 @@
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from pydantic import ValidationError
 
 from kon.config import Config
-from kon.core.compaction import generate_summary, is_overflow, summary_max_tokens
+from kon.core.compaction import (
+    CONTINUE_PROMPT,
+    SUMMARIZATION_PROMPT,
+    UPDATE_SUMMARIZATION_PROMPT,
+    generate_summary,
+    is_overflow,
+    summary_max_tokens,
+)
 from kon.core.types import (
     AssistantMessage,
     StopReason,
+    StreamDone,
+    StreamError,
+    StreamPart,
     TextContent,
+    TextPart,
     ToolCall,
     ToolResultMessage,
     Usage,
     UserMessage,
 )
+from kon.llm.base import LLMStream
 from kon.llm.providers.mock import MockProvider
 from kon.loop import Agent, AgentConfig
 from kon.runtime import ConversationRuntime
@@ -33,6 +46,41 @@ class _RecordingProvider(MockProvider):
     async def stream(self, *args, max_tokens: int | None = None, **kwargs):  # type: ignore[override]
         self.stream_max_tokens = max_tokens
         return await super().stream(*args, max_tokens=max_tokens, **kwargs)
+
+
+class _QueuedStreamProvider(MockProvider):
+    """Returns queued stream parts and records stream() call arguments."""
+
+    def __init__(self, max_tokens: int = 8_192) -> None:
+        from kon.llm.base import ProviderConfig
+
+        super().__init__(ProviderConfig(max_tokens=max_tokens), scenario="simple_text")
+        self.calls: list[dict[str, Any]] = []
+        self._batches: list[list[StreamPart]] = []
+
+    def push(self, parts: list[StreamPart]) -> None:
+        self._batches.append(parts)
+
+    async def stream(  # type: ignore[override]
+        self, messages, *, system_prompt=None, tools=None, temperature=None, max_tokens=None
+    ):
+        self.calls.append(
+            {
+                "messages": list(messages),
+                "system_prompt": system_prompt,
+                "tools": tools,
+                "max_tokens": max_tokens,
+            }
+        )
+        batch = self._batches.pop(0)
+        stream = LLMStream()
+
+        async def _iter():
+            for part in batch:
+                yield part
+
+        stream.set_iterator(_iter())
+        return stream
 
 
 # ---------------------------------------------------------------------------
@@ -170,7 +218,7 @@ class TestSessionCompactedMessages:
         # Compaction
         session.append_compaction(
             summary="User asked two questions and got answers.",
-            first_kept_entry_id=session.leaf_id or "",
+            kept_from_entry_id=None,
             tokens_before=50_000,
         )
 
@@ -199,9 +247,7 @@ class TestSessionCompactedMessages:
         session.append_message(UserMessage(content="Old question"))
         session.append_message(AssistantMessage(content=[TextContent(text="Old answer")]))
 
-        session.append_compaction(
-            summary="Summary", first_kept_entry_id=session.leaf_id or "", tokens_before=50_000
-        )
+        session.append_compaction(summary="Summary", kept_from_entry_id=None, tokens_before=50_000)
 
         session.append_message(UserMessage(content="New question"))
 
@@ -217,7 +263,7 @@ class TestSessionCompactedMessages:
         session.append_message(AssistantMessage(content=[TextContent(text="Answer")]))
 
         session.append_compaction(
-            summary="Had a Q&A.", first_kept_entry_id=session.leaf_id or "", tokens_before=30_000
+            summary="Had a Q&A.", kept_from_entry_id=None, tokens_before=30_000
         )
 
         messages = session.messages
@@ -238,9 +284,7 @@ class TestSessionCompactedMessages:
         session.append_message(AssistantMessage(content=[TextContent(text="A1")]))
 
         session.append_compaction(
-            summary="First summary",
-            first_kept_entry_id=session.leaf_id or "",
-            tokens_before=30_000,
+            summary="First summary", kept_from_entry_id=None, tokens_before=30_000
         )
 
         session.append_message(UserMessage(content="Q2"))
@@ -248,7 +292,7 @@ class TestSessionCompactedMessages:
 
         session.append_compaction(
             summary="Second summary (includes first)",
-            first_kept_entry_id=session.leaf_id or "",
+            kept_from_entry_id=None,
             tokens_before=60_000,
         )
 
@@ -272,9 +316,7 @@ class TestSessionCompactedMessages:
         session.append_message(UserMessage(content="Old"))
         session.append_message(AssistantMessage(content=[TextContent(text="Old answer")]))
 
-        session.append_compaction(
-            summary="Summary", first_kept_entry_id=session.leaf_id or "", tokens_before=40_000
-        )
+        session.append_compaction(summary="Summary", kept_from_entry_id=None, tokens_before=40_000)
 
         # New turn with tool calls
         session.append_message(UserMessage(content="Read file.txt"))
@@ -312,7 +354,7 @@ class TestCompactionPersistence:
 
         session.append_compaction(
             summary="Test summary",
-            first_kept_entry_id=session.leaf_id or "",
+            kept_from_entry_id=None,
             tokens_before=42_000,
             details={"model": "test"},
         )
@@ -339,9 +381,7 @@ class TestCompactionPersistence:
         session.append_message(AssistantMessage(content=[TextContent(text="Old reply")]))
 
         session.append_compaction(
-            summary="We discussed old stuff.",
-            first_kept_entry_id=session.leaf_id or "",
-            tokens_before=50_000,
+            summary="We discussed old stuff.", kept_from_entry_id=None, tokens_before=50_000
         )
 
         session.append_message(UserMessage(content="New"))
@@ -596,3 +636,304 @@ class TestCompactionConfig:
         assert cfg.ui.theme == "one-light"
         assert cfg.ui.colors.bg == "#fafafa"
         assert cfg.ui.colors.accent == "#4078f2"
+
+
+# ---------------------------------------------------------------------------
+# WI-3: loop/runtime integration (compacted view, update prompt, aborts)
+# ---------------------------------------------------------------------------
+
+
+def _ok_summary_stream() -> list[StreamPart]:
+    return [TextPart(text="updated summary"), StreamDone(stop_reason=StopReason.STOP)]
+
+
+def _session_with_prior_compaction() -> tuple[Session, str]:
+    """A session compacted once, keeping a large first turn, then a tool turn."""
+    session = Session.in_memory()
+    u1_id = session.append_message(UserMessage(content="first question " * 2000))
+    session.append_message(AssistantMessage(content=[TextContent(text="first answer " * 2000)]))
+    session.append_compaction(
+        summary="Summary one", kept_from_entry_id=u1_id, tokens_before=50_000
+    )
+    u2_id = session.append_message(UserMessage(content="second question"))
+    session.append_message(
+        AssistantMessage(content=[ToolCall(id="t1", name="read", arguments={"path": "f.txt"})])
+    )
+    session.append_message(
+        ToolResultMessage(tool_call_id="t1", tool_name="read", content=[TextContent(text="ok")])
+    )
+    session.append_message(
+        AssistantMessage(
+            content=[TextContent(text="done")], usage=Usage(input_tokens=99_100, output_tokens=0)
+        )
+    )
+    return session, u2_id
+
+
+class TestAutoCompactionIntegration:
+    @pytest.mark.asyncio
+    async def test_first_compaction_keeps_recent_tool_turn(self):
+        session = Session.in_memory()
+        session.append_message(UserMessage(content="x" * 210_000))
+        session.append_message(AssistantMessage(content=[TextContent(text="old answer")]))
+        tool_user_id = session.append_message(UserMessage(content="inspect the files"))
+        session.append_message(
+            AssistantMessage(content=[ToolCall(id="t1", name="read", arguments={"path": "f.txt"})])
+        )
+        session.append_message(
+            ToolResultMessage(
+                tool_call_id="t1", tool_name="read", content=[TextContent(text="file body")]
+            )
+        )
+        session.append_message(
+            AssistantMessage(
+                content=[TextContent(text="final answer")],
+                usage=Usage(input_tokens=99_100, output_tokens=0),
+            )
+        )
+
+        provider = _QueuedStreamProvider(max_tokens=8_192)
+        provider.push(_ok_summary_stream())
+        agent = Agent(
+            provider=provider,
+            tools=[],
+            session=session,
+            system_prompt="system",
+            config=AgentConfig(context_window=100_000, max_output_tokens=16_384),
+        )
+
+        events = [e async for e in agent._check_compaction(StopReason.STOP, "system", None)]
+
+        assert [e.type for e in events] == ["compaction_start", "compaction_end"]
+        end_event = events[1]
+        assert end_event.type == "compaction_end"
+        assert end_event.aborted is False
+
+        compactions = [e for e in session.entries if isinstance(e, CompactionEntry)]
+        assert len(compactions) == 1
+        assert compactions[0].kept_from_entry_id == tool_user_id
+
+        # Kept view: synthetic pair + the recent UserMessage/tool-turn + continue prompt.
+        messages = session.messages
+        assert messages[0].content == "What did we do so far?"
+        assert isinstance(messages[1], AssistantMessage)
+        assert messages[2].content == "inspect the files"
+        assert isinstance(messages[3], AssistantMessage)
+        assert any(isinstance(p, ToolCall) for p in messages[3].content)
+        assert isinstance(messages[4], ToolResultMessage)
+        assert isinstance(messages[5], AssistantMessage)
+        assert messages[6].content == CONTINUE_PROMPT
+
+        # The summarization request covered only the summarized prefix plus prompt.
+        call = provider.calls[0]
+        assert len(call["messages"]) == 3
+        assert call["messages"][0].content == "x" * 210_000
+        assert call["messages"][-1].content == SUMMARIZATION_PROMPT
+        assert call["max_tokens"] is not None
+        assert call["max_tokens"] < provider.config.max_tokens
+
+    @pytest.mark.asyncio
+    async def test_second_auto_compaction_uses_update_prompt_and_view(self):
+        session, u2_id = _session_with_prior_compaction()
+
+        provider = _QueuedStreamProvider(max_tokens=8_192)
+        provider.push(_ok_summary_stream())
+        agent = Agent(
+            provider=provider,
+            tools=[],
+            session=session,
+            system_prompt="system",
+            config=AgentConfig(context_window=100_000, max_output_tokens=16_384),
+        )
+
+        events = [e async for e in agent._check_compaction(StopReason.STOP, "system", None)]
+
+        assert [e.type for e in events] == ["compaction_start", "compaction_end"]
+        end_event = events[1]
+        assert end_event.type == "compaction_end"
+        assert end_event.aborted is False
+
+        compactions = [e for e in session.entries if isinstance(e, CompactionEntry)]
+        assert len(compactions) == 2
+        assert compactions[1].kept_from_entry_id == u2_id
+
+        # The request sends the compacted view (synthetic pair + prior summary +
+        # kept prefix), not all_messages, and selects the update prompt.
+        call = provider.calls[0]
+        sent = call["messages"]
+        assert sent[0].content == "What did we do so far?"
+        assert isinstance(sent[1], AssistantMessage)
+        assert sent[1].content[0].text == "Summary one"
+        assert len(sent) == 5
+        assert sent[-1].content == UPDATE_SUMMARIZATION_PROMPT
+        assert call["max_tokens"] is not None
+        assert call["max_tokens"] < provider.config.max_tokens
+
+        # Post-compaction view keeps only the second tool turn.
+        messages = session.messages
+        assert messages[0].content == "What did we do so far?"
+        summary_msg = messages[1]
+        assert isinstance(summary_msg, AssistantMessage)
+        assert isinstance(summary_msg.content[0], TextContent)
+        assert summary_msg.content[0].text == "updated summary"
+        assert messages[2].content == "second question"
+        assert isinstance(messages[6], UserMessage)
+        assert messages[6].content == CONTINUE_PROMPT
+
+    @pytest.mark.asyncio
+    async def test_manual_compact_now_uses_update_prompt_and_view(self):
+        session, u2_id = _session_with_prior_compaction()
+
+        provider = _QueuedStreamProvider(max_tokens=8_192)
+        provider.push(_ok_summary_stream())
+        runtime = ConversationRuntime(
+            cwd="/test/project",
+            model="mock-model",
+            model_provider="mock",
+            api_key=None,
+            base_url=None,
+            thinking_level="high",
+            tools=[],
+        )
+        runtime.provider = provider
+        runtime.session = session
+        runtime.agent = SimpleNamespace(  # ty: ignore[invalid-assignment]
+            system_prompt="system",
+            config=AgentConfig(context_window=100_000, max_output_tokens=16_384),
+        )
+
+        result = await runtime.compact_now()
+
+        assert result.tokens_before == 99_100
+        compactions = [e for e in session.entries if isinstance(e, CompactionEntry)]
+        assert len(compactions) == 2
+        assert compactions[1].kept_from_entry_id == u2_id
+
+        call = provider.calls[0]
+        sent = call["messages"]
+        assert sent[0].content == "What did we do so far?"
+        assert isinstance(sent[1], AssistantMessage)
+        assert sent[1].content[0].text == "Summary one"
+        assert sent[-1].content == UPDATE_SUMMARIZATION_PROMPT
+        assert call["max_tokens"] is not None
+        assert call["max_tokens"] < provider.config.max_tokens
+
+        # Manual compaction injects no continue prompt.
+        assert not any(m.content == CONTINUE_PROMPT for m in session.messages)
+
+
+class TestCompactionAbortIntegration:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "parts",
+        [
+            [TextPart(text="partial"), StreamDone(stop_reason=StopReason.LENGTH)],
+            [TextPart(text="partial"), StreamDone(stop_reason=StopReason.ERROR)],
+            [TextPart(text="x"), StreamError(error="boom")],
+            [TextPart(text="   "), StreamDone(stop_reason=StopReason.STOP)],
+            [TextPart(text="no done frame")],
+        ],
+        ids=["length", "error", "stream_error", "empty", "missing_done"],
+    )
+    async def test_auto_compaction_aborts_cleanly_on_summary_failure(self, parts):
+        session = Session.in_memory()
+        session.append_message(UserMessage(content="hi"))
+        session.append_message(
+            AssistantMessage(
+                content=[TextContent(text="usable")],
+                usage=Usage(
+                    input_tokens=3000,
+                    output_tokens=500,
+                    cache_read_tokens=100,
+                    cache_write_tokens=50,
+                ),
+            )
+        )
+        entries_before = len(session.entries)
+
+        provider = _QueuedStreamProvider()
+        provider.push(parts)
+        agent = Agent(
+            provider=provider,
+            tools=[],
+            session=session,
+            system_prompt="system",
+            config=AgentConfig(context_window=1000, max_output_tokens=1),
+        )
+
+        events = [e async for e in agent._check_compaction(StopReason.STOP, "system", None)]
+
+        assert [e.type for e in events] == ["compaction_start", "compaction_end"]
+        end_event = events[1]
+        assert end_event.type == "compaction_end"
+        assert end_event.aborted is True
+        assert end_event.reason
+        assert len(session.entries) == entries_before
+        assert not any(isinstance(e, CompactionEntry) for e in session.entries)
+        # The continue prompt is only injected after a successful compaction.
+        assert not any(m.content == CONTINUE_PROMPT for m in session.all_messages)
+
+    @pytest.mark.asyncio
+    async def test_compact_now_failure_does_not_mutate_session(self):
+        session = Session.in_memory()
+        session.append_message(UserMessage(content="hi"))
+        session.append_message(
+            AssistantMessage(content=[TextContent(text="ok")], usage=Usage(input_tokens=100))
+        )
+        entries_before = len(session.entries)
+
+        provider = _QueuedStreamProvider()
+        provider.push([TextPart(text="x"), StreamError(error="boom")])
+        runtime = ConversationRuntime(
+            cwd="/test/project",
+            model="mock-model",
+            model_provider="mock",
+            api_key=None,
+            base_url=None,
+            thinking_level="high",
+            tools=[],
+        )
+        runtime.provider = provider
+        runtime.session = session
+        runtime.agent = SimpleNamespace(  # ty: ignore[invalid-assignment]
+            system_prompt="system", config=AgentConfig(context_window=100_000)
+        )
+
+        with pytest.raises(RuntimeError, match="boom"):
+            await runtime.compact_now()
+
+        assert len(session.entries) == entries_before
+        assert not any(isinstance(e, CompactionEntry) for e in session.entries)
+
+    @pytest.mark.asyncio
+    async def test_compact_now_clamps_max_tokens_with_unprepared_runtime(self):
+        # B-1 regression: context_window=32000 must win over the 200k
+        # agent.default_context_window even when prepare_for_run() never ran
+        # (agent.config.context_window stays None).
+        session = Session.in_memory()
+        session.append_message(UserMessage(content="hi"))
+        session.append_message(AssistantMessage(content=[TextContent(text="ok")]))
+
+        provider = _QueuedStreamProvider(max_tokens=8_192)
+        provider.push(_ok_summary_stream())
+        runtime = ConversationRuntime(
+            cwd="/test/project",
+            model="mock-model",
+            model_provider="mock",
+            api_key=None,
+            base_url=None,
+            thinking_level="high",
+            tools=[],
+            context_window=32_000,
+        )
+        runtime.provider = provider
+        runtime.session = session
+        runtime.agent = SimpleNamespace(  # ty: ignore[invalid-assignment]
+            system_prompt="system", config=AgentConfig()
+        )
+
+        await runtime.compact_now()
+
+        # The 32k window caps the output reservation at window // 4 = 8000;
+        # resolving the 200k default would allow the full provider 8192.
+        assert provider.calls[0]["max_tokens"] == 8_000

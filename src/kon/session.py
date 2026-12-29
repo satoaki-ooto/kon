@@ -383,10 +383,9 @@ class Session:
         self,
         summary: str,
         *,
-        kept_from_entry_id: str | None = None,
+        kept_from_entry_id: str | None,
         tokens_before: int,
         details: dict[str, Any] | None = None,
-        first_kept_entry_id: str | None = None,  # ignored transitional kwarg; WI-3 removes it
     ) -> str:
         entry = CompactionEntry(
             id=self._generate_entry_id(),

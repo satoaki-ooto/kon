@@ -18,7 +18,7 @@ from datetime import datetime
 from . import config as kon_config
 from .async_utils import sleep_or_cancel
 from .context import Context, formatted_agent_mds, formatted_git_context, formatted_skills
-from .core.compaction import generate_summary, is_overflow, summary_max_tokens
+from .core.compaction import CONTINUE_PROMPT, generate_summary, is_overflow, plan_compaction
 from .core.errors import format_error
 from .core.types import (
     AssistantMessage,
@@ -43,7 +43,7 @@ from .events import (
 )
 from .llm import BaseProvider
 from .session import MessageEntry, Session
-from .tools import BaseTool
+from .tools import BaseTool, get_tool_definitions
 from .turn import run_single_turn
 
 
@@ -326,35 +326,37 @@ class Agent:
         yield CompactionStartEvent()
 
         try:
-            # Use all_messages (uncompacted) for summarization so LLM sees full history.
-            # Clamp the output budget so input + output can't exceed the context window
-            # (a default-budget summary request can otherwise 400 by a single token).
+            view = self.session.compacted_view_items()
+            plan = plan_compaction(
+                view.items,
+                has_previous_summary=view.has_summary,
+                calibration_start=view.segment_start,
+                context_window=context_window,
+                max_output_tokens=max_output,
+                provider_max_tokens=self.provider.config.max_tokens,
+                buffer_tokens=buffer_tokens,
+                keep_recent_tokens=kon_config.compaction.keep_recent_tokens,
+                system_prompt=system_prompt,
+                tools=get_tool_definitions(self.tools) if self.tools else None,
+                include_continue_prompt=(kon_config.compaction.on_overflow == "continue"),
+            )
             summary = await generate_summary(
-                self.session.all_messages,
+                plan.messages_to_summarize,
                 self.provider,
                 system_prompt,
-                max_tokens=summary_max_tokens(
-                    context_window, tokens_before, self.provider.config.max_tokens
-                ),
+                max_tokens=plan.max_tokens,
+                is_update=plan.is_update,
             )
 
-            # Everything before is summarized, nothing "kept"
-            first_kept_id = self.session.leaf_id or ""
-
             self.session.append_compaction(
-                summary=summary, first_kept_entry_id=first_kept_id, tokens_before=tokens_before
+                summary=summary,
+                kept_from_entry_id=plan.kept_from_entry_id,
+                tokens_before=tokens_before,
             )
 
             # In continue mode, inject synthetic continue message
             if kon_config.compaction.on_overflow == "continue":
-                continue_msg = UserMessage(
-                    content=(
-                        "Continue if you have next steps, or stop and ask for clarification if you"
-                        " are unsure how to proceed. If there is nothing to do don't add a large"
-                        " preamble, just summarise everything so far in 2-3 lines and be done."
-                    )
-                )
-                self.session.append_message(continue_msg)
+                self.session.append_message(UserMessage(content=CONTINUE_PROMPT))
 
             yield CompactionEndEvent(tokens_before=tokens_before)
 

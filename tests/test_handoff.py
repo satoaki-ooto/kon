@@ -9,13 +9,15 @@ from kon.core.types import (
     AssistantMessage,
     StopReason,
     StreamDone,
+    StreamError,
+    StreamPart,
     TextContent,
     TextPart,
     UserMessage,
 )
 from kon.llm.base import LLMStream
 from kon.llm.providers.mock import MockProvider
-from kon.loop import build_system_prompt
+from kon.loop import AgentConfig, build_system_prompt
 from kon.runtime import ConversationRuntime
 from kon.session import CustomMessageEntry, Session
 from kon.ui.commands import CommandsMixin
@@ -64,6 +66,7 @@ class _TestCommandsApp(CommandsMixin):
         self._session = session
         self._agent = SimpleNamespace(
             system_prompt="system",
+            config=AgentConfig(),
             context=SimpleNamespace(agents_files=[], skills=[]),
             reload_context=lambda: None,
         )
@@ -299,7 +302,7 @@ async def test_do_handoff_creates_link_entries_and_prefills_prompt(monkeypatch):
     input_box = _FakeInput()
     app = _TestCommandsApp(session=session, provider=provider, chat=chat, input_box=input_box)
 
-    async def _fake_handoff(messages, _provider_obj, system_prompt, query):
+    async def _fake_handoff(messages, _provider_obj, system_prompt, query, *, max_tokens=None):
         return "Task: Implement phase two"
 
     monkeypatch.setattr("kon.runtime.generate_handoff_prompt", _fake_handoff)
@@ -398,3 +401,170 @@ def test_clear_conversation_creates_session_with_persisted_system_prompt(monkeyp
     assert app._session is not None
     assert captured["system_prompt"] == build_system_prompt("/test/project", tools=[])
     assert app._session.system_prompt == captured["system_prompt"]
+
+
+# ---------------------------------------------------------------------------
+# WI-3: runtime.create_handoff integration (compacted view, clamping, aborts)
+# ---------------------------------------------------------------------------
+
+
+class _QueuedStreamProvider(MockProvider):
+    """Returns queued stream parts and records stream() call arguments."""
+
+    def __init__(self, max_tokens: int = 8_192) -> None:
+        from kon.llm.base import ProviderConfig
+
+        super().__init__(ProviderConfig(max_tokens=max_tokens), scenario="simple_text")
+        self.calls: list[dict] = []
+        self._batches: list[list[StreamPart]] = []
+
+    def push(self, parts: list[StreamPart]) -> None:
+        self._batches.append(parts)
+
+    async def stream(  # type: ignore[override]
+        self, messages, *, system_prompt=None, tools=None, temperature=None, max_tokens=None
+    ):
+        self.calls.append(
+            {
+                "messages": list(messages),
+                "system_prompt": system_prompt,
+                "tools": tools,
+                "max_tokens": max_tokens,
+            }
+        )
+        batch = self._batches.pop(0)
+        stream = LLMStream()
+
+        async def _iter():
+            for part in batch:
+                yield part
+
+        stream.set_iterator(_iter())
+        return stream
+
+
+def _runtime_with(
+    provider: MockProvider, session: Session, context_window: int | None = None
+) -> ConversationRuntime:
+    runtime = ConversationRuntime(
+        cwd="/test/project",
+        model="mock-model",
+        model_provider="mock",
+        api_key=None,
+        base_url=None,
+        thinking_level="high",
+        tools=[],
+        context_window=context_window,
+    )
+    runtime.provider = provider
+    runtime.session = session
+    runtime.agent = SimpleNamespace(  # ty: ignore[invalid-assignment]
+        system_prompt="system", config=AgentConfig(context_window=context_window)
+    )
+    return runtime
+
+
+def _compacted_session() -> tuple[Session, str]:
+    session = Session.in_memory("/test/project", provider="mock", model_id="mock-model")
+    u1_id = session.append_message(UserMessage(content="first question"))
+    session.append_message(
+        AssistantMessage(content=[TextContent(text="first answer")], stop_reason=StopReason.STOP)
+    )
+    session.append_compaction(
+        summary="Summary one", kept_from_entry_id=u1_id, tokens_before=50_000
+    )
+    session.append_message(UserMessage(content="second question"))
+    session.append_message(
+        AssistantMessage(content=[TextContent(text="done")], stop_reason=StopReason.STOP)
+    )
+    return session, u1_id
+
+
+@pytest.mark.asyncio
+async def test_create_handoff_on_compacted_session_sends_view_messages():
+    session, _ = _compacted_session()
+    all_messages_count = len(session.all_messages)
+
+    provider = _QueuedStreamProvider(max_tokens=8_192)
+    provider.push([TextPart(text="Task: continue work"), StreamDone(stop_reason=StopReason.STOP)])
+    runtime = _runtime_with(provider, session, context_window=20_000)
+
+    result = await runtime.create_handoff("ship phase 2")
+
+    assert result.prompt == "Task: continue work"
+
+    call = provider.calls[0]
+    sent = call["messages"]
+    # The compacted view leads with the synthetic summary pair, not raw history.
+    assert sent[0].content == "What did we do so far?"
+    assert isinstance(sent[1], AssistantMessage)
+    assert sent[1].content[0].text == "Summary one"
+    # pair + kept u1/a1 + post-compaction u2/a2, plus the handoff instruction.
+    assert len(sent) == len(session.messages) + 1
+    assert sent[-1].content == HANDOFF_PROMPT_TEMPLATE.format(query="ship phase 2")
+    # all_messages has no synthetic pair, so the view is strictly larger here.
+    assert len(sent) - 1 != all_messages_count
+    assert call["max_tokens"] is not None
+    assert call["max_tokens"] < provider.config.max_tokens
+
+    # Link entries are only written after the handoff prompt succeeds.
+    new_custom = [e for e in result.new_session.entries if isinstance(e, CustomMessageEntry)]
+    assert any(e.custom_type == "handoff_backlink" for e in new_custom)
+    forward = [
+        e
+        for e in result.source_session.entries
+        if isinstance(e, CustomMessageEntry) and e.custom_type == "handoff_forward_link"
+    ]
+    assert len(forward) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "parts",
+    [
+        [TextPart(text="partial"), StreamDone(stop_reason=StopReason.LENGTH)],
+        [TextPart(text="partial"), StreamDone(stop_reason=StopReason.ERROR)],
+        [TextPart(text="x"), StreamError(error="boom")],
+        [TextPart(text="   "), StreamDone(stop_reason=StopReason.STOP)],
+    ],
+    ids=["length", "error", "stream_error", "empty"],
+)
+async def test_create_handoff_failure_leaves_sessions_untouched(parts):
+    session, _ = _compacted_session()
+    entries_before = len(session.entries)
+
+    provider = _QueuedStreamProvider()
+    provider.push(parts)
+    runtime = _runtime_with(provider, session)
+
+    with pytest.raises(RuntimeError):
+        await runtime.create_handoff("ship it")
+
+    # No handoff link entry may be written on failure.
+    assert len(session.entries) == entries_before
+    assert not any(
+        isinstance(e, CustomMessageEntry) and e.custom_type == "handoff_forward_link"
+        for e in session.entries
+    )
+    assert runtime.session is session
+
+
+@pytest.mark.asyncio
+async def test_create_handoff_clamps_max_tokens_with_unprepared_runtime():
+    # B-1 regression: context_window=32000 must win over the 200k
+    # agent.default_context_window even when prepare_for_run() never ran.
+    session = Session.in_memory("/test/project", provider="mock", model_id="mock-model")
+    session.append_message(UserMessage(content="hi"))
+    session.append_message(
+        AssistantMessage(content=[TextContent(text="ok")], stop_reason=StopReason.STOP)
+    )
+
+    provider = _QueuedStreamProvider(max_tokens=8_192)
+    provider.push([TextPart(text="Task: done"), StreamDone(stop_reason=StopReason.STOP)])
+    runtime = _runtime_with(provider, session, context_window=32_000)
+
+    await runtime.create_handoff("ship it")
+
+    # The 32k window caps the output reservation at window // 4 = 8000;
+    # resolving the 200k default would allow the full provider 8192.
+    assert provider.calls[0]["max_tokens"] == 8_000

@@ -114,7 +114,7 @@ def test_round_trip_all_entry_types(tmp_path, monkeypatch):
     session.append_model_change("openai", "gpt-4")
     session.append_compaction(
         summary="Compacted session",
-        first_kept_entry_id=msg_id,
+        kept_from_entry_id=msg_id,
         tokens_before=1000,
         details={"removed": 5},
     )

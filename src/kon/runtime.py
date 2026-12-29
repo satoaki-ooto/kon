@@ -8,8 +8,8 @@ from pathlib import Path
 
 from . import config as kon_config
 from .context import Context
-from .core.compaction import fit_output_tokens, generate_summary, summary_max_tokens
-from .core.handoff import generate_handoff_prompt
+from .core.compaction import fit_output_tokens, generate_summary, plan_compaction
+from .core.handoff import generate_handoff_prompt, handoff_max_tokens
 from .core.types import AssistantMessage, TextContent, UserMessage
 from .llm import (
     PROVIDER_API_BY_NAME,
@@ -25,7 +25,7 @@ from .llm.base import AuthMode
 from .llm.models import DEFAULT_MAX_TOKENS
 from .loop import Agent, build_system_prompt
 from .session import CustomMessageEntry, MessageEntry, Session
-from .tools import BaseTool
+from .tools import BaseTool, get_tool_definitions
 
 
 def default_base_url_for_api(api_type: ApiType, provider: str | None = None) -> str | None:
@@ -562,17 +562,31 @@ class ConversationRuntime:
             or self.agent.config.context_window
             or kon_config.agent.default_context_window
         )
+        max_output = self.agent.config.max_output_tokens or self.provider.config.max_tokens or 0
+        view = self.session.compacted_view_items()
+        plan = plan_compaction(
+            view.items,
+            has_previous_summary=view.has_summary,
+            calibration_start=view.segment_start,
+            context_window=context_window,
+            max_output_tokens=max_output,
+            provider_max_tokens=self.provider.config.max_tokens,
+            buffer_tokens=kon_config.compaction.buffer_tokens,
+            keep_recent_tokens=kon_config.compaction.keep_recent_tokens,
+            system_prompt=self.agent.system_prompt,
+            tools=get_tool_definitions(self.tools) if self.tools else None,
+            include_continue_prompt=False,
+        )
         summary = await generate_summary(
-            self.session.all_messages,
+            plan.messages_to_summarize,
             self.provider,
             system_prompt=self.agent.system_prompt,
-            max_tokens=summary_max_tokens(
-                context_window, tokens_before, self.provider.config.max_tokens
-            ),
+            max_tokens=plan.max_tokens,
+            is_update=plan.is_update,
         )
         self.session.append_compaction(
             summary=summary,
-            first_kept_entry_id=self.session.leaf_id or "",
+            kept_from_entry_id=plan.kept_from_entry_id,
             tokens_before=tokens_before,
         )
         return CompactionResult(tokens_before=tokens_before)
@@ -582,11 +596,29 @@ class ConversationRuntime:
             raise RuntimeError("Agent not initialized")
 
         source_session = self.session
+        view = source_session.compacted_view_items()
+        view_messages = [msg for _, msg in view.items]
+        context_window = (
+            self.context_window
+            or self.agent.config.context_window
+            or kon_config.agent.default_context_window
+        )
+        max_tokens = handoff_max_tokens(
+            view_messages,
+            query,
+            calibration_start=view.segment_start,
+            context_window=context_window,
+            buffer_tokens=kon_config.compaction.buffer_tokens,
+            provider_max_tokens=self.provider.config.max_tokens,
+            system_prompt=self.agent.system_prompt,
+            tools=get_tool_definitions(self.tools) if self.tools else None,
+        )
         prompt = await generate_handoff_prompt(
-            source_session.all_messages,
+            view_messages,
             self.provider,
             system_prompt=self.agent.system_prompt,
             query=query,
+            max_tokens=max_tokens,
         )
 
         source_session_id = source_session.id
