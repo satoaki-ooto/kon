@@ -174,7 +174,6 @@ class Kon(
         self._exit_hints: list[str] = []
         self._session_start_time: float | None = None
 
-        self._startup_complete = False
         self._git_branch_refresh_inflight = False
         self._launch_warnings: list[LaunchWarning] = []
 
@@ -380,7 +379,6 @@ class Kon(
 
         self.set_interval(_GIT_BRANCH_REFRESH_INTERVAL_SECONDS, self._refresh_git_branch)
 
-        self._startup_complete = True
         input_box.focus()
 
         import gc
