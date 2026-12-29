@@ -100,20 +100,27 @@ sequenceDiagram
 
   AgentLoop->>Sess: 現在の圧縮ビュー（前回要約 + 保持分 + 新規履歴）を取得
   AgentLoop->>Comp: overflow 検知または /compact 実行
-  Comp->>Comp: 末尾から UserMessage 境界を逆順探索 (keep_recent_tokens <= min(設定値, usable * 30%))
-  Comp->>LLM: カット前ビュー + 要約指示 (新規 or 更新) + 本ループと同一 tools
+  Comp->>Comp: keep_budget 内で末尾から UserMessage 境界を逆順探索 (min(設定値, floor(usable*30%), usable - est(system+tools) - R - est(固定文言)))
+  Comp->>LLM: カット前ビュー + 要約指示 + 同一 tools (max_tokens = summary_max_tokens(cw, est(system+tools+カット前+指示), R))
   Note over Comp,LLM: OpenAI 系はカット前全履歴、Anthropic 系は tools + 静的 system (および保持なし時や TTL 内のカット前境界) がヒット
-  alt stop_reason == STOP かつ非空テキストが返却された場合
+  alt 初回が stop_reason == STOP かつ非空テキストの場合
     LLM-->>Comp: 要約テキスト (finally で stream.aclose())
-  else stop_reason == TOOL_USE または (STOP かつ空テキスト) だった場合
+    Comp->>Sess: CompactionEntry (kept_from_entry_id) を追記
+    Note over Sess: 次ターン以降の圧縮ビュー = 要約ペア + kept_from_entry_id 以降の履歴
+  else 初回が TOOL_USE または (STOP かつ空テキスト) の場合
     LLM-->>Comp: ツール呼び出しまたは空テキスト (finally で初回 stream.aclose())
     Comp->>LLM: tools=None にフォールバックして1回だけ再要約
-    LLM-->>Comp: 要約テキスト（STOP かつ非空でなければ aborted として中止・生履歴保護）
-  else stop_reason が LENGTH / ERROR 等または StreamError の場合
-    LLM-->>Comp: 途中切断またはエラー (finally で stream.aclose() し再試行せず中止・生履歴保護)
+    alt 再試行が stop_reason == STOP かつ非空テキストの場合
+      LLM-->>Comp: 要約テキスト (finally で2回目 stream.aclose())
+      Comp->>Sess: CompactionEntry (kept_from_entry_id) を追記
+    else 再試行も非 STOP または空テキスト・StreamError の場合
+      LLM-->>Comp: 失敗 (finally で2回目 stream.aclose())
+      Comp-->>AgentLoop: aborted として中止（CompactionEntry 非追記・生履歴保護）
+    end
+  else 初回が LENGTH / ERROR 等または StreamError の場合
+    LLM-->>Comp: 途中切断またはエラー (finally で stream.aclose())
+    Comp-->>AgentLoop: 再試行せず aborted として中止（CompactionEntry 非追記・生履歴保護）
   end
-  Comp->>Sess: CompactionEntry (kept_from_entry_id) を追記
-  Note over Sess: 次ターン以降の圧縮ビュー = 要約ペア + kept_from_entry_id 以降の履歴
 ```
 
 #### 2. `/new`・`/clear`・`/handoff` 時のプロンプト単一生成と静的 Prefix 再利用（Phase 2）
