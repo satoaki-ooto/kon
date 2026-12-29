@@ -170,7 +170,7 @@ sequenceDiagram
 - **トークン見積もり**: 個別メッセージにはトークン実測値がないため、`文字数 / 4`（画像コンテンツは固定トークン見積もり）をベースに、同一圧縮区間内に実測 `usage` を持つ `AssistantMessage` が存在する場合は `直近実測コンテキストトークン数 / 現ビュー全体の文字数見積もり`（下限 `1.0`）で保守側に較正する（直近 `AssistantMessage` 以降に追加された未計測の `ToolResultMessage` 等も見積もりに加算する）。
 - **反復要約・Handoff 入力・リクエスト出力予算クランプ・完了判定・ストリーム解放**:
   - Compaction は `all_messages` ではなく、現在の圧縮ビューのうちカットポイントより前のメッセージ列のみを要約対象にする。対象範囲に前回の要約ペアが含まれる場合は、「既存要約を更新・統合する」旨を明示した更新用プロンプトを使用する。`/handoff` も `all_messages` ではなく現在の圧縮ビュー全体を入力とする。
-  - **要約・Handoff リクエストの出力予算**: `input_estimate = est(system + tools) + est(送信メッセージ列) + est(要約または handoff の指示メッセージ)` を `summary_max_tokens(context_window, input_estimate, provider_max_tokens)` に渡し、`_SUMMARY_MARGIN = 256` はトークナイズ丸め誤差専用として確保する。`context_window - input_estimate - _SUMMARY_MARGIN <= 0` の場合は既存の単体テストおよび小ウィンドウ無限ループ抑止（`did_compact` 制御）との互換性を維持するため `None`（プロバイダ既定値）を返し、プロバイダ側で超過エラーとなった場合は下記の異常系ガードで履歴無変更のまま中止する。
+  - **要約・Handoff リクエストの出力予算**: `input_estimate = est(system + tools) + est(送信メッセージ列) + est(要約または handoff の指示メッセージ)` と上記予約枠 `R` を `summary_max_tokens(context_window, input_estimate, R)` に渡し、`_SUMMARY_MARGIN = 256` はトークナイズ丸め誤差専用として確保する。`context_window - input_estimate - _SUMMARY_MARGIN <= 0` の場合は既存の単体テストおよび小ウィンドウ無限ループ抑止（`did_compact` 制御）との互換性を維持するため `None`（プロバイダ既定値）を返し、プロバイダ側で超過エラーとなった場合は下記の異常系ガードで履歴無変更のまま中止する。
   - **厳密な完了判定とストリーム解放（Phase 1 から適用）**: 要約および `/handoff` が成功として採用されるのは **`StreamDone(stop_reason=StopReason.STOP)` で完了し、かつ空白除去後のテキストが非空の場合のみ** とする。`StreamError`、`StopReason.LENGTH`（出力上限到達による途中切断）、`StopReason.ERROR`、`StreamDone` 未到達、または空テキストの場合は不完全な出力で履歴を上書きせずエラー中止する。また Compaction・`/handoff` の双方は、開いたすべてのストリームを成功・例外・ガード中断・キャンセルの全経路で `try ... finally: await stream.aclose()` により確実にクローズする。
 
 ### 3. Prefix Cache の維持とシステムプロンプト構造化
