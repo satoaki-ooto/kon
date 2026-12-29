@@ -59,8 +59,22 @@ Kon is a minimal coding agent focused on a tiny core prompt, a small built-in to
 
 ### Install
 
+Install the latest commit on the default branch (`main`):
+
 ```bash
 uv tool install git+https://github.com/satoaki-ooto/kon
+```
+
+Or pin a specific release tag (for example, `v26.12.29.0`):
+
+```bash
+uv tool install git+https://github.com/satoaki-ooto/kon@v26.12.29.0
+```
+
+To update an installed copy:
+
+```bash
+uv tool upgrade kon-coding-agent
 ```
 
 ### Run

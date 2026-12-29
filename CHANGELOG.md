@@ -23,6 +23,7 @@ All notable changes to this project will be documented in this file.
 ### Removed
 
 - Removed the startup PyPI update check and the update-available notice.
+- Removed the PyPI publish workflow (releases are no longer published to PyPI).
 
 ### Fixed
 
