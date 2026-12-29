@@ -549,15 +549,14 @@ wheels = [
 
 [[package]]
 name = "html-to-markdown"
-version = "3.24.0"
+version = "4.2.0"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/a2/8d/12916aeed0c0b3e7dcf17dad4fbe4150adcdff78c297d863964ab690341a/html_to_markdown-3.24.0.tar.gz", hash = "sha256:c556a64d1efb830d21707bb58907137100ee5006fa210b29dd0c8fd736b1d268", size = 6226850, upload-time = "2026-11-30T11:34:32.23Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/a7/eb/580291db312823b06e7d9d6418a65942ac12b3a9b43eb1e7479323c2223c/html_to_markdown-4.2.0.tar.gz", hash = "sha256:604b1e9077134c540b8247cd25a9ca6d769c3e433458b90b0e41fb6d36e8ff34", size = 6479546, upload-time = "2026-12-25T17:38:52.561Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/69/da/a5fea25dc970db29fed0dc24d080a62fd8339d814d6f357da9ab75de222b/html_to_markdown-3.24.0-cp311-abi3-macosx_15_0_arm64.whl", hash = "sha256:8ca1ff165345d137de4a472d5415b3a20102f09de7feec95c3686e7413f74002", size = 8194289, upload-time = "2026-11-30T11:34:20.876Z" },
-    { url = "https://files.pythonhosted.org/packages/72/aa/774697c612594e57b83c178f618acae4aa3296825d36c7a61d0bb0ca664e/html_to_markdown-3.24.0-cp311-abi3-macosx_15_0_x86_64.whl", hash = "sha256:fb7fd7007130efe5819a19e214ec93a5013d90ddb02cbfc32403e093a8aa8f79", size = 8671403, upload-time = "2026-11-30T11:34:22.934Z" },
-    { url = "https://files.pythonhosted.org/packages/56/dc/0bc473d4fcec68af0ad660790069f57255fd50f50c0df4cc2612a724adfe/html_to_markdown-3.24.0-cp311-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:d61f56d1104234319be0b0829b0143d853db2ff8bceaa1cad2f3889bc5442618", size = 8437302, upload-time = "2026-11-30T11:34:25.014Z" },
-    { url = "https://files.pythonhosted.org/packages/d5/97/4df7705e32961212106cbbb040269d2252075c903e6876a51803f5f096a5/html_to_markdown-3.24.0-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:e18332febed7110fbec92031a14ca75d91bfd22be2214b055fb7b38392aa2faf", size = 8934868, upload-time = "2026-11-30T11:34:27.236Z" },
-    { url = "https://files.pythonhosted.org/packages/26/8e/c4d653ac0305663f6085635095238775f14d89c74e4212e04fc479eda97c/html_to_markdown-3.24.0-cp311-abi3-win_amd64.whl", hash = "sha256:6de6ce2a4198fe171b69aff46d8143702d7e8074ec13a75f5885f44e9c8dddd0", size = 8991300, upload-time = "2026-11-30T11:34:29.963Z" },
+    { url = "https://files.pythonhosted.org/packages/da/48/bfe53557ccd3601e1c7da17a9946937c678226d42af06f6e135df5f4a35e/html_to_markdown-4.2.0-cp311-abi3-macosx_15_0_arm64.whl", hash = "sha256:2f07d5eedf45ace7f651b2ea120e6f63ee51095757a74684790a97bbe911182d", size = 8727433, upload-time = "2026-12-25T17:38:44.73Z" },
+    { url = "https://files.pythonhosted.org/packages/d8/40/3d8c6d636b6b48bae899b3d8ddf42fbcccc3185872e13401d924f8012583/html_to_markdown-4.2.0-cp311-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:958944f1277c0426dd2664593bdfac076e071dcde0bba75a3b24a8b6c8c9e3e8", size = 8982477, upload-time = "2026-12-25T17:38:46.858Z" },
+    { url = "https://files.pythonhosted.org/packages/ae/31/6512acb836a3caab3a5667cc9c63f7b624a9078200fbb618d6782f30a2fd/html_to_markdown-4.2.0-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:e8200fdc6ffef090d08c718894d86eede14c8e767e3f18671a317205425a6392", size = 9519537, upload-time = "2026-12-25T17:38:48.774Z" },
+    { url = "https://files.pythonhosted.org/packages/04/5a/5cef6504307d4894ae87af34eef1ae70f9699d4e628b80131e2b945c8ee0/html_to_markdown-4.2.0-cp311-abi3-win_amd64.whl", hash = "sha256:c5d8924f397e5cbee6624bdeb58aef43aa82a012494ed96db49c13aebc0850bc", size = 9617353, upload-time = "2026-12-25T17:38:50.785Z" },
 ]
 
 [[package]]
@@ -741,7 +740,7 @@ requires-dist = [
     { name = "anthropic", specifier = ">=0.79.0" },
     { name = "curl-cffi", specifier = ">=0.15.0" },
     { name = "ddgs", specifier = ">=9.0.0" },
-    { name = "html-to-markdown", specifier = ">=3.24.0,<3.25.0" },
+    { name = "html-to-markdown", specifier = ">=4.2.0,<4.3.0" },
     { name = "httpx", specifier = ">=0.28.1,<1" },
     { name = "lxml-html-clean", specifier = ">=0.4.3" },
     { name = "openai", specifier = ">=2.21.0" },
