@@ -1,14 +1,26 @@
 # Agent Guidelines
 
+## Environment & Tasks
+
+- This project uses `mise`, `uv`, and `hk` (`mise.toml`, `.mise/tasks/`, `hk.pkl`).
+- Python version is managed by `uv` via `.python-version`. Run `mise run setup` to sync dependencies and install `hk` git hooks.
+- Common tasks (`mise tasks --local`):
+  - `mise run format` (`fmt`): format Python code with Ruff
+  - `mise run lint`: lint with Ruff
+  - `mise run typecheck` (`tc`): type check with ty
+  - `mise run test`: run pytest
+  - `mise run fix`: auto-fix formatting, lint, and `uv.lock` via `hk fix --all`
+  - `mise run check`: run format check, lint, typecheck, `uv lock --check`, and pytest
+
 ## Code Style
 
 - Don't add trivial docstrings. Only add docstrings when explaining complex functionality.
-- This project uses `uv`. Run `uv run ruff format .` after editing or creating any files.
+- Run `mise run format` (or `uv run ruff format .`) after editing or creating any files.
 - If generating and running a Python script, use `uv run python` instead of `python`.
 
 ## Testing
 
-- Use `uv run python -m pytest` for testing in general; after edits/writes
+- Use `mise run test` (or `uv run python -m pytest`) for testing in general; after edits/writes
 - If the user asks for e2e tests then run the kon-tmux e2e test if available
 
 ## Skills
@@ -17,10 +29,12 @@
 
 ## Committing code
 
+- `hk` runs `pre-commit` hooks (`ruff`, `ruff-format`, `uv-lock`) automatically on commit.
 - If the user tells you to commit code, look at all the changes and create multiple commits if needed based on logical groupings
 - Follow commit message conventions: `docs:`, `feat:`, `fix:`, `build:`, etc. for the commit prefix
 
 ## Pushing
 
-- If the user asks you to push code, run these first before doing so: `uv run ruff format .`, `uv run ruff check .`, `uv run python -m pyright .` and `uv run python -m pytest` in parallel (same tool call)
-- Only if these all pass without issues should you push otherwise report the warnings/errors back to user and ask for next steps
+- `hk` runs `pre-push` hooks (`ruff`, `ruff-format`, `ty`, `uv-lock`, `pytest`) automatically on push.
+- If the user asks you to push code, run `mise run check` first before doing so
+- Only if all checks pass without issues should you push; otherwise report the warnings/errors back to user and ask for next steps

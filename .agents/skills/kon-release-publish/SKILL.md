@@ -44,7 +44,7 @@ Use this skill when the user asks to cut a new Kon version, tag it, and/or creat
 4. **Quality gates**
    - `uv run ruff format .`
    - `uv run ruff check .`
-   - `uv run pyright .`
+   - `uv run ty check`
    - `uv run pytest`
 
 5. **Commit**
