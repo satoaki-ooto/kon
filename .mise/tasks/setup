@@ -2,12 +2,11 @@
 #MISE description="Sync dev dependencies and install hk git hooks"
 set -euo pipefail
 
-uv sync --group dev
-
 git_hooks_dir="$(git rev-parse --git-path hooks)"
 if [ -f "$git_hooks_dir/pre-commit" ] && grep -q "pre-commit.com" "$git_hooks_dir/pre-commit"; then
-  echo "Legacy pre-commit hook detected at $git_hooks_dir/pre-commit. Run 'pre-commit uninstall' (or remove it) first." >&2
+  echo "Legacy pre-commit hook detected at $git_hooks_dir/pre-commit. Run 'pre-commit uninstall' (or 'uvx pre-commit uninstall') first." >&2
   exit 1
 fi
 
+uv sync --group dev
 hk install --mise

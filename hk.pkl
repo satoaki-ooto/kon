@@ -9,6 +9,7 @@ local ruff = (Builtins.ruff) {
 
 local ruff_format = (Builtins.ruff_format) {
     depends = List("ruff")
+    check = "mise run -q format -- --quiet --force-exclude --check {{files}}"
     check_diff = "mise run -q format -- --quiet --force-exclude --diff {{files}}"
     fix = "mise run -q format -- --quiet --force-exclude {{files}}"
 }
@@ -18,12 +19,12 @@ local ty = (Builtins.ty) {
 }
 
 local ty_all = (Builtins.ty) {
-    glob = List("**/*.py", "**/*.pyi", "pyproject.toml", "uv.lock")
+    glob = List("**/*.py", "**/*.pyi", "pyproject.toml", "uv.lock", ".python-version")
     check = "mise run -q typecheck"
 }
 
 local pytest = new Step {
-    glob = List("**/*.py", "pyproject.toml", "uv.lock")
+    glob = List("**/*.py", "src/kon/**", "tests/**", "pyproject.toml", "uv.lock", ".python-version")
     check = "mise run -q test"
 }
 

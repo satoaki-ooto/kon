@@ -1,6 +1,7 @@
 from collections import deque
 from typing import Any
 
+from kon.core.types import ImageContent
 from kon.ui.app import Kon
 
 
@@ -53,7 +54,7 @@ class FakeKon:
             return self.input_box
         raise AssertionError(f"Unexpected selector: {selector}")
 
-    def _queue_items(self):
+    def _queue_items(self) -> list[tuple[bool, int, str, str, list[ImageContent]]]:
         return Kon._queue_items(self)  # ty: ignore[invalid-argument-type]
 
     def _selected_queue_flat_index(self) -> int | None:
