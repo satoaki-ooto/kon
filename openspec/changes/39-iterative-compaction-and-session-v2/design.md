@@ -167,11 +167,14 @@ Algorithm:
 def usable_context_window(context_window: int, max_output_tokens: int, buffer_tokens: int) -> int:
     return context_window - min(buffer_tokens, max_output_tokens, context_window // 4)
 
+
 def estimate_text_tokens(text: str) -> int:
     return 0 if not text else (len(text) + 3) // 4
 
+
 def estimate_message_tokens(message: Message) -> int: ...
 def estimate_tools_tokens(tools: Sequence[ToolDefinition] | None) -> int: ...
+
 
 def calibrate_token_scale(
     messages: Sequence[Message],
@@ -180,6 +183,7 @@ def calibrate_token_scale(
     system_prompt: str | None = None,
     tools: Sequence[ToolDefinition] | None = None,
 ) -> tuple[float, int | None, int | None]: ...
+
 
 def estimate_request_input_tokens(
     messages: Sequence[Message],
@@ -215,13 +219,14 @@ class CompactionPlan:
     input_tokens_estimate: int
     max_tokens: int | None
 
+
 def plan_compaction(
     view_items: Sequence[tuple[str | None, Message]],
     *,
     has_previous_summary: bool,
     calibration_start: int,
     context_window: int,
-    max_output_tokens: int,          # agent.config.max_output_tokens or provider.config.max_tokens or 0 (same as is_overflow)
+    max_output_tokens: int,  # agent.config.max_output_tokens or provider.config.max_tokens or 0 (same as is_overflow)
     provider_max_tokens: int | None,
     buffer_tokens: int,
     keep_recent_tokens: int,
