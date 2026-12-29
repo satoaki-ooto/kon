@@ -63,7 +63,7 @@ class CopilotProvider(OpenAICompletionsProvider):
 
         return self._client
 
-    async def stream(
+    async def _stream_impl(
         self,
         messages: list[Message],
         *,
@@ -88,6 +88,12 @@ class CopilotProvider(OpenAICompletionsProvider):
             temperature=temperature,
             max_tokens=max_tokens,
         )
+
+    async def _aclose_impl(self) -> bool:
+        if self._client is None:
+            await self._http_client.aclose()
+            return True
+        return await super()._aclose_impl()
 
 
 class CopilotResponsesProvider(OpenAIResponsesProvider):
@@ -132,7 +138,7 @@ class CopilotResponsesProvider(OpenAIResponsesProvider):
             raise RuntimeError("Client not initialized. Call _ensure_client first.")
         return self._client
 
-    async def stream(
+    async def _stream_impl(
         self,
         messages: list[Message],
         *,
@@ -157,3 +163,9 @@ class CopilotResponsesProvider(OpenAIResponsesProvider):
             temperature=temperature,
             max_tokens=max_tokens,
         )
+
+    async def _aclose_impl(self) -> bool:
+        if self._client is None:
+            await self._http_client.aclose()
+            return True
+        return await super()._aclose_impl()

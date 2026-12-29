@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import pytest
 
 from kon.config import Config
-from kon.core.compaction import is_overflow, summary_max_tokens
+from kon.core.compaction import generate_summary, is_overflow, summary_max_tokens
 from kon.core.types import (
     AssistantMessage,
     StopReason,
@@ -109,6 +109,14 @@ class TestIsOverflow:
 # ---------------------------------------------------------------------------
 # summary_max_tokens tests
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_generate_summary_raises_on_stream_error():
+    provider = MockProvider(scenario="stream_error")
+
+    with pytest.raises(RuntimeError, match="Something went wrong"):
+        await generate_summary([UserMessage(content="Summarize this")], provider)
 
 
 class TestSummaryMaxTokens:

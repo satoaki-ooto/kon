@@ -17,8 +17,9 @@ class _FakeProvider(BaseProvider):
         super().__init__(config)
         self.close_calls = 0
 
-    async def aclose(self) -> None:
+    async def _aclose_impl(self) -> bool:
         self.close_calls += 1
+        return True
 
     async def _stream_impl(
         self,
@@ -113,8 +114,8 @@ def test_switch_model_recreates_provider_when_openai_compatible_base_url_changes
 
     assert len(created_configs) == 1
     assert runtime.provider is not initial_provider
-    # No running loop in a sync test, so cleanup runs inline.
-    assert initial_provider.close_calls == 1
+    # Without a running loop, cleanup is skipped rather than run on a new loop.
+    assert initial_provider.close_calls == 0
     assert runtime.provider is not None
     assert runtime.provider.config.provider == "deepseek"
     assert runtime.provider.config.base_url == "https://api.deepseek.com"
@@ -336,6 +337,31 @@ def test_load_session_reuses_provider_when_runtime_provider_unknown_and_apis_mat
     assert initial_provider.close_calls == 0
     assert runtime.model == target.id
     assert runtime.model_provider == target.provider
+
+
+@pytest.mark.asyncio
+async def test_switch_model_schedules_replaced_provider_close_on_running_loop(monkeypatch):
+    initial_provider = _FakeProvider(
+        ProviderConfig(
+            provider="zhipu", base_url="https://api.z.ai/api/coding/paas/v4", model="glm-5.3"
+        )
+    )
+    runtime = _runtime_with_provider(initial_provider)
+    target = get_model("deepseek-flash", "deepseek")
+    assert target is not None
+
+    def fake_create_provider(api_type: ApiType, config: ProviderConfig) -> BaseProvider:
+        assert api_type == ApiType.OPENAI_COMPLETIONS
+        return _FakeProvider(config)
+
+    monkeypatch.setattr("kon.runtime.create_provider", fake_create_provider)
+
+    runtime.switch_model(target)
+
+    # The close task has not run until the running loop gets a chance to.
+    assert initial_provider.close_calls == 0
+    await asyncio.sleep(0)
+    assert initial_provider.close_calls == 1
 
 
 @pytest.mark.asyncio

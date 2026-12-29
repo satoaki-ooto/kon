@@ -74,7 +74,8 @@ def _close_provider(provider: BaseProvider) -> None:
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
-        asyncio.run(_aclose_provider(provider))
+        # A new loop may differ from the loop that used the provider's HTTP
+        # client, so wait for the next call made from a running loop.
         return
     task = loop.create_task(_aclose_provider(provider))
     _pending_provider_closes.add(task)

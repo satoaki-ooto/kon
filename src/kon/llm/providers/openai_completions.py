@@ -165,10 +165,12 @@ class OpenAICompletionsProvider(BaseProvider):
             config.provider or "", config.base_url or "", config.model or ""
         )
 
-    async def aclose(self) -> None:
+    async def _aclose_impl(self) -> bool:
         # OAuth subclasses may leave this unset until their first stream.
-        if self._client is not None:
-            await self._client.close()
+        if self._client is None:
+            return False
+        await self._client.close()
+        return True
 
     @staticmethod
     def _env_vars_for_provider(config: ProviderConfig) -> tuple[str, ...]:

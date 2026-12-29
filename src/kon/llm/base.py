@@ -1,7 +1,7 @@
 import os
 import ssl
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from ipaddress import ip_address
 from typing import TYPE_CHECKING, Literal
@@ -184,24 +184,45 @@ class LLMStream(AsyncIterator["StreamPart"]):
         self._iterator: AsyncIterator[StreamPart] | None = None
         self._usage: Usage | None = None
         self._id: str | None = None
+        self._close_callback: Callable[[], Awaitable[None]] | None = None
+        self._closed = False
 
     def set_iterator(self, iterator: AsyncIterator[StreamPart]) -> None:
         self._iterator = iterator
+
+    def set_close_callback(self, callback: Callable[[], Awaitable[None]]) -> None:
+        self._close_callback = callback
 
     def __aiter__(self) -> AsyncIterator[StreamPart]:
         return self
 
     async def __anext__(self) -> StreamPart:
         if self._iterator is None:
+            await self.aclose()
             raise StopAsyncIteration
-        return await self._iterator.__anext__()
+        try:
+            return await self._iterator.__anext__()
+        except StopAsyncIteration:
+            await self.aclose()
+            raise
+        except BaseException:
+            # A provider retirement waiting on this stream must not leak if the
+            # consumer is cancelled or the underlying iterator raises.
+            await self.aclose()
+            raise
 
     async def aclose(self) -> None:
-        if self._iterator is None:
+        if self._closed:
             return
-        close = getattr(self._iterator, "aclose", None)
-        if close is not None:
-            await close()
+        self._closed = True
+        try:
+            if self._iterator is not None:
+                close = getattr(self._iterator, "aclose", None)
+                if close is not None:
+                    await close()
+        finally:
+            if self._close_callback is not None:
+                await self._close_callback()
 
     @property
     def usage(self) -> Usage | None:
@@ -218,6 +239,10 @@ class BaseProvider(ABC):
 
     def __init__(self, config: ProviderConfig):
         self.config = config
+        self._active_streams = 0
+        self._retire_requested = False
+        self._closed = False
+        self._closing = False
 
     @property
     def thinking_level(self) -> str:
@@ -241,9 +266,38 @@ class BaseProvider(ABC):
         self.config.thinking_level = new_level
         return new_level
 
+    async def aclose(self) -> None:
+        self._retire_requested = True
+        await self._close_if_idle()
+
     # Deliberate no-op: providers without owned clients need no cleanup.
-    async def aclose(self) -> None:  # noqa: B027
+    # Return True only when owned resources were actually closed, so a later
+    # lazily created client can still be closed by a subsequent aclose().
+    async def _aclose_impl(self) -> bool:
+        return False
+
+    # Deliberate no-op: only providers that replace owned clients need this.
+    async def _on_streams_idle(self) -> None:  # noqa: B027
         pass
+
+    async def _close_if_idle(self) -> None:
+        if self._active_streams or self._closed or self._closing:
+            return
+        if not self._retire_requested:
+            return
+        self._closing = True
+        try:
+            if await self._aclose_impl():
+                self._closed = True
+        finally:
+            self._closing = False
+
+    async def _stream_finished(self) -> None:
+        self._active_streams -= 1
+        if self._active_streams:
+            return
+        await self._on_streams_idle()
+        await self._close_if_idle()
 
     async def stream(
         self,
@@ -254,13 +308,22 @@ class BaseProvider(ABC):
         temperature: float | None = None,
         max_tokens: int | None = None,
     ) -> LLMStream:
-        return await self._stream_impl(
-            messages,
-            system_prompt=system_prompt,
-            tools=tools,
-            temperature=temperature,
-            max_tokens=max_tokens,
-        )
+        # Count setup too: a retirement that arrives while the HTTP request is
+        # being created must wait for that request to finish or fail.
+        self._active_streams += 1
+        try:
+            stream = await self._stream_impl(
+                messages,
+                system_prompt=system_prompt,
+                tools=tools,
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
+        except BaseException:
+            await self._stream_finished()
+            raise
+        stream.set_close_callback(self._stream_finished)
+        return stream
 
     @abstractmethod
     async def _stream_impl(

@@ -61,7 +61,13 @@ class CopilotAnthropicProvider(AnthropicProvider):
 
         return self._client
 
-    async def stream(
+    async def _aclose_impl(self) -> bool:
+        if self._client is None:
+            await self._http_client.aclose()
+            return True
+        return await super()._aclose_impl()
+
+    async def _stream_impl(
         self,
         messages: list[Message],
         *,
