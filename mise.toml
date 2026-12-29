@@ -1,6 +1,6 @@
 [tools]
-uv = "latest"
-hk = "latest"
+uv = "0.14.0"
+hk = "2.19.0"
 
 [env]
 _.path = ["{{ config_root }}/.venv/bin"]
