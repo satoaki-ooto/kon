@@ -46,7 +46,7 @@ jobs:
     - name: Set up mise
       uses: jdx/mise-action@52c224d3fd1306f28093070a2459b5ad26d3fcf7 # v5.8.0
     - name: Lockfile check
-      run: uv lock --check
+      run: mise run lock-check
     - name: Install dependencies
       run: mise run sync
     - name: Verify Python version
