@@ -2,4 +2,4 @@
 #MISE description="Run test suite with pytest"
 set -euo pipefail
 
-exec uv run python -m pytest "$@"
+exec env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR uv run python -m pytest "$@"
