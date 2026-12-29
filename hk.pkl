@@ -1,0 +1,67 @@
+amends "hk:/Config.pkl"
+import "hk:/Builtins.pkl"
+
+local ruff = (Builtins.ruff) {
+    check = "mise run -q lint -- --force-exclude {{files}}"
+    check_diff = "mise run -q lint -- --force-exclude --diff --exit-non-zero-on-fix {{files}} && mise run -q lint -- --force-exclude {{files}}"
+    fix = "mise run -q lint -- --force-exclude --fix {{files}}"
+}
+
+local ruff_format = (Builtins.ruff_format) {
+    depends = List("ruff")
+    check_diff = "mise run -q format -- --quiet --force-exclude --diff {{files}}"
+    fix = "mise run -q format -- --quiet --force-exclude {{files}}"
+}
+
+local ty = (Builtins.ty) {
+    check = "mise run -q typecheck -- {{files}}"
+}
+
+local ty_all = (Builtins.ty) {
+    glob = List("**/*.py", "**/*.pyi", "pyproject.toml")
+    check = "mise run -q typecheck"
+}
+
+local pytest = new Step {
+    glob = List("**/*.py", "pyproject.toml")
+    check = "mise run -q test"
+}
+
+hooks {
+    ["pre-commit"] {
+        fix = true
+        stash = "git"
+        steps {
+            ["ruff"] = ruff
+            ["ruff-format"] = ruff_format
+            ["uv-lock"] = Builtins.uv_lock
+        }
+    }
+    ["pre-push"] {
+        fix = false
+        steps {
+            ["ruff"] = ruff
+            ["ruff-format"] = ruff_format
+            ["ty"] = ty_all
+            ["uv-lock"] = Builtins.uv_lock
+            ["pytest"] = pytest
+        }
+    }
+    ["check"] {
+        fix = false
+        steps {
+            ["ruff"] = ruff
+            ["ruff-format"] = ruff_format
+            ["ty"] = ty
+            ["uv-lock"] = Builtins.uv_lock
+        }
+    }
+    ["fix"] {
+        fix = true
+        steps {
+            ["ruff"] = ruff
+            ["ruff-format"] = ruff_format
+            ["uv-lock"] = Builtins.uv_lock
+        }
+    }
+}
