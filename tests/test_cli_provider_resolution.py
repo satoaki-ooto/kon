@@ -178,7 +178,7 @@ def test_completions_without_provider_defaults_to_zhipu(monkeypatch):
 
 def _endpoint(rt: ConversationRuntime) -> tuple[str | None, str | None, str]:
     assert rt.provider is not None
-    client = rt.provider._client  # type: ignore[attr-defined]
+    client = rt.provider._client  # ty: ignore[missing-attribute]
     return rt.provider.config.provider, client.api_key, str(client.base_url).rstrip("/")
 
 
