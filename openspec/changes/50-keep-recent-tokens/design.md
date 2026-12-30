@@ -46,11 +46,11 @@ Add to `CompactionConfig` in `src/kon/config.py`:
 class CompactionConfig(BaseModel):
     on_overflow: OnOverflowMode = "continue"
     buffer_tokens: int = 20000
-    keep_recent_tokens: int = Field(default=20000, ge=0)
+    keep_recent_tokens: int = Field(default=20_000, ge=0, strict=True)
 ```
 
 **Rationale:**
-- Matches the existing `Field(default=..., ge=...)` pattern used by `NotificationsConfig.volume` in `src/kon/config.py`.
+- Matches the existing `Field(default=..., ge=...)` pattern used by `NotificationsConfig.volume` in `src/kon/config.py`, with `strict=True` to reject non-integer TOML/Python values such as booleans (`True`), floats (`1.5`), and numeric strings (`"100"`).
 - Direct instantiation (`CompactionConfig()`), empty dict validation (`Config({})`), and partial overrides (`Config({"compaction": {"on_overflow": "pause"}})`) all yield `keep_recent_tokens == 20000`.
 - Zero (`0`) and positive integers (`1`, `10000`, `50000`, etc.) pass validation.
 - Negative integers (e.g., `-1`, `-100`) raise `pydantic.ValidationError` from both `CompactionConfig(keep_recent_tokens=-1)` and `Config({"compaction": {"keep_recent_tokens": -1}})`.
