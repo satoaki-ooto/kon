@@ -41,9 +41,7 @@ class RequestBudget:
 
 
 def summary_output_cap(
-    context_window: int | None,
-    provider_max_tokens: int | None,
-    buffer_tokens: int,
+    context_window: int | None, provider_max_tokens: int | None, buffer_tokens: int
 ) -> int:
     """Resolve output cap R: fitted provider cap when set, else buffer_tokens."""
     if provider_max_tokens is not None and provider_max_tokens > 0:
@@ -54,16 +52,18 @@ def summary_output_cap(
 
 
 def summary_max_tokens(
-    context_window: int | None,
-    input_estimate: int,
-    provider_max_tokens: int | None,
+    context_window: int | None, input_estimate: int, provider_max_tokens: int | None
 ) -> int | None:
     if context_window is None:
         return None
     budget = context_window - input_estimate - _SUMMARY_MARGIN
     if budget <= 0:
         return None
-    return min(provider_max_tokens, budget) if provider_max_tokens and provider_max_tokens > 0 else budget
+    return (
+        min(provider_max_tokens, budget)
+        if provider_max_tokens and provider_max_tokens > 0
+        else budget
+    )
 
 
 def calculate_request_budget(
@@ -79,10 +79,7 @@ def calculate_request_budget(
     tools: Iterable[ToolDefinition] | None = None,
 ) -> RequestBudget:
     calibration = calibrate_context(
-        active_entries,
-        view_messages,
-        system_prompt=system_prompt,
-        tools=tools,
+        active_entries, view_messages, system_prompt=system_prompt, tools=tools
     )
     request_messages = view_messages if selected_messages is None else selected_messages
     input_estimate = calibration.estimate_view(request_messages) + estimate_text_tokens(
@@ -91,9 +88,7 @@ def calculate_request_budget(
     output_cap = summary_output_cap(context_window, provider_max_tokens, buffer_tokens)
     max_tokens = summary_max_tokens(context_window, input_estimate, output_cap)
     return RequestBudget(
-        input_estimate=input_estimate,
-        output_cap=output_cap,
-        max_tokens=max_tokens,
+        input_estimate=input_estimate, output_cap=output_cap, max_tokens=max_tokens
     )
 ```
 
