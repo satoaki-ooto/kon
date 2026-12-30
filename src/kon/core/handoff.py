@@ -1,5 +1,10 @@
+from collections.abc import Sequence
+
+from .. import config as kon_config
 from ..core.types import Message, UserMessage
 from ..llm.base import BaseProvider
+from ..session import SessionEntry
+from .compaction import calculate_request_budget
 from .completion import collect_completed_text
 
 HANDOFF_PROMPT_TEMPLATE = """You are creating a handoff to a NEW focused thread.
@@ -37,11 +42,28 @@ Next steps:
 
 
 async def generate_handoff_prompt(
-    messages: list[Message], provider: BaseProvider, system_prompt: str | None, query: str
+    messages: list[Message],
+    provider: BaseProvider,
+    system_prompt: str | None,
+    query: str,
+    *,
+    active_entries: Sequence[SessionEntry] = (),
+    context_window: int | None = None,
 ) -> str:
     handoff_prompt = HANDOFF_PROMPT_TEMPLATE.format(query=query.strip())
+    budget = calculate_request_budget(
+        active_entries=active_entries,
+        view_messages=messages,
+        instruction=handoff_prompt,
+        context_window=context_window,
+        provider_max_tokens=provider.config.max_tokens,
+        buffer_tokens=kon_config.compaction.buffer_tokens,
+        system_prompt=system_prompt,
+    )
     handoff_messages: list[Message] = [*messages, UserMessage(content=handoff_prompt)]
 
-    stream = await provider.stream(handoff_messages, system_prompt=system_prompt, tools=None)
+    stream = await provider.stream(
+        handoff_messages, system_prompt=system_prompt, tools=None, max_tokens=budget.max_tokens
+    )
 
     return (await collect_completed_text(stream, "Handoff")).strip()

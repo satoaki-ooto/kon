@@ -264,11 +264,23 @@ class Session:
                 return entry_id
         return uuid.uuid4().hex
 
-    def _append_entry(self, entry: SessionEntry) -> None:
+    def _append_entry(self, entry: SessionEntry, *, persist_now: bool = False) -> None:
         self._entries.append(entry)
         self._by_id[entry.id] = entry
         self._leaf_id = entry.target_id if isinstance(entry, LeafEntry) else entry.id
-        self._persist_entry(entry)
+        if not persist_now:
+            self._persist_entry(entry)
+            return
+
+        # A forward link must have a single save boundary, even on a flushed
+        # source. Never leave a failed link pending for the next append.
+        try:
+            self.ensure_persisted()
+        except BaseException:
+            self._entries.pop()
+            del self._by_id[entry.id]
+            self._leaf_id = entry.parent_id
+            raise
 
     def _persist_entry(self, entry: SessionEntry) -> None:
         path = self._session_file
@@ -432,6 +444,8 @@ class Session:
         content: str,
         display: bool = True,
         details: dict[str, Any] | None = None,
+        *,
+        persist_now: bool = False,
     ) -> str:
         entry = CustomMessageEntry(
             id=self._generate_entry_id(),
@@ -442,7 +456,7 @@ class Session:
             display=display,
             details=details,
         )
-        self._append_entry(entry)
+        self._append_entry(entry, persist_now=persist_now)
         return entry.id
 
     def append_session_info(self, name: str) -> str:

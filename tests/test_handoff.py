@@ -2,11 +2,13 @@ import asyncio
 from collections.abc import AsyncIterator
 from types import SimpleNamespace
 from typing import Any, Literal, cast
+from unittest.mock import AsyncMock
 
 import pytest
 from conftest import NonSelfClosingStream, non_self_closing_stream, scripted_stream
 
 from kon.core.handoff import HANDOFF_PROMPT_TEMPLATE, generate_handoff_prompt
+from kon.core.token_estimation import estimate_history_tokens, estimate_text_tokens
 from kon.core.types import (
     AssistantMessage,
     StopReason,
@@ -71,6 +73,8 @@ class _TestCommandsApp(CommandsMixin):
         self._session = session
         self._agent = SimpleNamespace(
             system_prompt="system",
+            session=session,
+            config=SimpleNamespace(context_window=None),
             context=SimpleNamespace(agents_files=[], skills=[]),
             reload_context=lambda: None,
         )
@@ -105,7 +109,7 @@ class _TestCommandsApp(CommandsMixin):
         raise AssertionError(selector)
 
     def run_worker(self, coro, exclusive=False):
-        return coro
+        self.worker = coro
 
     def _sync_runtime_state(self) -> None:
         self._model = self._runtime.model
@@ -181,6 +185,7 @@ async def test_generate_handoff_prompt_uses_query_and_messages(monkeypatch):
     ):
         captured["messages"] = messages
         captured["system_prompt"] = system_prompt
+        captured["max_tokens"] = max_tokens
 
         async def _iter():
             yield TextPart(text="Task: Continue")
@@ -201,6 +206,7 @@ async def test_generate_handoff_prompt_uses_query_and_messages(monkeypatch):
 
     assert result == "Task: Continue"
     assert captured["system_prompt"] == "sys"
+    assert captured["max_tokens"] is None
     assert len(captured["messages"]) == 2
     assert captured["messages"][-1].content == HANDOFF_PROMPT_TEMPLATE.format(query="ship phase 2")
 
@@ -336,22 +342,36 @@ class TestGenerateHandoffPromptStreamCompletion:
         stream.set_iterator(_hang())
         provider = provider_returning_stream(stream)
 
-        task = asyncio.create_task(
-            generate_handoff_prompt(
-                [UserMessage(content="ctx")], provider, system_prompt="sys", query="ship it"
-            )
-        )
+        source = Session.in_memory("/test/project")
+        source.append_message(UserMessage(content="ctx"))
+        original = list(source.entries)
+        app = _TestCommandsApp(source, provider, _FakeChat(), _FakeInput())
+        app._handle_handoff_command("ship it")
+        task = asyncio.create_task(app.worker)
         await asyncio.wait_for(started.wait(), timeout=5)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
 
         assert stream.aclose_count == 1
+        assert app._session is app._runtime.session is app._agent.session is source
+        assert source.entries == original
+        assert not app._input_box.cleared and not app._input_box.inserted
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scenario", ["default", "stream_error"])
-async def test_create_handoff_failure_preserves_source_session(monkeypatch, scenario):
+@pytest.mark.parametrize(
+    "parts",
+    [
+        (TextPart(text="partial"),),
+        (TextPart(text="partial"), StreamDone(stop_reason=StopReason.LENGTH)),
+        (TextPart(text="  "), StreamDone(stop_reason=StopReason.STOP)),
+        (TextPart(text="partial"), StreamError(error="failed")),
+    ],
+)
+async def test_create_handoff_failure_preserves_source_session(
+    monkeypatch, provider_returning_stream, parts
+):
     session = Session.in_memory("/test/project", provider="mock", model_id="mock-model")
     session.append_message(UserMessage(content="fix bug"))
     session.append_message(
@@ -359,7 +379,8 @@ async def test_create_handoff_failure_preserves_source_session(monkeypatch, scen
     )
     entries_before = list(session.entries)
 
-    provider = MockProvider(scenario=scenario)
+    stream = non_self_closing_stream(*parts)
+    provider = provider_returning_stream(stream)
     app = _TestCommandsApp(
         session=session, provider=provider, chat=_FakeChat(), input_box=_FakeInput()
     )
@@ -379,7 +400,9 @@ async def test_create_handoff_failure_preserves_source_session(monkeypatch, scen
         await runtime.create_handoff("implement phase two")
 
     assert runtime.session is session
+    assert app._agent.session is session
     assert session.entries == entries_before
+    assert stream.aclose_count == 1
     assert create_calls == 0
     assert not any(
         isinstance(e, CustomMessageEntry) and e.custom_type == "handoff_forward_link"
@@ -387,42 +410,119 @@ async def test_create_handoff_failure_preserves_source_session(monkeypatch, scen
     )
 
 
-@pytest.mark.asyncio
-async def test_do_handoff_creates_link_entries_and_prefills_prompt(monkeypatch):
-    session = Session.in_memory("/test/project", provider="mock", model_id="mock-model")
-    session.append_message(UserMessage(content="fix bug"))
-    session.append_message(
-        AssistantMessage(content=[TextContent(text="done")], stop_reason=StopReason.STOP)
-    )
-
+def _handoff_app(monkeypatch, session):
     provider = MockProvider()
-    chat = _FakeChat()
-    input_box = _FakeInput()
-    app = _TestCommandsApp(session=session, provider=provider, chat=chat, input_box=input_box)
+    stream = non_self_closing_stream(
+        TextPart(text="  Task: Implement phase two  "), StreamDone(stop_reason=StopReason.STOP)
+    )
+    record = AsyncMock(return_value=stream)
+    monkeypatch.setattr(provider, "stream", record)
+    app = _TestCommandsApp(session, provider, _FakeChat(), _FakeInput())
+    return app, record
 
-    async def _fake_handoff(messages, _provider_obj, system_prompt, query):
-        return "Task: Implement phase two"
 
-    monkeypatch.setattr("kon.runtime.generate_handoff_prompt", _fake_handoff)
-
-    original_session = app._session
-    assert original_session is not None
-
-    await app._do_handoff("implement phase two")
-
-    assert app._session is not None
-    assert app._session.id != original_session.id
-    assert input_box.cleared is True
-    assert input_box.inserted == "Task: Implement phase two"
-    assert input_box.focused is True
-
-    new_custom_entries = [e for e in app._session.entries if isinstance(e, CustomMessageEntry)]
-    assert any(e.custom_type == app.HANDOFF_BACKLINK_TYPE for e in new_custom_entries)
-
-    original_custom_entries = [
-        e for e in original_session.entries if isinstance(e, CustomMessageEntry)
+@pytest.mark.asyncio
+@pytest.mark.parametrize("window", [4096, 512])
+async def test_handoff_sends_compacted_view_and_prefills_after_both_saves(monkeypatch, window):
+    source = Session.create("/test/project")
+    for raw, summary in [("discarded raw", "old summary"), ("discarded too", "latest summary")]:
+        entry_id = source.append_message(UserMessage(content=raw))
+        source.append_compaction(summary, entry_id, 100)
+    suffix = [
+        UserMessage(content="fix bug"),
+        AssistantMessage(content=[TextContent(text="done")], stop_reason=StopReason.STOP),
+        UserMessage(content="check tests"),
     ]
-    assert any(e.custom_type == app.HANDOFF_FORWARD_LINK_TYPE for e in original_custom_entries)
+    for message in suffix:
+        source.append_message(message)
+    app, record = _handoff_app(monkeypatch, source)
+    app._runtime.context_window = window
+    query = "implement phase two " + "x" * 12000
+    instruction = HANDOFF_PROMPT_TEMPLATE.format(query=query)
+    view = [
+        UserMessage(content="What did we do so far?"),
+        AssistantMessage(
+            content=[TextContent(text="latest summary")], stop_reason=StopReason.STOP
+        ),
+        *suffix,
+    ]
+    remaining = (
+        window
+        - 256
+        - estimate_history_tokens(view)
+        - estimate_text_tokens("system")
+        - estimate_text_tokens(instruction)
+    )
+    if window == 4096:
+        assert 0 < remaining < window // 4
+    else:
+        assert remaining < 0
+
+    app._handle_handoff_command(f"  {query}  ")
+    await app.worker
+
+    record.assert_awaited_once_with(
+        [*view, UserMessage(content=instruction)],
+        system_prompt="system",
+        tools=None,
+        max_tokens=remaining if remaining > 0 else None,
+    )
+    destination = app._session
+    assert destination is app._runtime.session is app._agent.session
+    assert destination.id != source.id
+    assert app._input_box.cleared and app._input_box.focused
+    assert app._input_box.inserted == "Task: Implement phase two"
+    assert app._chat.statuses[-1] == "Handoff ready"
+    for session, target, kind in [
+        (source, destination, app.HANDOFF_FORWARD_LINK_TYPE),
+        (destination, source, app.HANDOFF_BACKLINK_TYPE),
+    ]:
+        assert session.session_file is not None
+        saved = Session.load(session.session_file)
+        [link] = [e for e in saved.entries if isinstance(e, CustomMessageEntry)]
+        assert link.custom_type == kind
+        assert link.details == {"target_session_id": target.id, "query": query}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["destination", "source"])
+async def test_handoff_save_failure_keeps_source_and_drops_pending_link(monkeypatch, failure):
+    source = Session.create("/test/project")
+    source.append_message(UserMessage(content="fix bug"))
+    source.append_message(AssistantMessage(content=[TextContent(text="done")]))
+    original = list(source.entries)
+    app, _ = _handoff_app(monkeypatch, source)
+    saves = []
+    save = Session.ensure_persisted
+
+    def fail_save(session):
+        assert app._runtime.session is app._agent.session is source
+        which = "source" if session is source else "destination"
+        saves.append(which)
+        if which == "destination":
+            assert source.entries == original
+        if which == failure:
+            raise OSError(f"{which} unavailable")
+        save(session)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Session, "ensure_persisted", fail_save)
+        app._handle_handoff_command("implement phase two")
+        await app.worker
+
+    assert saves == (["destination"] if failure == "destination" else ["destination", "source"])
+    assert app._session is app._runtime.session is app._agent.session is source
+    assert app._chat.errors == [f"Handoff failed: {failure} unavailable"]
+    assert app._chat.statuses[-1] == "Handoff failed"
+    assert not app._input_box.cleared and not app._input_box.inserted
+    assert app._status_line.reset_calls == 0
+    assert source.entries == original
+    assert source.leaf_id == original[-1].id
+    source.append_message(UserMessage(content="later"))
+    source.ensure_persisted()
+    saved = Session.load(source.session_file)
+    assert saved.entries == [*original, source.entries[-1]]
+    assert saved.messages == source.messages
 
 
 @pytest.mark.asyncio

@@ -601,10 +601,12 @@ class ConversationRuntime:
 
         source_session = self.session
         prompt = await generate_handoff_prompt(
-            source_session.all_messages,
+            source_session.messages,
             self.provider,
             system_prompt=self.agent.system_prompt,
             query=query,
+            active_entries=source_session.active_entries,
+            context_window=self._resolve_context_window(),
         )
 
         source_session_id = source_session.id
@@ -615,15 +617,15 @@ class ConversationRuntime:
             display=False,
             details={"target_session_id": source_session_id, "query": query},
         )
+        new_session.ensure_persisted()
+
         source_session.append_custom_message(
             "handoff_forward_link",
             f"Handoff to {new_session.id[:8]}",
             display=False,
             details={"target_session_id": new_session.id, "query": query},
+            persist_now=True,
         )
-
-        new_session.ensure_persisted()
-        source_session.ensure_persisted()
 
         self.session = new_session
         self._sync_provider_session_id()
