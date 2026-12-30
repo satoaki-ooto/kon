@@ -284,10 +284,9 @@ class Session:
             ) or isinstance(entry, LeafEntry)
             if not has_assistant:
                 return
-            self._write_all()
+            self._persisted_size = self._write_all()
             self._flushed = True
             self._persisted_entries_count = len(self._entries)
-            self._persisted_size = path.stat().st_size
             return
 
         self._persist_existing()
@@ -358,7 +357,7 @@ class Session:
             raise
 
         self._persisted_entries_count = len(self._entries)
-        self._persisted_size = path.stat().st_size
+        self._persisted_size = pre_size + len(payload.encode("utf-8"))
 
     def _full_payload(self) -> str:
         if self._header is None:
@@ -369,15 +368,16 @@ class Session:
             + "".join(entry.model_dump_json() + "\n" for entry in self._entries)
         )
 
-    def _write_all(self) -> None:
+    def _write_all(self) -> int:
         path = self._session_file
         if path is None:
-            return
+            return 0
         payload = self._full_payload()
         path.parent.mkdir(parents=True, exist_ok=True)
         with open(path, "w", encoding="utf-8", newline="\n") as f:
             f.write(payload)
             f.flush()
+        return len(payload.encode("utf-8"))
 
     def _write_all_recovering(self) -> None:
         path = self._session_file
@@ -404,7 +404,7 @@ class Session:
         self._recovery_partial_size = None
         self._flushed = True
         self._persisted_entries_count = len(self._entries)
-        self._persisted_size = path.stat().st_size
+        self._persisted_size = len(payload.encode("utf-8"))
 
     def ensure_persisted(self) -> None:
         path = self._session_file
@@ -413,10 +413,9 @@ class Session:
         if self._flushed:
             self._persist_existing()
             return
-        self._write_all()
+        self._persisted_size = self._write_all()
         self._flushed = True
         self._persisted_entries_count = len(self._entries)
-        self._persisted_size = path.stat().st_size
 
     def append_message(self, message: Message) -> str:
         entry = MessageEntry(

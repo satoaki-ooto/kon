@@ -1,5 +1,6 @@
 import json
 import os
+from pathlib import Path
 
 import pytest
 
@@ -772,6 +773,54 @@ def _fail_next_open_call(monkeypatch, mode, error):
     return state
 
 
+def _fail_stat_after_next_write(monkeypatch, session_file):
+    """Make ``Path.stat()`` on ``session_file`` raise ``OSError`` after a write.
+
+    ``state["armed"]`` is set when a ``"w"``/``"a"`` handle for ``session_file``
+    flushes successfully, simulating a transient stat failure right after
+    write/flush. The caller clears it once the persist call returns; while
+    armed, every ``stat()`` on ``session_file`` raises. Persistence must track
+    ``_persisted_size`` from the written bytes without a post-write ``stat()``.
+    """
+    real_open = open
+    real_stat = Path.stat
+    state = {"armed": False}
+
+    class _Wrapper:
+        def __init__(self, f):
+            self._f = f
+
+        def __enter__(self):
+            self._f.__enter__()
+            return self
+
+        def __exit__(self, *exc):
+            return self._f.__exit__(*exc)
+
+        def flush(self):
+            result = self._f.flush()
+            state["armed"] = True
+            return result
+
+        def __getattr__(self, name):
+            return getattr(self._f, name)
+
+    def fake_open(file, open_mode="r", *args, **kwargs):
+        f = real_open(file, open_mode, *args, **kwargs)
+        if open_mode in ("w", "a") and Path(file) == session_file:
+            return _Wrapper(f)
+        return f
+
+    def fake_stat(self, *args, **kwargs):
+        if state["armed"] and self == session_file:
+            raise OSError("simulated transient stat failure")
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr("kon.session.open", fake_open, raising=False)
+    monkeypatch.setattr(Path, "stat", fake_stat)
+    return state
+
+
 def test_v1_fixture_append_preserves_exact_byte_prefix(v1_session_path, user_message):
     original = v1_session_path.read_bytes()
     session = Session.load(v1_session_path)
@@ -1303,3 +1352,66 @@ def test_ensure_persisted_on_non_persistent_session_writes_nothing(tmp_path):
 
     assert not session_file.exists()
     assert list(tmp_path.glob("*.jsonl")) == []
+
+
+def test_persisted_size_tracks_written_bytes_without_post_write_stat(tmp_path, monkeypatch):
+    """_persisted_size comes from the written UTF-8 bytes, so a transient
+    stat() failure right after write/flush cannot break persistence or cause
+    duplicate/missing entries on reload."""
+    monkeypatch.setattr("kon.session.Session.get_sessions_dir", lambda cwd: tmp_path)
+    session = Session.create("/test/project")
+    session_file = session.session_file
+    assert session_file is not None
+    stat_state = _fail_stat_after_next_write(monkeypatch, session_file)
+
+    session.append_message(UserMessage(content="ユーザーの入力"))
+    # First assistant message triggers the delayed full write (_write_all).
+    session.append_message(AssistantMessage(content=[TextContent(text="返答です 😀")]))
+    stat_state["armed"] = False
+    assert session._persisted_size == session_file.stat().st_size
+
+    # Append path with a multi-byte UTF-8 payload.
+    session.append_message(UserMessage(content="追記のメッセージ 🚀"))
+    stat_state["armed"] = False
+    assert session._persisted_size == session_file.stat().st_size
+
+    session.append_message(AssistantMessage(content=[TextContent(text="完了")]))
+    stat_state["armed"] = False
+
+    # A correct _persisted_size lets the next persist validate the file size.
+    session.ensure_persisted()
+    loaded = Session.load(session_file)
+    assert [e.id for e in loaded.entries] == [e.id for e in session.entries]
+    assert len(loaded.messages) == 4
+
+
+def test_ensure_persisted_full_write_without_post_write_stat(tmp_path, monkeypatch):
+    monkeypatch.setattr("kon.session.Session.get_sessions_dir", lambda cwd: tmp_path)
+    session = Session.create("/test/project")
+    session_file = session.session_file
+    assert session_file is not None
+    session.append_custom_message("handoff_backlink", "リンク 🌸", display=False)
+    stat_state = _fail_stat_after_next_write(monkeypatch, session_file)
+
+    session.ensure_persisted()
+    stat_state["armed"] = False
+
+    assert session._persisted_size == session_file.stat().st_size
+    loaded = Session.load(session_file)
+    assert len(loaded.entries) == 1
+    assert isinstance(loaded.entries[0], CustomMessageEntry)
+    assert loaded.entries[0].content == "リンク 🌸"
+
+
+def test_recovery_full_write_without_post_write_stat(v1_session_path, monkeypatch):
+    session = Session.load(v1_session_path)
+    v1_session_path.unlink()
+    stat_state = _fail_stat_after_next_write(monkeypatch, v1_session_path)
+
+    new_id = session.append_message(UserMessage(content="復旧後の追記 🌱"))
+    stat_state["armed"] = False
+
+    assert session._persisted_size == v1_session_path.stat().st_size
+    session.ensure_persisted()
+    loaded = Session.load(v1_session_path)
+    assert [e.id for e in loaded.entries] == ["msg-1", "cmp-1", new_id]
