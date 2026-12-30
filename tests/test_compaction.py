@@ -1040,6 +1040,102 @@ class TestCompactionUsageBacktracking:
         assert provider.stream_max_tokens < 16_384
         assert 180_235 + provider.stream_max_tokens < 196_608
 
+    def test_usage_lookups_do_not_cross_compaction_boundary(self):
+        session = Session.in_memory()
+        session.append_message(UserMessage(content="hi"))
+        session.append_message(
+            AssistantMessage(content=[TextContent(text="ok")], usage=Usage(input_tokens=5000))
+        )
+        provider = MockProvider()
+        agent = Agent(
+            provider=provider,
+            tools=[],
+            session=session,
+            system_prompt="test",
+            config=AgentConfig(context_window=1000, max_output_tokens=1),
+        )
+        app = _TestCommandsApp(session=session, provider=provider, chat=None)
+        assert agent._latest_assistant_usage() == Usage(input_tokens=5000)
+        assert app._runtime.latest_assistant_usage_tokens() == 5000
+
+        session.append_compaction(
+            summary="sum", first_kept_entry_id=session.leaf_id or "", tokens_before=5000
+        )
+
+        # No fresh usage in the new interval: pre-compaction usage is stale.
+        assert agent._latest_assistant_usage() is None
+        assert app._runtime.latest_assistant_usage_tokens() == 0
+
+        session.append_message(UserMessage(content="again"))
+        session.append_message(
+            AssistantMessage(content=[TextContent(text="new")], usage=Usage(input_tokens=12))
+        )
+        assert agent._latest_assistant_usage() == Usage(input_tokens=12)
+        assert app._runtime.latest_assistant_usage_tokens() == 12
+
+    @pytest.mark.asyncio
+    async def test_immediate_second_compaction_records_zero_tokens(self, fake_chat):
+        session = Session.in_memory()
+        session.append_message(UserMessage(content="hi"))
+        session.append_message(
+            AssistantMessage(content=[TextContent(text="ok")], usage=Usage(input_tokens=5000))
+        )
+        provider = MockProvider(scenario="simple_text")
+        app = _TestCommandsApp(session=session, provider=provider, chat=fake_chat)
+        agent = Agent(
+            provider=provider,
+            tools=[],
+            session=session,
+            system_prompt="test",
+            config=AgentConfig(context_window=1000, max_output_tokens=1),
+        )
+        assert agent._is_context_overflow()
+
+        await app._do_compact()
+        assert fake_chat.compaction_tokens == 5000
+        assert not agent._is_context_overflow()
+        assert app._runtime.latest_assistant_usage_tokens() == 0
+
+        # A second compaction before any fresh assistant usage must not inherit
+        # the pre-compaction token count.
+        await app._do_compact()
+        assert fake_chat.errors == []
+        assert fake_chat.compaction_tokens == 0
+        assert [
+            e.tokens_before for e in session.active_entries if isinstance(e, CompactionEntry)
+        ] == [5000, 0]
+
+    def test_usage_lookups_ignore_sibling_branch(self):
+        session = Session.in_memory()
+        session.append_message(UserMessage(content="base"))
+        fork_id = session.leaf_id
+        session.append_message(
+            AssistantMessage(content=[TextContent(text="sibling")], usage=Usage(input_tokens=9999))
+        )
+        session.move_to(fork_id)
+        session.append_message(UserMessage(content="active"))
+
+        provider = MockProvider()
+        agent = Agent(
+            provider=provider,
+            tools=[],
+            session=session,
+            system_prompt="test",
+            config=AgentConfig(context_window=1000, max_output_tokens=1),
+        )
+        app = _TestCommandsApp(session=session, provider=provider, chat=None)
+
+        # The active branch has no usage: the sibling's 9999 must not leak through.
+        assert agent._latest_assistant_usage() is None
+        assert app._runtime.latest_assistant_usage_tokens() == 0
+
+        # The active branch's lower positive usage wins over the sibling's higher one.
+        session.append_message(
+            AssistantMessage(content=[TextContent(text="active")], usage=Usage(input_tokens=10))
+        )
+        assert agent._latest_assistant_usage() == Usage(input_tokens=10)
+        assert app._runtime.latest_assistant_usage_tokens() == 10
+
 
 # ---------------------------------------------------------------------------
 # Config tests
