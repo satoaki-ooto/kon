@@ -36,12 +36,22 @@ Next steps:
 2. ..."""
 
 
+def format_handoff_prompt(query: str) -> str:
+    return HANDOFF_PROMPT_TEMPLATE.format(query=query.strip())
+
+
 async def generate_handoff_prompt(
-    messages: list[Message], provider: BaseProvider, system_prompt: str | None, query: str
+    messages: list[Message],
+    provider: BaseProvider,
+    system_prompt: str | None,
+    query: str,
+    max_tokens: int | None = None,
 ) -> str:
-    handoff_prompt = HANDOFF_PROMPT_TEMPLATE.format(query=query.strip())
+    handoff_prompt = format_handoff_prompt(query)
     handoff_messages: list[Message] = [*messages, UserMessage(content=handoff_prompt)]
 
-    stream = await provider.stream(handoff_messages, system_prompt=system_prompt, tools=None)
+    stream = await provider.stream(
+        handoff_messages, system_prompt=system_prompt, tools=None, max_tokens=max_tokens
+    )
 
     return (await collect_completed_text(stream, "Handoff")).strip()
