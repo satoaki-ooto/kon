@@ -121,9 +121,7 @@ async def generate_summary(
       compaction_input.messages,
       self.provider,
       system_prompt,
-      max_tokens=summary_max_tokens(
-          context_window, tokens_before, self.provider.config.max_tokens
-      ),
+      max_tokens=summary_max_tokens(context_window, tokens_before, self.provider.config.max_tokens),
       prompt=compaction_input.prompt,
   )
   ```
@@ -134,9 +132,7 @@ async def generate_summary(
       compaction_input.messages,
       self.provider,
       system_prompt=self.agent.system_prompt,
-      max_tokens=summary_max_tokens(
-          context_window, tokens_before, self.provider.config.max_tokens
-      ),
+      max_tokens=summary_max_tokens(context_window, tokens_before, self.provider.config.max_tokens),
       prompt=compaction_input.prompt,
   )
   ```
