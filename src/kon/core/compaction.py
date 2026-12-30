@@ -15,11 +15,24 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
-from ..core.types import Message, ToolDefinition, Usage, UserMessage
+from ..core.types import (
+    AssistantMessage,
+    Message,
+    ToolCall,
+    ToolDefinition,
+    ToolResultMessage,
+    Usage,
+    UserMessage,
+)
 from ..llm.base import BaseProvider
-from ..session import SessionEntry
+from ..session import CompactedView, SessionEntry
 from .completion import collect_completed_text
-from .token_estimation import calibrate_context, estimate_text_tokens
+from .token_estimation import (
+    ContextCalibration,
+    calibrate_context,
+    estimate_message_tokens,
+    estimate_text_tokens,
+)
 
 _SUMMARY_TEMPLATE = """---
 ## Goal
@@ -242,6 +255,65 @@ def retained_turn_budget(
 
     window_cap = (usable * 30) // 100
     return min(keep_recent_tokens, window_cap, remaining)
+
+
+@dataclass(frozen=True)
+class RetentionPlan:
+    summary_input: list[Message]
+    kept_from_entry_id: str | None
+
+
+def select_retained_turns(
+    view: CompactedView, *, calibration: ContextCalibration, keep_budget: int
+) -> RetentionPlan:
+    """Partition the active view at the oldest whole user turn within the budget."""
+    entries = view.message_entries
+    if view.latest_compaction is None:
+        if view.summary_messages:
+            raise ValueError("Unexpected summary without a compaction")
+    else:
+        match view.summary_messages:
+            case (UserMessage(), AssistantMessage()):
+                pass
+            case _:
+                raise ValueError("Expected a complete summary pair")
+
+    seen: set[str] = set()
+    cut = len(entries)
+    suffix_tokens = 0
+    for index in reversed(range(len(entries))):
+        entry = entries[index]
+        if not entry.id or entry.id in seen:
+            raise ValueError("Expected unique, non-empty message entry IDs")
+        seen.add(entry.id)
+
+        # Round the calibrated total once, without re-estimating overlapping suffixes.
+        tokens = estimate_message_tokens(entry.message)
+        if type(tokens) is not int or tokens < 0:
+            raise ValueError("Invalid message token estimate")
+        suffix_tokens += tokens
+        if isinstance(entry.message, UserMessage) and keep_budget > 0:
+            estimate = calibration.scale_tokens(suffix_tokens)
+            if type(estimate) is not int or estimate < 0:
+                raise ValueError("Invalid calibrated token estimate")
+            if estimate <= keep_budget:
+                cut = index
+
+    # Never summarize an empty prefix or just the previous synthetic pair.
+    if cut == 0 or cut == len(entries):
+        return RetentionPlan(view.messages, None)
+
+    calls: set[str] = set()
+    for entry in entries[cut:]:
+        message = entry.message
+        if isinstance(message, AssistantMessage):
+            calls.update(block.id for block in message.content if isinstance(block, ToolCall))
+        elif isinstance(message, ToolResultMessage) and message.tool_call_id not in calls:
+            raise ValueError("Retained tool result has no matching call")
+
+    return RetentionPlan(
+        [*view.summary_messages, *(entry.message for entry in entries[:cut])], entries[cut].id
+    )
 
 
 def _calculate_context_tokens(usage: Usage) -> int:

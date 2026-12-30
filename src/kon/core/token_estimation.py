@@ -115,7 +115,7 @@ class ContextCalibration:
     view_tokens: int
     overhead_tokens: int
 
-    def _scaled(self, tokens: int) -> int:
+    def scale_tokens(self, tokens: int) -> int:
         # Exact integer ceiling avoids float overshoot (e.g. 7 * (29 / 7)).
         if tokens <= 0:
             return 0
@@ -128,16 +128,16 @@ class ContextCalibration:
     def estimate_view(self, messages: Iterable[Message] | None = None) -> int:
         """Estimate a full request view; defaults to the view given at calibration."""
         if messages is None:
-            return self._scaled(self.view_tokens)
-        return self._scaled(self.overhead_tokens + estimate_history_tokens(messages))
+            return self.scale_tokens(self.view_tokens)
+        return self.scale_tokens(self.overhead_tokens + estimate_history_tokens(messages))
 
     def estimate_messages(self, messages: Iterable[Message]) -> int:
         """Estimate a candidate message suffix; prompt overhead stays excluded."""
-        return self._scaled(estimate_history_tokens(messages))
+        return self.scale_tokens(estimate_history_tokens(messages))
 
     def estimate_overhead(self) -> int:
         """Estimate the calibrated system_prompt + tools budget on its own."""
-        return self._scaled(self.overhead_tokens)
+        return self.scale_tokens(self.overhead_tokens)
 
 
 def _measured_denominator(
