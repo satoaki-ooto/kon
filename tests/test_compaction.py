@@ -14,6 +14,11 @@ from kon.core.compaction import (
     is_overflow,
     summary_max_tokens,
 )
+from kon.core.token_estimation import (
+    estimate_history_tokens,
+    estimate_text_tokens,
+    estimate_tool_tokens,
+)
 from kon.core.types import (
     AssistantMessage,
     StopReason,
@@ -34,6 +39,7 @@ from kon.llm.providers.mock import MockProvider
 from kon.loop import Agent, AgentConfig
 from kon.runtime import ConversationRuntime
 from kon.session import CompactionEntry, Session
+from kon.tools import get_tool_definitions, get_tools
 from kon.ui.commands import CommandsMixin
 
 
@@ -887,6 +893,87 @@ async def test_iterative_compaction_requests(
     assert requests[-1] == [first_user, first_reply, UserMessage(content=SUMMARIZATION_PROMPT)]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("automatic", [True, False])
+@pytest.mark.parametrize("update", [True, False])
+@pytest.mark.parametrize("remaining", [17, 0])
+async def test_summary_request_budget(monkeypatch, fake_chat, automatic, update, remaining):
+    session = Session.in_memory()
+    if update:
+        session.append_message(UserMessage(content="discarded"))
+        session.append_compaction(
+            summary="previous", first_kept_entry_id=session.leaf_id or "", tokens_before=123
+        )
+    prompt = UPDATE_SUMMARIZATION_PROMPT if update else SUMMARIZATION_PROMPT
+    system = "abcd" * 3000
+    tools = get_tools(["read"])
+    session.append_message(UserMessage(content="question"))
+    reply = AssistantMessage(content=[TextContent(text="reply")])
+    # Normal-turn usage is exactly twice the heuristic, including tool schemas.
+    measured = (
+        estimate_text_tokens(system)
+        + estimate_tool_tokens(get_tool_definitions(tools))
+        + estimate_history_tokens([*session.messages, reply])
+    )
+    observed = 2 * measured
+    reply.usage = Usage(input_tokens=observed)
+    session.append_message(reply)
+    tail = UserMessage(content="unmeasured")
+    session.append_message(tail)
+    view = session.messages
+
+    # Reserve tools once even though the summary sends none. Neither the tail
+    # nor the instruction was present when the provider reported usage.
+    estimated = observed + 2 * estimate_history_tokens([tail, UserMessage(content=prompt)])
+    window = estimated + 256 + remaining
+    provider = MockProvider()
+    provider.config.max_tokens = 1536
+    requests = []
+
+    async def record(messages, **kwargs):
+        requests.append((messages, kwargs))
+        return scripted_stream(TextPart(text="summary"), StreamDone(stop_reason=StopReason.STOP))
+
+    monkeypatch.setattr(provider, "stream", record)
+    if automatic:
+        agent = Agent(
+            provider=provider,
+            tools=tools,
+            session=session,
+            system_prompt=system,
+            config=AgentConfig(context_window=window),
+        )
+        events = [e async for e in agent._check_compaction(StopReason.STOP, system, None)]
+        assert events[-1].type == "compaction_end" and not events[-1].aborted
+        assert events[-1].tokens_before == observed
+    else:
+        monkeypatch.setattr(kon_config.agent, "default_context_window", window)
+        app = _TestCommandsApp(session, provider, fake_chat, system)
+        app._runtime.tools = tools
+        app._agent.config.context_window = None
+        await app._do_compact()
+        assert fake_chat.errors == []
+        assert fake_chat.compaction_tokens == observed
+
+    assert requests == [
+        (
+            [*view, UserMessage(content=prompt)],
+            {"system_prompt": system, "tools": None, "max_tokens": remaining or None},
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_manual_summary_uses_buffer_when_provider_cap_unset(monkeypatch):
+    monkeypatch.setattr(kon_config.compaction, "buffer_tokens", 512)
+    session = Session.in_memory()
+    session.append_message(UserMessage(content="hi"))
+    provider = _RecordingProvider(max_tokens=0)
+    app = _TestCommandsApp(session, provider, None)
+    await app._runtime.compact_now()
+    assert provider.stream_max_tokens == 512
+
+
 class TestCompactionUsageBacktracking:
     def test_manual_compaction_without_messages_is_error(self, fake_chat):
         session = Session.in_memory()
@@ -939,7 +1026,7 @@ class TestCompactionUsageBacktracking:
     @pytest.mark.asyncio
     async def test_manual_compaction_clamps_summary_max_tokens_with_default_context_window(self):
         session = Session.in_memory()
-        session.append_message(UserMessage(content="hi"))
+        session.append_message(UserMessage(content="text" * 160_000))
         session.append_message(
             AssistantMessage(
                 content=[TextContent(text="usable")],
@@ -1012,7 +1099,7 @@ class TestCompactionUsageBacktracking:
         # Reproduces issue #91: a conversation just over the threshold would
         # request the provider's full default output budget and 400 by a token.
         session = Session.in_memory()
-        session.append_message(UserMessage(content="hi"))
+        session.append_message(UserMessage(content="text" * 160_000))
         session.append_message(
             AssistantMessage(
                 content=[TextContent(text="usable")],

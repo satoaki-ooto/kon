@@ -22,7 +22,7 @@ from .core.compaction import (
     generate_summary,
     is_overflow,
     prepare_compaction_input,
-    summary_max_tokens,
+    request_max_tokens,
 )
 from .core.errors import format_error
 from .core.token_estimation import latest_interval_usage
@@ -48,7 +48,7 @@ from .events import (
 )
 from .llm import BaseProvider
 from .session import Session
-from .tools import BaseTool
+from .tools import BaseTool, get_tool_definitions
 from .turn import run_single_turn
 
 
@@ -331,8 +331,15 @@ class Agent:
                 compaction_input.messages,
                 self.provider,
                 system_prompt,
-                max_tokens=summary_max_tokens(
-                    context_window, tokens_before, self.provider.config.max_tokens
+                max_tokens=request_max_tokens(
+                    self.session.active_entries,
+                    compaction_input.messages,
+                    compaction_input.prompt,
+                    system_prompt=system_prompt,
+                    tools=get_tool_definitions(self.tools),
+                    context_window=context_window,
+                    provider_max_tokens=self.provider.config.max_tokens,
+                    buffer_tokens=buffer_tokens,
                 ),
                 prompt=compaction_input.prompt,
             )

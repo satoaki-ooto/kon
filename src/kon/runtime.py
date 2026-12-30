@@ -12,7 +12,7 @@ from .core.compaction import (
     fit_output_tokens,
     generate_summary,
     prepare_compaction_input,
-    summary_max_tokens,
+    request_max_tokens,
 )
 from .core.handoff import generate_handoff_prompt
 from .core.token_estimation import latest_interval_usage
@@ -31,7 +31,7 @@ from .llm.base import AuthMode
 from .llm.models import DEFAULT_MAX_TOKENS
 from .loop import Agent, build_system_prompt
 from .session import CustomMessageEntry, MessageEntry, Session
-from .tools import BaseTool
+from .tools import BaseTool, get_tool_definitions
 
 
 def default_base_url_for_api(api_type: ApiType, provider: str | None = None) -> str | None:
@@ -563,8 +563,15 @@ class ConversationRuntime:
             compaction_input.messages,
             self.provider,
             system_prompt=self.agent.system_prompt,
-            max_tokens=summary_max_tokens(
-                context_window, tokens_before, self.provider.config.max_tokens
+            max_tokens=request_max_tokens(
+                self.session.active_entries,
+                compaction_input.messages,
+                compaction_input.prompt,
+                system_prompt=self.agent.system_prompt,
+                tools=get_tool_definitions(self.tools),
+                context_window=context_window,
+                provider_max_tokens=self.provider.config.max_tokens,
+                buffer_tokens=kon_config.compaction.buffer_tokens,
             ),
             prompt=compaction_input.prompt,
         )

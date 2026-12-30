@@ -11,12 +11,15 @@ Overflow formula:
     total_tokens >= context_window - min(buffer_tokens, max_output_tokens, context_window // 4)
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
-from ..core.types import Message, Usage, UserMessage
+from ..core.types import Message, ToolDefinition, Usage, UserMessage
 from ..llm.base import BaseProvider
+from ..session import SessionEntry
 from .completion import collect_completed_text
+from .token_estimation import calibrate_context
 
 _SUMMARY_TEMPLATE = """---
 ## Goal
@@ -89,25 +92,41 @@ def prepare_compaction_input(session: _CompactionSession) -> CompactionInput:
     return CompactionInput(messages=session.messages, prompt=prompt, is_update=is_update)
 
 
-# Margin reserved on top of the estimated summary input to absorb the
-# summarization prompt and tokenization rounding so the summary request can't
-# spill a token over the context window (e.g. a 1-token 400 against vLLM).
+# Tokenization rounding only. The instruction is part of the input estimate.
 _SUMMARY_MARGIN = 256
 
 
-def summary_max_tokens(
-    context_window: int | None, tokens_before: int, provider_max_tokens: int | None
+def request_max_tokens(
+    active_entries: Sequence[SessionEntry],
+    messages: Sequence[Message],
+    instruction: str,
+    *,
+    system_prompt: str | None,
+    tools: Sequence[ToolDefinition],
+    context_window: int | None,
+    provider_max_tokens: int | None,
+    buffer_tokens: int,
 ) -> int | None:
-    """Clamp the summary request's output budget so input + output fits the window.
+    """Budget the appended instruction without treating it as previously measured."""
+    # Normal turns include tools. Keep their cost in both the calibration
+    # denominator and the conservative reserve, even though summaries send none.
+    calibration = calibrate_context(
+        active_entries, messages, system_prompt=system_prompt, tools=tools
+    )
+    input_estimate = calibration.estimate_view() + calibration.estimate_messages(
+        [UserMessage(content=instruction)]
+    )
+    # The runtime already fits the provider cap to the effective window.
+    return summary_max_tokens(context_window, input_estimate, provider_max_tokens or buffer_tokens)
 
-    ``tokens_before`` approximates the conversation size that gets re-sent as
-    input for summarization. Returns ``None`` (use the provider default) when the
-    window is unknown or already exhausted, since nothing sensible can be done
-    there without chunked compaction.
-    """
+
+def summary_max_tokens(
+    context_window: int | None, input_estimate: int, provider_max_tokens: int | None
+) -> int | None:
+    """Use the provider default for unknown or exhausted windows."""
     if context_window is None:
         return None
-    budget = context_window - tokens_before - _SUMMARY_MARGIN
+    budget = context_window - input_estimate - _SUMMARY_MARGIN
     if budget <= 0:
         return None
     return min(provider_max_tokens, budget) if provider_max_tokens else budget
