@@ -1633,3 +1633,42 @@ def test_load_invalid_retention_reference_warns_and_falls_back(tmp_path, caplog)
         AssistantMessage(content=[TextContent(text="answer")], stop_reason=StopReason.STOP),
         UserMessage(content="after"),
     ]
+
+
+@pytest.mark.parametrize(
+    "cyclic_entries",
+    [
+        [{"id": "msg-loop", "parent_id": "msg-loop"}],
+        [{"id": "msg-a", "parent_id": "msg-b"}, {"id": "msg-b", "parent_id": "msg-a"}],
+    ],
+    ids=["self-cycle", "two-node-cycle"],
+)
+def test_load_cyclic_parent_id_raises_value_error(tmp_path, cyclic_entries):
+    path = tmp_path / "cyclic.jsonl"
+    timestamp = "2024-01-01T00:00:00+00:00"
+    lines = [
+        {
+            "type": "header",
+            "version": 2,
+            "id": "s-cycle",
+            "timestamp": timestamp,
+            "cwd": "/test/project",
+        },
+        *(
+            {
+                "type": "message",
+                "timestamp": timestamp,
+                "message": {"role": "user", "content": "loop"},
+                **entry,
+            }
+            for entry in cyclic_entries
+        ),
+    ]
+    path.write_text("".join(json.dumps(line) + "\n" for line in lines))
+
+    with pytest.raises(ValueError, match="Cyclic parent reference") as exc_info:
+        Session.load(path)
+
+    message = str(exc_info.value)
+    assert str(path) in message
+    assert cyclic_entries[-1]["id"] in message

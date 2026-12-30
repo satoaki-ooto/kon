@@ -1361,6 +1361,12 @@ class TestCompactedView:
         # Advances the retained boundary to a newer user message.
         session.append_compaction(summary="s3", kept_from_entry_id=u4, tokens_before=10)
         session.append_message(UserMessage(content="five"))
+        # While reused retained IDs are still active, reload matches in-memory.
+        assert session.session_file is not None
+        session.ensure_persisted()
+        reloaded = Session.load(session.session_file)
+        assert reloaded.compacted_view == session.compacted_view
+        assert reloaded.messages == session.messages
         # A keep-nothing compaction discards everything before it.
         session.append_compaction(summary="s4", kept_from_entry_id=None, tokens_before=10)
         u6 = session.append_message(UserMessage(content="six"))

@@ -683,7 +683,17 @@ class Session:
     def get_branch(self, leaf_id: str | None = None) -> builtins.list[SessionEntry]:
         path: list[SessionEntry] = []
         current_id = self._leaf_id if leaf_id is None else leaf_id
+        visited: set[str] = set()
         while current_id:
+            if current_id in visited:
+                if self._session_file:
+                    raise ValueError(
+                        f"Cyclic parent reference in {self._session_file}: {current_id}"
+                    )
+                raise ValueError(
+                    f"Cyclic parent reference detected in session branch: {current_id}"
+                )
+            visited.add(current_id)
             entry = self._by_id.get(current_id)
             if entry is None:
                 break
