@@ -1305,6 +1305,34 @@ async def test_immediate_second_manual_compaction_reports_zero_but_still_clamps(
     assert requests[1][1]["max_tokens"] < requests[0][1]["max_tokens"]
 
 
+@pytest.mark.asyncio
+async def test_manual_compaction_without_provider_cap_uses_buffer_tokens(monkeypatch, fake_chat):
+    session = Session.in_memory()
+    session.append_message(UserMessage(content="hi"))
+    session.append_message(
+        AssistantMessage(content=[TextContent(text="ok")], usage=Usage(input_tokens=5000))
+    )
+    provider = MockProvider()
+    # Unset provider cap: the fitted-cap path is skipped and buffer_tokens is R.
+    provider.config.max_tokens = 0
+    requests = []
+
+    async def record(messages, **kwargs):
+        requests.append((messages, kwargs))
+        return scripted_stream(TextPart(text="summary"), StreamDone(stop_reason=StopReason.STOP))
+
+    monkeypatch.setattr(provider, "stream", record)
+    app = _TestCommandsApp(session=session, provider=provider, chat=fake_chat)
+
+    result = await app._runtime.compact_now()
+
+    assert result.tokens_before == 5000
+    assert len(requests) == 1
+    _, kwargs = requests[0]
+    assert kwargs["max_tokens"] == kon_config.compaction.buffer_tokens
+    assert kwargs["tools"] is None
+
+
 class TestCompactionUsageBacktracking:
     def test_manual_compaction_without_messages_is_error(self, fake_chat):
         session = Session.in_memory()

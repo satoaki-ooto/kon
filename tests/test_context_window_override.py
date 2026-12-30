@@ -138,9 +138,10 @@ async def test_small_window_does_not_loop(
     if seeded:
         _seed_prior_compaction(agent)
     requests = []
+    calls = []
 
     monkeypatch.setattr("kon.loop.run_single_turn", fake_turn)
-    monkeypatch.setattr(agent.provider, "stream", _record_summary(requests))
+    monkeypatch.setattr(agent.provider, "stream", _record_summary(requests, calls=calls))
 
     events = [e async for e in agent.run("hi")]
 
@@ -151,6 +152,8 @@ async def test_small_window_does_not_loop(
         if seeded:
             # Iterative compaction excludes discarded raw text.
             assert UserMessage(content="discarded") not in requests[0]
+    # Exhausted small windows leave max_tokens unset (provider default).
+    assert all(call["max_tokens"] is None for call in calls)
     assert sum(isinstance(e, CompactionEndEvent) for e in events) == compactions
     assert isinstance(events[-1], AgentEndEvent)
     assert events[-1].total_turns == turns
@@ -174,9 +177,10 @@ async def test_small_window_tool_use_does_not_compact_every_turn(
     if seeded:
         _seed_prior_compaction(agent)
     requests = []
+    calls = []
 
     monkeypatch.setattr("kon.loop.run_single_turn", fake_turn)
-    monkeypatch.setattr(agent.provider, "stream", _record_summary(requests))
+    monkeypatch.setattr(agent.provider, "stream", _record_summary(requests, calls=calls))
 
     events = [e async for e in agent.run("hi")]
 
@@ -185,6 +189,8 @@ async def test_small_window_tool_use_does_not_compact_every_turn(
     assert requests[0][-1] == UserMessage(content=expected_prompt)
     if seeded:
         assert UserMessage(content="discarded") not in requests[0]
+    # Exhausted small windows leave max_tokens unset (provider default).
+    assert all(call["max_tokens"] is None for call in calls)
     assert sum(isinstance(e, CompactionEndEvent) for e in events) == 1
     assert isinstance(events[-1], AgentEndEvent)
     assert events[-1].total_turns == 4
@@ -208,9 +214,12 @@ async def test_aborted_compaction_does_not_suppress_subsequent_retry(
     if seeded:
         _seed_prior_compaction(agent)
     requests = []
+    calls = []
 
     monkeypatch.setattr("kon.loop.run_single_turn", fake_turn)
-    monkeypatch.setattr(agent.provider, "stream", _record_summary(requests, fail_first=True))
+    monkeypatch.setattr(
+        agent.provider, "stream", _record_summary(requests, fail_first=True, calls=calls)
+    )
 
     events = [e async for e in agent.run("hi")]
 
@@ -218,6 +227,8 @@ async def test_aborted_compaction_does_not_suppress_subsequent_retry(
     assert len(compactions) == 2
     assert compactions[0].aborted is True
     assert compactions[1].aborted is False
+    # Exhausted small windows leave max_tokens unset (provider default).
+    assert all(call["max_tokens"] is None for call in calls)
     # Both attempts used the same prompt on the current compacted view.
     expected_prompt = UPDATE_SUMMARIZATION_PROMPT if seeded else SUMMARIZATION_PROMPT
     assert len(requests) == 2
