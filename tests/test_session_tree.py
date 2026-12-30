@@ -117,6 +117,19 @@ def test_branch_switches_resolve_independent_boundaries(tmp_path, monkeypatch):
     assert boundary_b_again.effective_start_index == 1
     assert boundary_b_again.invalid_references == ()
 
+    assert session.session_file is not None
+    for leaf, summary, ids in (
+        (root_id, None, [root_id]),
+        (compaction_a, "A", []),
+        (compaction_b, "B", [user_b]),
+    ):
+        session.move_to(leaf)
+        loaded = Session.load(session.session_file)
+        assert loaded.compacted_view == session.compacted_view
+        assert loaded.messages == session.messages
+        assert loaded.compacted_view.summary == summary
+        assert [e.id for e in loaded.compacted_view.message_entries] == ids
+
 
 def test_consecutive_explicit_id_cuts_across_turns():
     session = Session.in_memory(provider="openai", model_id="gpt-test")

@@ -4,7 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
-- No changes yet.
+### Fixed
+
+- Restore retained messages and tool results after compaction and warn on invalid retention references when loading sessions.
 
 ## 26.12.29.1 - 2026-12-29
 

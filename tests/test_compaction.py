@@ -1197,6 +1197,55 @@ class TestSessionCompactedMessages:
 
 
 class TestCompactionPersistence:
+    def test_retained_tool_turn_across_compactions(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(Session, "get_sessions_dir", staticmethod(lambda _cwd: tmp_path))
+        session = Session.create(str(tmp_path))
+        old = UserMessage(content="old")
+        session.append_message(old)
+        user = UserMessage(content="read")
+        call = AssistantMessage(
+            content=[ToolCall(id="t1", name="read", arguments={"path": "file.txt"})],
+            stop_reason=StopReason.TOOL_USE,
+        )
+        result = ToolResultMessage(
+            tool_call_id="t1", tool_name="read", content=[TextContent(text="contents")]
+        )
+        user_id = session.append_message(user)
+        call_id = session.append_message(call)
+        result_id = session.append_message(result)
+        session.append_compaction(summary="first", kept_from_entry_id=user_id, tokens_before=100)
+        middle = UserMessage(content="middle")
+        middle_id = session.append_message(middle)
+        session.append_compaction(summary="latest", kept_from_entry_id=user_id, tokens_before=120)
+        newer = UserMessage(content="newer")
+        newer_id = session.append_message(newer)
+
+        assert session.session_file is not None
+        loaded = Session.load(session.session_file)
+        assert loaded.compacted_view == session.compacted_view
+        for current in (session, loaded):
+            view = current.compacted_view
+            assert view.summary == "latest"
+            assert [e.id for e in view.message_entries] == [
+                user_id,
+                call_id,
+                result_id,
+                middle_id,
+                newer_id,
+            ]
+            assert current.messages == [
+                UserMessage(content="What did we do so far?"),
+                AssistantMessage(
+                    content=[TextContent(text="latest")], stop_reason=StopReason.STOP
+                ),
+                user,
+                call,
+                result,
+                middle,
+                newer,
+            ]
+            assert current.all_messages == [old, user, call, result, middle, newer]
+
     def test_compaction_entry_round_trip(self, tmp_path, monkeypatch):
         monkeypatch.setattr("kon.session.Session.get_sessions_dir", lambda cwd: tmp_path)
 

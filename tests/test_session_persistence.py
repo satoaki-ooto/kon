@@ -880,7 +880,7 @@ def test_resumed_session_without_assistant_reply_appends_immediately(
     assert [e.id for e in loaded.entries] == ["msg-1", "cmp-1", new_user, assistant_id]
 
 
-def test_resumed_session_compaction_before_assistant_appends_immediately(v1_session_path):
+def test_resumed_session_compaction_before_assistant_appends_immediately(v1_session_path, caplog):
     session = Session.load(v1_session_path)
     original = v1_session_path.read_bytes()
 
@@ -897,6 +897,13 @@ def test_resumed_session_compaction_before_assistant_appends_immediately(v1_sess
     assert saved.startswith(original)
     loaded = Session.load(v1_session_path)
     assert [e.id for e in loaded.entries] == ["msg-1", "cmp-1", compaction_id, assistant_id]
+    assert loaded.messages == session.messages
+    assert [e.id for e in loaded.compacted_view.message_entries] == [assistant_id]
+    assert len(loaded.messages) == 3
+    assert len(caplog.messages) == 1
+    assert compaction_id in caplog.messages[0]
+    assert "msg-1" in caplog.messages[0]
+    assert "before_previous_boundary" in caplog.messages[0]
 
 
 def test_handoff_source_session_flush_appends_forward_link_once(v1_session_path):
@@ -1459,3 +1466,19 @@ def test_v1_session_mixed_compaction_entries_reload_with_byte_prefix(v1_session_
     assert isinstance(new_kept, CompactionEntry)
     assert new_kept.id == kept_id
     assert new_kept.kept_from_entry_id == "msg-1"
+
+
+def test_v1_header_restores_only_turns_after_keep_nothing(v1_session_path):
+    session = Session.load(v1_session_path)
+    session.append_message(UserMessage(content="discard"))
+    session.append_compaction(summary="reset", kept_from_entry_id=None, tokens_before=600)
+    retained = UserMessage(content="retain")
+    retained_id = session.append_message(retained)
+    session.append_compaction(summary="latest", kept_from_entry_id=retained_id, tokens_before=700)
+
+    loaded = Session.load(v1_session_path)
+    assert loaded.compacted_view == session.compacted_view
+    assert loaded.messages == session.messages
+    assert loaded.compacted_view.summary == "latest"
+    assert [e.id for e in loaded.compacted_view.message_entries] == [retained_id]
+    assert loaded.messages[2:] == [retained]
