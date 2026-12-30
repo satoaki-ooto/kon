@@ -1,9 +1,10 @@
 import asyncio
 import json
 import tomllib
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterable
 from importlib import resources
 from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 from conftest import NonSelfClosingStream, non_self_closing_stream, scripted_stream
@@ -15,15 +16,18 @@ from kon.core.compaction import (
     FIXED_COMPACTION_OVERHEAD_TOKENS,
     SUMMARIZATION_PROMPT,
     UPDATE_SUMMARIZATION_PROMPT,
+    RetentionPlan,
     calculate_request_budget,
     fit_output_tokens,
     generate_summary,
     is_overflow,
     retained_turn_budget,
+    select_recent_context,
     summary_max_tokens,
     summary_output_cap,
 )
 from kon.core.token_estimation import (
+    ContextCalibration,
     calibrate_context,
     estimate_history_tokens,
     estimate_text_tokens,
@@ -38,6 +42,7 @@ from kon.core.types import (
     StreamPart,
     TextContent,
     TextPart,
+    ThinkingContent,
     ThinkPart,
     ToolCall,
     ToolCallDelta,
@@ -47,11 +52,19 @@ from kon.core.types import (
     Usage,
     UserMessage,
 )
+from kon.llm.base import BaseProvider
 from kon.llm.models import get_model
 from kon.llm.providers.mock import MockProvider
 from kon.loop import Agent, AgentConfig
 from kon.runtime import ConversationRuntime
-from kon.session import CompactedView, CompactionEntry, Session
+from kon.session import (
+    CompactedView,
+    CompactionEntry,
+    MessageEntry,
+    RetentionBoundary,
+    Session,
+    build_compacted_view,
+)
 from kon.tools import get_tool_definitions, get_tools
 from kon.ui.commands import CommandsMixin
 
@@ -1402,6 +1415,773 @@ class TestCompactedView:
 
         assert loaded.compacted_view == session.compacted_view
         assert loaded.messages == session.messages
+
+
+# ---------------------------------------------------------------------------
+# select_recent_context tests
+# ---------------------------------------------------------------------------
+
+
+def _selector_calibration(observed: int = 0, denominator: int = 0) -> ContextCalibration:
+    """Uncalibrated (scale 1.0) unless observed/denominator widen the scale."""
+    return ContextCalibration(
+        observed_tokens=observed, denominator_tokens=denominator, view_tokens=0, overhead_tokens=0
+    )
+
+
+def _selector_boundary(*, compacted: bool) -> RetentionBoundary:
+    if not compacted:
+        return RetentionBoundary(
+            latest_compaction=None, latest_compaction_index=None, effective_start_index=0
+        )
+    return RetentionBoundary(
+        latest_compaction=CompactionEntry(
+            id="cmp-1",
+            parent_id=None,
+            timestamp="t",
+            summary="summary",
+            kept_from_entry_id=None,
+            tokens_before=1,
+        ),
+        latest_compaction_index=0,
+        effective_start_index=0,
+    )
+
+
+def _selector_pair(summary: str = "summary") -> tuple[Message, ...]:
+    return (
+        UserMessage(content="What did we do so far?"),
+        AssistantMessage(content=[TextContent(text=summary)], stop_reason=StopReason.STOP),
+    )
+
+
+_SELECTOR_BOUNDARY_DEFAULT = object()
+
+
+def _selector_view(
+    summary_messages: Any,
+    message_entries: Any,
+    *,
+    compacted: bool,
+    boundary: Any = _SELECTOR_BOUNDARY_DEFAULT,
+) -> CompactedView:
+    return CompactedView(
+        summary_messages=summary_messages,
+        message_entries=message_entries,
+        boundary=(
+            _selector_boundary(compacted=compacted)
+            if boundary is _SELECTOR_BOUNDARY_DEFAULT
+            else boundary
+        ),
+    )
+
+
+def _selector_entry(entry_id: str, message: Message) -> MessageEntry:
+    return MessageEntry(id=entry_id, parent_id=None, timestamp="t", message=message)
+
+
+def _simple_view() -> CompactedView:
+    return _selector_view(
+        (),
+        (
+            _selector_entry("u1", UserMessage(content="question")),
+            _selector_entry("a1", AssistantMessage(content=[TextContent(text="answer")])),
+        ),
+        compacted=False,
+    )
+
+
+def _calibration_with_estimate(value: Any) -> ContextCalibration:
+    class _Cal(ContextCalibration):
+        def estimate_messages(self, messages: Iterable[Message]) -> Any:
+            return value
+
+    return _Cal(observed_tokens=0, denominator_tokens=0, view_tokens=0, overhead_tokens=0)
+
+
+def _invalid_view_cases() -> list[tuple[str, Any]]:
+    pair = _selector_pair()
+    user = UserMessage(content="question")
+    assistant = AssistantMessage(content=[TextContent(text="answer")])
+    return [
+        ("non-view-string", "not a view"),
+        ("non-view-none", None),
+        (
+            "non-view-namespace",
+            SimpleNamespace(summary_messages=(), message_entries=(), boundary=None),
+        ),
+        ("summary-without-compaction", _selector_view((user,), (), compacted=False)),
+        ("missing-summary-pair", _selector_view((), (), compacted=True)),
+        (
+            "single-summary-message",
+            _selector_view((UserMessage(content="What did we do so far?"),), (), compacted=True),
+        ),
+        ("three-summary-messages", _selector_view((*pair, user), (), compacted=True)),
+        ("summary-wrong-types", _selector_view((assistant, user), (), compacted=True)),
+        ("summary-not-tuple", _selector_view(list(pair), (), compacted=True)),
+        ("summary-non-message", _selector_view((user, "oops"), (), compacted=True)),
+        ("entries-not-tuple", _selector_view((), [_selector_entry("u1", user)], compacted=False)),
+        (
+            "entries-non-message-entry",
+            _selector_view((), (user, _selector_entry("a1", assistant)), compacted=False),
+        ),
+        (
+            "entry-non-string-id",
+            _selector_view(
+                (),
+                (
+                    MessageEntry.model_construct(
+                        id=123, parent_id=None, timestamp="t", message=user
+                    ),
+                ),
+                compacted=False,
+            ),
+        ),
+        (
+            "entry-invalid-message",
+            _selector_view(
+                (),
+                (
+                    MessageEntry.model_construct(
+                        id="e1", parent_id=None, timestamp="t", message="not a message"
+                    ),
+                ),
+                compacted=False,
+            ),
+        ),
+        ("bad-boundary-type", _selector_view((), (), compacted=False, boundary=SimpleNamespace())),
+        (
+            "bad-latest-compaction",
+            _selector_view(
+                pair,
+                (),
+                compacted=False,
+                boundary=RetentionBoundary(
+                    latest_compaction=cast(Any, "not a compaction"),
+                    latest_compaction_index=None,
+                    effective_start_index=0,
+                ),
+            ),
+        ),
+    ]
+
+
+class TestSelectRecentContext:
+    """Offline tests for the pure recent-context boundary selector (#52)."""
+
+    @staticmethod
+    def _calibration(observed: int = 0, denominator: int = 0) -> ContextCalibration:
+        return _selector_calibration(observed, denominator)
+
+    @staticmethod
+    def _entry(entry_id: str, message: Message) -> MessageEntry:
+        return _selector_entry(entry_id, message)
+
+    @staticmethod
+    def _view(
+        entries: tuple[MessageEntry, ...] | list[MessageEntry],
+        *,
+        compacted: bool = False,
+        summary: str = "summary",
+    ) -> CompactedView:
+        return CompactedView(
+            summary_messages=_selector_pair(summary) if compacted else (),
+            message_entries=tuple(entries),
+            boundary=_selector_boundary(compacted=compacted),
+        )
+
+    @staticmethod
+    def _index_of(entries: tuple[MessageEntry, ...], entry_id: str) -> int:
+        return next(i for i, entry in enumerate(entries) if entry.id == entry_id)
+
+    @staticmethod
+    def _suffix_estimate(
+        calibration: ContextCalibration, entries: tuple[MessageEntry, ...], index: int
+    ) -> int:
+        return calibration.estimate_messages(tuple(entry.message for entry in entries[index:]))
+
+    @staticmethod
+    def _assert_partition(plan: RetentionPlan, view: CompactedView) -> None:
+        assert [*plan.summary_messages, *plan.retained_messages] == view.messages
+        if plan.kept_from_entry_id is None:
+            assert plan.retained_entries == ()
+            assert plan.summary_messages == tuple(view.messages)
+        else:
+            assert plan.retained_entries
+            assert plan.retained_entries[0].id == plan.kept_from_entry_id
+            assert isinstance(plan.retained_entries[0].message, UserMessage)
+            assert len(plan.summary_messages) > len(view.summary_messages)
+
+    @staticmethod
+    def _three_turn_session() -> tuple[Session, str, str]:
+        session = Session.in_memory()
+        session.append_message(UserMessage(content="first question"))
+        session.append_message(AssistantMessage(content=[TextContent(text="first answer")]))
+        u2 = session.append_message(UserMessage(content="second question"))
+        session.append_message(AssistantMessage(content=[TextContent(text="second answer")]))
+        u3 = session.append_message(UserMessage(content="third question"))
+        session.append_message(AssistantMessage(content=[TextContent(text="third answer")]))
+        return session, u2, u3
+
+    # (a) exact fit, one token over, multiple candidates with scale > 1.0,
+    #     and previously retained multi-turn views
+
+    def test_exact_fit_selects_oldest_fitting_turn(self):
+        session, u2, _ = self._three_turn_session()
+        view = session.compacted_view
+        cal = self._calibration()
+        entries = view.message_entries
+        cut = self._index_of(entries, u2)
+        budget = self._suffix_estimate(cal, entries, cut)
+        # The older turn's suffix must exceed the budget, or the cut moves back.
+        assert self._suffix_estimate(cal, entries, 0) > budget
+
+        plan = select_recent_context(view, cal, budget)
+
+        assert isinstance(plan, RetentionPlan)
+        assert isinstance(plan.summary_messages, tuple)
+        assert isinstance(plan.retained_entries, tuple)
+        assert plan.kept_from_entry_id == u2
+        assert plan.retained_entries == entries[cut:]
+        assert plan.retained_messages == tuple(entry.message for entry in entries[cut:])
+        assert plan.summary_messages == tuple(view.messages[:cut])
+        self._assert_partition(plan, view)
+
+    def test_one_token_over_budget_moves_cut_to_newer_turn(self):
+        session, u2, u3 = self._three_turn_session()
+        view = session.compacted_view
+        cal = self._calibration()
+        entries = view.message_entries
+        cut = self._index_of(entries, u2)
+        budget = self._suffix_estimate(cal, entries, cut) - 1
+        # The two-turn suffix no longer fits; the latest single turn still does.
+        assert self._suffix_estimate(cal, entries, cut) == budget + 1
+        assert self._suffix_estimate(cal, entries, self._index_of(entries, u3)) <= budget
+
+        plan = select_recent_context(view, cal, budget)
+
+        assert plan.kept_from_entry_id == u3
+        assert plan.retained_entries == entries[self._index_of(entries, u3) :]
+        assert plan.summary_messages == tuple(view.messages[: self._index_of(entries, u3)])
+        self._assert_partition(plan, view)
+
+    def test_multiple_candidates_oldest_fitting_with_scaled_calibration(self):
+        session = Session.in_memory()
+        u1 = session.append_message(UserMessage(content="a"))
+        session.append_message(AssistantMessage(content=[TextContent(text="b")]))
+        u2 = session.append_message(UserMessage(content="c"))
+        session.append_message(AssistantMessage(content=[TextContent(text="d")]))
+        session.append_message(UserMessage(content="e"))
+        session.append_message(AssistantMessage(content=[TextContent(text="f")]))
+        view = session.compacted_view
+        # observed/denominator = 3/2 scales every estimate by 1.5 via a single
+        # integer ceiling over the whole suffix (raw suffix estimates 6/4/2
+        # become 9/6/3). Per-message rounding would give 8 for the middle
+        # suffix and wrongly move the cut to the newest turn.
+        cal = self._calibration(observed=3, denominator=2)
+        entries = view.message_entries
+        i1 = self._index_of(entries, u1)
+        i2 = self._index_of(entries, u2)
+        assert self._suffix_estimate(cal, entries, i1) == 9
+        assert self._suffix_estimate(cal, entries, i2) == 6
+        budget = 6
+
+        plan = select_recent_context(view, cal, budget)
+
+        assert plan.kept_from_entry_id == u2
+        assert plan.retained_entries == entries[i2:]
+        self._assert_partition(plan, view)
+
+    def test_previously_retained_turns_boundaries(self):
+        session = Session.in_memory()
+        ua = session.append_message(UserMessage(content="ua question"))
+        session.append_message(AssistantMessage(content=[TextContent(text="ua answer")]))
+        ub = session.append_message(UserMessage(content="ub question"))
+        session.append_message(AssistantMessage(content=[TextContent(text="ub answer")]))
+        session.append_compaction(summary="prev summary", kept_from_entry_id=ua, tokens_before=10)
+        session.append_message(UserMessage(content="uc question"))
+        session.append_message(AssistantMessage(content=[TextContent(text="uc answer")]))
+        session.append_message(UserMessage(content="ud question"))
+        session.append_message(AssistantMessage(content=[TextContent(text="ud answer")]))
+
+        view = session.compacted_view
+        cal = self._calibration()
+        entries = view.message_entries
+        # The previous compaction retained the U_a..U_d real turns; U_a sits at
+        # index 0 and the synthetic summary pair heads summary_messages.
+        assert entries[0].id == ua
+        assert self._index_of(entries, ub) == 2
+        assert isinstance(entries[0].message, UserMessage)
+        pair = _selector_pair("prev summary")
+        assert view.summary_messages == pair
+
+        # (i) Budget fits from the non-first previously retained U_b: U_a's turn
+        # stays in the summary input next to the previous pair, exactly once.
+        ib = self._index_of(entries, ub)
+        budget_b = self._suffix_estimate(cal, entries, ib)
+        assert self._suffix_estimate(cal, entries, 0) > budget_b
+        plan = select_recent_context(view, cal, budget_b)
+        assert plan.kept_from_entry_id == ub
+        assert plan.summary_messages == (
+            *pair,
+            UserMessage(content="ua question"),
+            AssistantMessage(content=[TextContent(text="ua answer")]),
+        )
+        assert plan.retained_entries == entries[ib:]
+        self._assert_partition(plan, view)
+
+        # (ii) Budget fits all the way back to U_a at index 0: all-turns-fit
+        # returns no retention instead of re-summarizing the old pair alone.
+        plan_all = select_recent_context(view, cal, self._suffix_estimate(cal, entries, 0))
+        assert plan_all.kept_from_entry_id is None
+        assert plan_all.retained_entries == ()
+        assert plan_all.summary_messages == tuple(view.messages)
+        self._assert_partition(plan_all, view)
+
+    # (b) no-retention cases
+
+    @pytest.mark.parametrize("keep_budget", [0, -1, -500])
+    def test_non_positive_budget_returns_no_retention(self, keep_budget: int):
+        session, _, _ = self._three_turn_session()
+        view = session.compacted_view
+        plan = select_recent_context(view, self._calibration(), keep_budget)
+        assert plan.kept_from_entry_id is None
+        assert plan.retained_entries == ()
+        assert plan.retained_messages == ()
+        assert plan.summary_messages == tuple(view.messages)
+
+    def test_oversized_latest_turn_returns_no_retention(self):
+        session, _, u3 = self._three_turn_session()
+        view = session.compacted_view
+        cal = self._calibration()
+        entries = view.message_entries
+        latest = self._index_of(entries, u3)
+        budget = self._suffix_estimate(cal, entries, latest) - 1
+        assert self._suffix_estimate(cal, entries, latest) > budget >= 0
+
+        plan = select_recent_context(view, cal, budget)
+
+        assert plan.kept_from_entry_id is None
+        assert plan.retained_entries == ()
+        assert plan.summary_messages == tuple(view.messages)
+        self._assert_partition(plan, view)
+
+    def test_no_user_message_boundary_returns_no_retention(self):
+        # Previous summary pair plus only leading Assistant/ToolResult entries.
+        session = Session.in_memory()
+        session.append_message(UserMessage(content="old"))
+        session.append_compaction(summary="reset", kept_from_entry_id=None, tokens_before=1)
+        session.append_message(
+            AssistantMessage(
+                content=[ToolCall(id="t1", name="read", arguments={"path": "f"})],
+                stop_reason=StopReason.TOOL_USE,
+            )
+        )
+        session.append_message(
+            ToolResultMessage(
+                tool_call_id="t1", tool_name="read", content=[TextContent(text="done")]
+            )
+        )
+        view = session.compacted_view
+        assert view.summary_messages == _selector_pair("reset")
+        assert all(not isinstance(entry.message, UserMessage) for entry in view.message_entries)
+
+        plan = select_recent_context(view, self._calibration(), 10_000)
+
+        assert plan.kept_from_entry_id is None
+        assert plan.retained_entries == ()
+        assert plan.summary_messages == tuple(view.messages)
+        self._assert_partition(plan, view)
+
+        # No summary pair and no UserMessage at all.
+        plain = Session.in_memory()
+        plain.append_message(AssistantMessage(content=[TextContent(text="mid answer")]))
+        plain.append_message(
+            ToolResultMessage(
+                tool_call_id="t1", tool_name="read", content=[TextContent(text="done")]
+            )
+        )
+        plain_view = plain.compacted_view
+        plan_plain = select_recent_context(plain_view, self._calibration(), 10_000)
+        assert plan_plain.kept_from_entry_id is None
+        assert plan_plain.summary_messages == tuple(plain_view.messages)
+        self._assert_partition(plan_plain, plain_view)
+
+    def test_empty_message_entries_returns_no_retention(self):
+        empty = Session.in_memory().compacted_view
+        assert empty.message_entries == ()
+        plan = select_recent_context(empty, self._calibration(), 100)
+        assert plan.kept_from_entry_id is None
+        assert plan.retained_entries == ()
+        assert plan.summary_messages == ()
+
+        session = Session.in_memory()
+        session.append_message(UserMessage(content="old"))
+        session.append_compaction(summary="reset", kept_from_entry_id=None, tokens_before=1)
+        compacted_empty = session.compacted_view
+        assert compacted_empty.message_entries == ()
+        plan_compacted = select_recent_context(compacted_empty, self._calibration(), 100)
+        assert plan_compacted.kept_from_entry_id is None
+        assert plan_compacted.retained_entries == ()
+        assert plan_compacted.summary_messages == tuple(compacted_empty.messages)
+        self._assert_partition(plan_compacted, compacted_empty)
+
+    # (c) leading non-UserMessage entries before the first UserMessage
+
+    def test_leading_non_user_entries_cut_at_first_user_message(self):
+        session = Session.in_memory()
+        session.append_message(UserMessage(content="old"))
+        session.append_compaction(summary="reset", kept_from_entry_id=None, tokens_before=1)
+        session.append_message(
+            AssistantMessage(
+                content=[ToolCall(id="t1", name="read", arguments={"path": "f.txt"})],
+                stop_reason=StopReason.TOOL_USE,
+            )
+        )
+        session.append_message(
+            ToolResultMessage(
+                tool_call_id="t1", tool_name="read", content=[TextContent(text="contents")]
+            )
+        )
+        u_next = session.append_message(UserMessage(content="next question"))
+        session.append_message(AssistantMessage(content=[TextContent(text="next answer")]))
+
+        view = session.compacted_view
+        cal = self._calibration()
+        entries = view.message_entries
+        k = self._index_of(entries, u_next)
+        assert k == 2
+        assert not isinstance(entries[0].message, UserMessage)
+        assert not isinstance(entries[1].message, UserMessage)
+        budget = self._suffix_estimate(cal, entries, k)
+
+        plan = select_recent_context(view, cal, budget)
+
+        assert plan.kept_from_entry_id == u_next
+        assert plan.summary_messages == (
+            *_selector_pair("reset"),
+            entries[0].message,
+            entries[1].message,
+        )
+        assert plan.retained_entries == entries[k:]
+        self._assert_partition(plan, view)
+
+    def test_leading_non_user_entries_without_prior_summary(self):
+        view = self._view(
+            [
+                self._entry("a1", AssistantMessage(content=[TextContent(text="mid answer")])),
+                self._entry(
+                    "r1",
+                    ToolResultMessage(
+                        tool_call_id="t1", tool_name="read", content=[TextContent(text="done")]
+                    ),
+                ),
+                self._entry("u1", UserMessage(content="question")),
+                self._entry("a2", AssistantMessage(content=[TextContent(text="reply")])),
+            ],
+            compacted=False,
+        )
+        cal = self._calibration()
+        entries = view.message_entries
+        budget = self._suffix_estimate(cal, entries, 2)
+
+        plan = select_recent_context(view, cal, budget)
+
+        assert plan.kept_from_entry_id == "u1"
+        assert plan.summary_messages == tuple(view.messages[:2])
+        assert plan.retained_entries == entries[2:]
+        self._assert_partition(plan, view)
+
+    # (d) all-turns-fit boundary
+
+    def test_all_turns_fit_without_earlier_summary_returns_no_retention(self):
+        session, _, _ = self._three_turn_session()
+        view = session.compacted_view
+        cal = self._calibration()
+        assert view.summary_messages == ()
+        budget = self._suffix_estimate(cal, view.message_entries, 0)
+
+        plan = select_recent_context(view, cal, budget)
+
+        assert plan.kept_from_entry_id is None
+        assert plan.retained_entries == ()
+        assert plan.summary_messages == tuple(view.messages)
+        self._assert_partition(plan, view)
+
+    def test_all_turns_fit_with_earlier_summary_returns_no_retention(self):
+        session = Session.in_memory()
+        session.append_message(UserMessage(content="old"))
+        session.append_compaction(summary="reset", kept_from_entry_id=None, tokens_before=1)
+        session.append_message(UserMessage(content="first"))
+        session.append_message(AssistantMessage(content=[TextContent(text="one")]))
+        session.append_message(UserMessage(content="second"))
+        session.append_message(AssistantMessage(content=[TextContent(text="two")]))
+        view = session.compacted_view
+        cal = self._calibration()
+        assert view.summary_messages == _selector_pair("reset")
+        budget = self._suffix_estimate(cal, view.message_entries, 0)
+
+        plan = select_recent_context(view, cal, budget)
+
+        assert plan.kept_from_entry_id is None
+        assert plan.retained_entries == ()
+        assert plan.summary_messages == tuple(view.messages)
+        self._assert_partition(plan, view)
+
+    # (e) tool pairs and thinking blocks stay intact on their turn's side
+
+    def test_tool_pairs_and_thinking_blocks_stay_intact(self):
+        session = Session.in_memory()
+        session.append_message(UserMessage(content="first"))
+        session.append_message(AssistantMessage(content=[TextContent(text="first answer")]))
+        thinking = ThinkingContent(thinking="deep reasoning " * 20, signature="sig-abc")
+        u2 = session.append_message(UserMessage(content="second"))
+        a2 = AssistantMessage(
+            content=[
+                thinking,
+                TextContent(text="let me check"),
+                ToolCall(id="t1", name="read", arguments={"path": "f.txt"}),
+            ],
+            stop_reason=StopReason.TOOL_USE,
+        )
+        session.append_message(a2)
+        session.append_message(
+            ToolResultMessage(
+                tool_call_id="t1", tool_name="read", content=[TextContent(text="contents")]
+            )
+        )
+        view = session.compacted_view
+        cal = self._calibration()
+        entries = view.message_entries
+        i2 = self._index_of(entries, u2)
+        budget = self._suffix_estimate(cal, entries, i2)
+
+        plan = select_recent_context(view, cal, budget)
+
+        assert plan.kept_from_entry_id == u2
+        assert plan.retained_entries == entries[i2:]
+        # The tool call, its result, and the signed thinking block are all on
+        # the retained side of the cut, preserved verbatim.
+        retained_assistant = plan.retained_messages[1]
+        assert retained_assistant == a2
+        think = next(
+            block for block in retained_assistant.content if isinstance(block, ThinkingContent)
+        )
+        assert think.thinking == "deep reasoning " * 20
+        assert think.signature == "sig-abc"
+        assert any(isinstance(block, ToolCall) for block in retained_assistant.content)
+        assert isinstance(plan.retained_messages[2], ToolResultMessage)
+        assert plan.retained_messages[2].tool_call_id == "t1"
+        assert plan.summary_messages == tuple(view.messages[:i2])
+        self._assert_partition(plan, view)
+
+        # Thinking text is charged inside the calibrated suffix estimate: one
+        # token less than the exact fit leaves the latest turn oversized and,
+        # with no newer UserMessage, yields no retention at all.
+        tight = budget - 1
+        assert self._suffix_estimate(cal, entries, i2) > tight >= 0
+        tight_plan = select_recent_context(view, cal, tight)
+        assert tight_plan.kept_from_entry_id is None
+        assert tight_plan.retained_entries == ()
+        self._assert_partition(tight_plan, view)
+
+    # (f) invalid inputs raise ValueError before any plan is returned
+
+    @pytest.mark.parametrize("keep_budget", [0, 10])
+    @pytest.mark.parametrize(
+        "bad_view", [pytest.param(view, id=name) for name, view in _invalid_view_cases()]
+    )
+    def test_invalid_view_raises_value_error(self, bad_view: Any, keep_budget: int):
+        with pytest.raises(ValueError):
+            select_recent_context(bad_view, _selector_calibration(), keep_budget)
+
+    @pytest.mark.parametrize("keep_budget", [0, 10])
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("observed_tokens", -1),
+            ("denominator_tokens", -1),
+            ("view_tokens", -1),
+            ("overhead_tokens", -1),
+            ("observed_tokens", True),
+            ("denominator_tokens", 1.5),
+            ("view_tokens", "10"),
+            ("overhead_tokens", None),
+        ],
+    )
+    def test_invalid_calibration_field_raises_value_error(
+        self, field: str, value: Any, keep_budget: int
+    ):
+        calibration = _selector_calibration()
+        object.__setattr__(calibration, field, value)
+        with pytest.raises(ValueError):
+            select_recent_context(_simple_view(), calibration, keep_budget)
+
+    @pytest.mark.parametrize(
+        "calibration",
+        [
+            pytest.param(None, id="none"),
+            pytest.param("calibration", id="string"),
+            pytest.param(42, id="int"),
+            pytest.param(object(), id="object"),
+            pytest.param(
+                SimpleNamespace(
+                    observed_tokens=0, denominator_tokens=0, view_tokens=0, overhead_tokens=0
+                ),
+                id="namespace",
+            ),
+        ],
+    )
+    def test_non_context_calibration_raises_value_error(self, calibration: Any):
+        with pytest.raises(ValueError):
+            select_recent_context(_simple_view(), calibration, 10)
+
+    @pytest.mark.parametrize("bad_value", [-1, 1.5, "x", None, True])
+    def test_invalid_suffix_estimate_raises_value_error(self, bad_value: Any):
+        with pytest.raises(ValueError):
+            select_recent_context(_simple_view(), _calibration_with_estimate(bad_value), 10)
+
+    @pytest.mark.parametrize("keep_budget", [True, False, 1.5, "10", None, [10]])
+    def test_non_int_keep_budget_raises_value_error(self, keep_budget: Any):
+        with pytest.raises(ValueError):
+            select_recent_context(_simple_view(), _selector_calibration(), keep_budget)
+
+    def test_empty_cut_boundary_id_raises_value_error(self):
+        view = self._view(
+            [
+                self._entry("u1", UserMessage(content="aaa")),
+                self._entry("a1", AssistantMessage(content=[TextContent(text="bbb")])),
+                self._entry("", UserMessage(content="ccc")),
+                self._entry("a2", AssistantMessage(content=[TextContent(text="ddd")])),
+            ],
+            compacted=False,
+        )
+        cal = self._calibration()
+        entries = view.message_entries
+        budget = self._suffix_estimate(cal, entries, 2)
+        assert self._suffix_estimate(cal, entries, 0) > budget
+
+        with pytest.raises(ValueError):
+            select_recent_context(view, cal, budget)
+
+    def test_duplicate_cut_boundary_id_raises_value_error(self):
+        view = self._view(
+            [
+                self._entry("dup", UserMessage(content="aaa")),
+                self._entry("a1", AssistantMessage(content=[TextContent(text="bbb")])),
+                self._entry("dup", UserMessage(content="ccc")),
+                self._entry("a2", AssistantMessage(content=[TextContent(text="ddd")])),
+            ],
+            compacted=False,
+        )
+        cal = self._calibration()
+        entries = view.message_entries
+        budget = self._suffix_estimate(cal, entries, 2)
+        assert self._suffix_estimate(cal, entries, 0) > budget
+
+        with pytest.raises(ValueError):
+            select_recent_context(view, cal, budget)
+
+    def test_unrelated_duplicate_and_whitespace_ids_do_not_block(self):
+        view = self._view(
+            [
+                self._entry("dup", UserMessage(content="old one")),
+                self._entry("dup", AssistantMessage(content=[TextContent(text="old two")])),
+                self._entry(" ", AssistantMessage(content=[TextContent(text="mid")])),
+                self._entry("ub", UserMessage(content="new question")),
+                self._entry("ab", AssistantMessage(content=[TextContent(text="new answer")])),
+                self._entry("uc", UserMessage(content="newer question")),
+                self._entry("ac", AssistantMessage(content=[TextContent(text="newer answer")])),
+            ],
+            compacted=False,
+        )
+        cal = self._calibration()
+        entries = view.message_entries
+        budget = self._suffix_estimate(cal, entries, 3)
+        assert self._suffix_estimate(cal, entries, 0) > budget
+
+        plan = select_recent_context(view, cal, budget)
+
+        assert plan.kept_from_entry_id == "ub"
+        assert plan.retained_entries == entries[3:]
+        assert plan.summary_messages == tuple(view.messages[:3])
+        self._assert_partition(plan, view)
+
+    # (g) a keep-nothing view with historical invalid_references is accepted
+
+    def test_view_with_invalid_references_is_accepted(self):
+        session = Session.in_memory()
+        session.append_message(UserMessage(content="old"))
+        session.append_message(AssistantMessage(content=[TextContent(text="old answer")]))
+        session.append_compaction(
+            summary="reset", kept_from_entry_id="missing-id", tokens_before=10
+        )
+        session.append_message(UserMessage(content="first"))
+        session.append_message(AssistantMessage(content=[TextContent(text="one")]))
+        u2 = session.append_message(UserMessage(content="second"))
+        session.append_message(AssistantMessage(content=[TextContent(text="two")]))
+
+        view = build_compacted_view(session.active_entries)
+        assert view.boundary.invalid_references
+
+        cal = self._calibration()
+        entries = view.message_entries
+        budget = self._suffix_estimate(cal, entries, self._index_of(entries, u2))
+
+        plan = select_recent_context(view, cal, budget)
+
+        assert plan.kept_from_entry_id == u2
+        assert plan.retained_entries == entries[self._index_of(entries, u2) :]
+        self._assert_partition(plan, view)
+
+    # (h) offline execution: no provider/persistence calls, inputs unchanged
+
+    def test_selection_is_offline_and_does_not_mutate_inputs(self, monkeypatch):
+        session, u2, _ = self._three_turn_session()
+        view = session.compacted_view
+        calibration = calibrate_context(session.active_entries, view.messages)
+        entries = view.message_entries
+        budget = self._suffix_estimate(calibration, entries, self._index_of(entries, u2))
+
+        entries_snapshot = [entry.model_dump_json() for entry in view.message_entries]
+        summary_snapshot = [message.model_dump_json() for message in view.summary_messages]
+        messages_snapshot = [message.model_dump_json() for message in view.messages]
+
+        def _forbidden(*args: Any, **kwargs: Any) -> None:
+            raise AssertionError("provider or persistence call during select_recent_context")
+
+        monkeypatch.setattr(Session, "_persist_entry", _forbidden)
+        monkeypatch.setattr(Session, "ensure_persisted", _forbidden)
+        monkeypatch.setattr(BaseProvider, "stream", _forbidden)
+        monkeypatch.setattr("kon.core.compaction.generate_summary", _forbidden)
+
+        plan = select_recent_context(view, calibration, budget)
+
+        assert plan.kept_from_entry_id == u2
+        assert [entry.model_dump_json() for entry in view.message_entries] == entries_snapshot
+        assert [message.model_dump_json() for message in view.summary_messages] == summary_snapshot
+        assert [message.model_dump_json() for message in view.messages] == messages_snapshot
+        self._assert_partition(plan, view)
+
+    def test_retained_turn_budget_output_drives_selection(self):
+        session, u2, _ = self._three_turn_session()
+        view = session.compacted_view
+        cal = self._calibration()
+        entries = view.message_entries
+        keep_budget = self._suffix_estimate(cal, entries, self._index_of(entries, u2))
+        budget = retained_turn_budget(
+            context_window=200_000,
+            max_output_tokens=16_384,
+            provider_max_tokens=16_384,
+            buffer_tokens=20_000,
+            keep_recent_tokens=keep_budget,
+        )
+        assert budget == keep_budget
+
+        plan = select_recent_context(view, cal, budget)
+
+        assert plan.kept_from_entry_id == u2
+        self._assert_partition(plan, view)
 
 
 # ---------------------------------------------------------------------------
