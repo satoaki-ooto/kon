@@ -63,7 +63,9 @@ def retained_turn_budget(
     if usable <= 0:
         return 0
 
-    remaining = usable - max(0, overhead_tokens) - output_reserve - FIXED_COMPACTION_OVERHEAD_TOKENS
+    remaining = (
+        usable - max(0, overhead_tokens) - output_reserve - FIXED_COMPACTION_OVERHEAD_TOKENS
+    )
     if remaining <= 0:
         return 0
 
