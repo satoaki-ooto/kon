@@ -146,9 +146,7 @@ def test_latest_interval_usage_stops_at_latest_compaction():
     session.append_message(
         AssistantMessage(content=[TextContent(text="old")], usage=Usage(input_tokens=999))
     )
-    session.append_compaction(
-        summary="sum", first_kept_entry_id=session.leaf_id or "", tokens_before=999
-    )
+    session.append_compaction(summary="sum", kept_from_entry_id=None, tokens_before=999)
     # Pre-compaction usage must not leak into the fresh interval.
     assert latest_interval_usage(session.active_entries) is None
     # A usage-less assistant after compaction still finds nothing before it.
@@ -332,9 +330,7 @@ def test_calibrate_context_ignores_retained_usage_before_fresh_observation():
     )
     session.append_message(old_user)
     session.append_message(old_assistant)
-    session.append_compaction(
-        summary="sum", first_kept_entry_id=session.leaf_id or "", tokens_before=999
-    )
+    session.append_compaction(summary="sum", kept_from_entry_id=None, tokens_before=999)
     session.append_message(UserMessage(content="new question"))
     # A v2-style view may retain pre-compaction messages; their usage is stale
     # and must not calibrate the fresh interval.
@@ -355,9 +351,7 @@ def test_calibrate_context_retained_messages_join_measured_view_after_observatio
     )
     session.append_message(old_user)
     session.append_message(old_assistant)
-    session.append_compaction(
-        summary="sum", first_kept_entry_id=session.leaf_id or "", tokens_before=999
-    )
+    session.append_compaction(summary="sum", kept_from_entry_id=None, tokens_before=999)
     session.append_message(UserMessage(content="new question"))  # 3 tokens
     session.append_message(
         AssistantMessage(content=[TextContent(text="new answer")], usage=Usage(input_tokens=38))
