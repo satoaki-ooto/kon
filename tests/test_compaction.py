@@ -1252,6 +1252,77 @@ async def test_manual_compaction_after_switch_model_uses_new_catalog_window(monk
 
 
 @pytest.mark.asyncio
+async def test_manual_compaction_after_switch_to_windowless_model_uses_default_window(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setattr("kon.session.Session.get_sessions_dir", lambda cwd: tmp_path)
+    rt = ConversationRuntime(
+        cwd=str(tmp_path),
+        model="deepseek-flash",
+        model_provider="deepseek",
+        api_key="test-key",
+        base_url="http://localhost:1/v1",
+        thinking_level="none",
+        tools=[],
+        context_window=None,
+    )
+    rt.initialize()
+    assert rt.agent is not None and rt.session is not None and rt.provider is not None
+    rt.prepare_for_run()
+    assert rt.agent.config.context_window == 1_000_000
+
+    # Sized so the default window leaves a small positive cap while the stale
+    # 1M window would allow the full fitted provider cap instead.
+    rt.session.append_message(UserMessage(content="x" * 760_000))
+    target = get_model("gpt-5.5", "openai-codex")
+    assert target is not None and target.context_window is None
+    rt.switch_model(target)
+    assert rt.model == "gpt-5.5"
+    assert rt.agent.config.context_window == 1_000_000  # stale on purpose
+
+    view = rt.session.messages
+    entries = list(rt.session.active_entries)
+    expected = calculate_request_budget(
+        active_entries=entries,
+        view_messages=view,
+        instruction=SUMMARIZATION_PROMPT,
+        context_window=kon_config.agent.default_context_window,
+        provider_max_tokens=rt.provider.config.max_tokens,
+        buffer_tokens=kon_config.compaction.buffer_tokens,
+        system_prompt=rt.agent.system_prompt,
+        tools=None,
+    )
+    stale_window = calculate_request_budget(
+        active_entries=entries,
+        view_messages=view,
+        instruction=SUMMARIZATION_PROMPT,
+        context_window=1_000_000,
+        provider_max_tokens=rt.provider.config.max_tokens,
+        buffer_tokens=kon_config.compaction.buffer_tokens,
+        system_prompt=rt.agent.system_prompt,
+        tools=None,
+    )
+    # The test only discriminates if the two windows give different budgets.
+    assert expected.max_tokens is not None
+    assert expected.max_tokens != stale_window.max_tokens
+
+    requests = []
+
+    async def record(messages, **kwargs):
+        requests.append((messages, kwargs))
+        return scripted_stream(TextPart(text="summary"), StreamDone(stop_reason=StopReason.STOP))
+
+    monkeypatch.setattr(rt.provider, "stream", record)
+    result = await rt.compact_now()
+
+    assert result.tokens_before == 0
+    assert len(requests) == 1
+    _, kwargs = requests[0]
+    assert kwargs["max_tokens"] == expected.max_tokens
+    assert kwargs["tools"] is None
+
+
+@pytest.mark.asyncio
 async def test_immediate_second_manual_compaction_reports_zero_but_still_clamps(
     monkeypatch, fake_chat
 ):

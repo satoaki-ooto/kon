@@ -552,8 +552,14 @@ class ConversationRuntime:
         model_info = _catalog_model(self.model, self.model_provider)
         if self.context_window is not None:
             return self.context_window
-        if model_info is not None and model_info.context_window is not None:
-            return model_info.context_window
+        if model_info is not None:
+            # Catalog None means the config default; agent.config.context_window
+            # may still hold the previous model's window after switch_model.
+            return (
+                model_info.context_window
+                if model_info.context_window is not None
+                else kon_config.agent.default_context_window
+            )
         if self.agent is not None and self.agent.config.context_window is not None:
             return self.agent.config.context_window
         return kon_config.agent.default_context_window
