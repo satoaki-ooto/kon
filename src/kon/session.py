@@ -5,7 +5,7 @@ Sessions are stored as append-only JSONL files. Each line is a JSON entry
 with a type field. The first line is always the session header.
 
 Structure:
-    {"type": "header", "id": "...", "version": 1, "timestamp": "...",
+    {"type": "header", "id": "...", "version": 2, "timestamp": "...",
      "cwd": "...", "system_prompt": "...", "tools": ["read", "edit", ...]}
     {"type": "message", "id": "...", "parent_id": "...", "timestamp": "...", "message": {...}}
     {"type": "message", "id": "...", "parent_id": "...", "timestamp": "...", "message": {...}}
@@ -23,7 +23,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator, model_validator
 
 from kon import get_config_dir
 
@@ -37,7 +37,8 @@ from .core.types import (
     UserMessage,
 )
 
-CURRENT_VERSION = 1
+MIN_SUPPORTED_VERSION = 1
+CURRENT_VERSION = 2
 _SKILL_TRIGGER_HEADER_RE = re.compile(r"^\[([a-z0-9-]+)\]\s*$")
 
 
@@ -54,6 +55,17 @@ class SessionHeader(BaseModel):
     system_prompt: str | None = None
     tools: list[str] | None = None
     initial_thinking_level: str = "high"
+
+    @field_validator("version", mode="before")
+    @classmethod
+    def _validate_version(cls, value: Any) -> Any:
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or not MIN_SUPPORTED_VERSION <= value <= CURRENT_VERSION
+        ):
+            raise ValueError(f"Unsupported session version: {value!r}")
+        return value
 
 
 class EntryBase(BaseModel):
@@ -82,9 +94,31 @@ class ModelChangeEntry(EntryBase):
 class CompactionEntry(EntryBase):
     type: Literal["compaction"] = "compaction"
     summary: str
-    first_kept_entry_id: str  # Retained for compaction metadata; messages use entry order.
+    kept_from_entry_id: str | None
     tokens_before: int
     details: dict[str, Any] | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _select_entry_format(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        normalized = dict(data)
+        if "kept_from_entry_id" in normalized:
+            value = normalized["kept_from_entry_id"]
+            if value is not None and not isinstance(value, str):
+                raise ValueError("kept_from_entry_id must be a string or null")
+            normalized.pop("first_kept_entry_id", None)
+            return normalized
+        if "first_kept_entry_id" in normalized:
+            value = normalized.pop("first_kept_entry_id")
+            if not isinstance(value, str):
+                raise ValueError("legacy first_kept_entry_id must be a string")
+            normalized["kept_from_entry_id"] = None
+            return normalized
+        raise ValueError(
+            "CompactionEntry requires 'kept_from_entry_id' or legacy 'first_kept_entry_id'"
+        )
 
 
 class CustomMessageEntry(EntryBase):
@@ -277,22 +311,23 @@ class Session:
         if not has_assistant:
             return
 
-        # If earlier entries were skipped (e.g., pre-assistant user/custom messages),
-        # rewrite to include the full sequence before appending incrementally again.
-        if self._persisted_entries_count < len(self._entries) - 1:
-            self._write_all()
-            self._flushed = True
-            self._persisted_entries_count = len(self._entries)
+        self._flush()
+
+    def _flush(self) -> None:
+        if not self._session_file:
             return
 
         if not self._flushed:
             self._write_all()
             self._flushed = True
             self._persisted_entries_count = len(self._entries)
-        else:
+            return
+
+        if self._persisted_entries_count < len(self._entries):
             with open(self._session_file, "a", encoding="utf-8") as f:
-                f.write(entry.model_dump_json() + "\n")
-            self._persisted_entries_count += 1
+                for entry in self._entries[self._persisted_entries_count :]:
+                    f.write(entry.model_dump_json() + "\n")
+            self._persisted_entries_count = len(self._entries)
 
     def _write_all(self) -> None:
         if not self._session_file:
@@ -309,9 +344,7 @@ class Session:
     def ensure_persisted(self) -> None:
         if not self._persist or not self._session_file:
             return
-        self._write_all()
-        self._flushed = True
-        self._persisted_entries_count = len(self._entries)
+        self._flush()
 
     def append_message(self, message: Message) -> str:
         entry = MessageEntry(
@@ -350,7 +383,7 @@ class Session:
     def append_compaction(
         self,
         summary: str,
-        first_kept_entry_id: str,
+        kept_from_entry_id: str | None,
         tokens_before: int,
         details: dict[str, Any] | None = None,
     ) -> str:
@@ -359,7 +392,7 @@ class Session:
             parent_id=self._leaf_id,
             timestamp=_now_iso(),
             summary=summary,
-            first_kept_entry_id=first_kept_entry_id,
+            kept_from_entry_id=kept_from_entry_id,
             tokens_before=tokens_before,
             details=details,
         )

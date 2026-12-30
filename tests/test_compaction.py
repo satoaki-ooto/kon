@@ -1,6 +1,9 @@
+import json
 from types import SimpleNamespace
+from typing import Any, Literal
 
 import pytest
+from pydantic import BaseModel
 
 from kon.config import Config
 from kon.core.compaction import generate_summary, is_overflow, summary_max_tokens
@@ -169,7 +172,7 @@ class TestSessionCompactedMessages:
         # Compaction
         session.append_compaction(
             summary="User asked two questions and got answers.",
-            first_kept_entry_id=session.leaf_id or "",
+            kept_from_entry_id=None,
             tokens_before=50_000,
         )
 
@@ -198,9 +201,7 @@ class TestSessionCompactedMessages:
         session.append_message(UserMessage(content="Old question"))
         session.append_message(AssistantMessage(content=[TextContent(text="Old answer")]))
 
-        session.append_compaction(
-            summary="Summary", first_kept_entry_id=session.leaf_id or "", tokens_before=50_000
-        )
+        session.append_compaction(summary="Summary", kept_from_entry_id=None, tokens_before=50_000)
 
         session.append_message(UserMessage(content="New question"))
 
@@ -216,7 +217,7 @@ class TestSessionCompactedMessages:
         session.append_message(AssistantMessage(content=[TextContent(text="Answer")]))
 
         session.append_compaction(
-            summary="Had a Q&A.", first_kept_entry_id=session.leaf_id or "", tokens_before=30_000
+            summary="Had a Q&A.", kept_from_entry_id=None, tokens_before=30_000
         )
 
         messages = session.messages
@@ -237,9 +238,7 @@ class TestSessionCompactedMessages:
         session.append_message(AssistantMessage(content=[TextContent(text="A1")]))
 
         session.append_compaction(
-            summary="First summary",
-            first_kept_entry_id=session.leaf_id or "",
-            tokens_before=30_000,
+            summary="First summary", kept_from_entry_id=None, tokens_before=30_000
         )
 
         session.append_message(UserMessage(content="Q2"))
@@ -247,7 +246,7 @@ class TestSessionCompactedMessages:
 
         session.append_compaction(
             summary="Second summary (includes first)",
-            first_kept_entry_id=session.leaf_id or "",
+            kept_from_entry_id=None,
             tokens_before=60_000,
         )
 
@@ -271,9 +270,7 @@ class TestSessionCompactedMessages:
         session.append_message(UserMessage(content="Old"))
         session.append_message(AssistantMessage(content=[TextContent(text="Old answer")]))
 
-        session.append_compaction(
-            summary="Summary", first_kept_entry_id=session.leaf_id or "", tokens_before=40_000
-        )
+        session.append_compaction(summary="Summary", kept_from_entry_id=None, tokens_before=40_000)
 
         # New turn with tool calls
         session.append_message(UserMessage(content="Read file.txt"))
@@ -311,7 +308,7 @@ class TestCompactionPersistence:
 
         session.append_compaction(
             summary="Test summary",
-            first_kept_entry_id=session.leaf_id or "",
+            kept_from_entry_id=None,
             tokens_before=42_000,
             details={"model": "test"},
         )
@@ -338,9 +335,7 @@ class TestCompactionPersistence:
         session.append_message(AssistantMessage(content=[TextContent(text="Old reply")]))
 
         session.append_compaction(
-            summary="We discussed old stuff.",
-            first_kept_entry_id=session.leaf_id or "",
-            tokens_before=50_000,
+            summary="We discussed old stuff.", kept_from_entry_id=None, tokens_before=50_000
         )
 
         session.append_message(UserMessage(content="New"))
@@ -364,6 +359,134 @@ class TestCompactionPersistence:
         # all_messages should have everything
         assert len(loaded.all_messages) == 4
         assert loaded.all_messages[0].content == "Old"
+
+
+# ---------------------------------------------------------------------------
+# Session schema v2 / CompactionEntry compatibility tests
+# ---------------------------------------------------------------------------
+
+
+class _V1CompactionEntry(BaseModel):
+    """The v1 CompactionEntry schema, which required first_kept_entry_id."""
+
+    type: Literal["compaction"] = "compaction"
+    id: str
+    parent_id: str | None
+    timestamp: str
+    summary: str
+    first_kept_entry_id: str
+    tokens_before: int
+    details: dict[str, Any] | None = None
+
+
+def _compaction_data(**overrides) -> dict:
+    data = {
+        "type": "compaction",
+        "id": "cmp-1",
+        "parent_id": "msg-2",
+        "timestamp": "2024-01-01T00:00:03+00:00",
+        "summary": "Earlier discussion",
+        "tokens_before": 500,
+    }
+    data.update(overrides)
+    return data
+
+
+class TestCompactionEntryFormat:
+    def test_new_format_string_kept_from_entry_id(self):
+        entry = CompactionEntry.model_validate(_compaction_data(kept_from_entry_id="msg-42"))
+        assert entry.kept_from_entry_id == "msg-42"
+
+    def test_new_format_null_kept_from_entry_id(self):
+        entry = CompactionEntry.model_validate(_compaction_data(kept_from_entry_id=None))
+        assert entry.kept_from_entry_id is None
+
+    @pytest.mark.parametrize("kept", ["msg-42", None])
+    def test_new_format_wins_when_both_keys_present(self, kept):
+        entry = CompactionEntry.model_validate(
+            _compaction_data(kept_from_entry_id=kept, first_kept_entry_id="legacy-id")
+        )
+        assert entry.kept_from_entry_id == kept
+
+    @pytest.mark.parametrize("legacy", ["msg-1", ""])
+    def test_legacy_first_kept_entry_id_normalizes_to_none(self, legacy):
+        entry = CompactionEntry.model_validate(_compaction_data(first_kept_entry_id=legacy))
+        assert entry.kept_from_entry_id is None
+
+    def test_missing_both_keys_rejected(self):
+        with pytest.raises(ValueError):
+            CompactionEntry.model_validate(_compaction_data())
+
+    @pytest.mark.parametrize("bad", [123, True, 1.5, ["msg-1"], {"id": "msg-1"}])
+    def test_invalid_kept_from_entry_id_rejected(self, bad):
+        with pytest.raises(ValueError):
+            CompactionEntry.model_validate(_compaction_data(kept_from_entry_id=bad))
+
+    @pytest.mark.parametrize("bad", [None, 123, True, ["msg-1"], {"id": "msg-1"}])
+    def test_invalid_legacy_first_kept_entry_id_rejected(self, bad):
+        with pytest.raises(ValueError):
+            CompactionEntry.model_validate(_compaction_data(first_kept_entry_id=bad))
+
+
+class TestCompactionEntrySerialization:
+    def test_null_variant_emits_kept_key_and_omits_legacy(self):
+        entry = CompactionEntry.model_validate(_compaction_data(kept_from_entry_id=None))
+        payload = json.loads(entry.model_dump_json())
+        assert payload["kept_from_entry_id"] is None
+        assert "first_kept_entry_id" not in payload
+
+    def test_string_variant_emits_kept_key_and_omits_legacy(self):
+        entry = CompactionEntry.model_validate(_compaction_data(kept_from_entry_id="msg-42"))
+        payload = json.loads(entry.model_dump_json())
+        assert payload["kept_from_entry_id"] == "msg-42"
+        assert "first_kept_entry_id" not in payload
+
+    @pytest.mark.parametrize("kept", [None, "msg-42"])
+    def test_v1_reader_schema_rejects_new_variants(self, kept):
+        entry = CompactionEntry.model_validate(_compaction_data(kept_from_entry_id=kept))
+        payload = json.loads(entry.model_dump_json())
+        with pytest.raises(ValueError):
+            _V1CompactionEntry.model_validate(payload)
+
+
+def test_v1_session_append_preserves_original_bytes(tmp_path):
+    original = (
+        '{"type":"header","version":1,"id":"v1-session","timestamp":"2024-01-01T00:00:00+00:00","cwd":"/test/project"}\n'
+        '{"type":"message","id":"msg-1","parent_id":null,"timestamp":"2024-01-01T00:00:01+00:00","message":{"role":"user","content":"Hello"}}\n'
+        '{"type":"message","id":"msg-2","parent_id":"msg-1","timestamp":"2024-01-01T00:00:02+00:00","message":{"role":"assistant","content":[{"type":"text","text":"Hi"}],"stop_reason":"stop"}}\n'
+        '{"type":"compaction","id":"cmp-1","parent_id":"msg-2",'
+        '"timestamp":"2024-01-01T00:00:03+00:00","summary":"Old summary",'
+        '"first_kept_entry_id":"msg-1","tokens_before":500}\n'
+    )
+    path = tmp_path / "v1-session.jsonl"
+    path.write_text(original)
+
+    session = Session.load(path)
+    session.append_message(UserMessage(content="New question"))
+    session.append_compaction(summary="New summary", kept_from_entry_id=None, tokens_before=900)
+    session.append_message(AssistantMessage(content=[TextContent(text="New answer")]))
+    session.ensure_persisted()
+
+    data = path.read_bytes()
+    assert data.startswith(original.encode("utf-8"))
+
+    loaded = Session.load(path)
+    assert loaded._header is not None
+    assert loaded._header.version == 1
+
+    compactions = [e for e in loaded.entries if isinstance(e, CompactionEntry)]
+    assert len(compactions) == 2
+    assert compactions[0].kept_from_entry_id is None
+    assert compactions[1].kept_from_entry_id is None
+
+    messages = loaded.messages
+    assert len(messages) == 3
+    assert messages[0].content == "What did we do so far?"
+    summary_message = messages[1]
+    assert isinstance(summary_message, AssistantMessage)
+    assert isinstance(summary_message.content[0], TextContent)
+    assert summary_message.content[0].text == "New summary"
+    assert messages[2].role == "assistant"
 
 
 # ---------------------------------------------------------------------------
@@ -453,6 +576,7 @@ class TestCompactionUsageBacktracking:
         compaction_entries = [e for e in session.entries if isinstance(e, CompactionEntry)]
         assert len(compaction_entries) == 1
         assert compaction_entries[0].tokens_before == 165
+        assert compaction_entries[0].kept_from_entry_id is None
 
     @pytest.mark.asyncio
     async def test_manual_compaction_clamps_summary_max_tokens_with_default_context_window(self):
@@ -524,6 +648,7 @@ class TestCompactionUsageBacktracking:
         compaction_entries = [e for e in session.entries if isinstance(e, CompactionEntry)]
         assert len(compaction_entries) == 1
         assert compaction_entries[0].tokens_before == 3650
+        assert compaction_entries[0].kept_from_entry_id is None
 
     @pytest.mark.asyncio
     async def test_auto_compaction_clamps_summary_max_tokens(self):

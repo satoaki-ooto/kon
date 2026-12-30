@@ -339,10 +339,8 @@ class Agent:
             )
 
             # Everything before is summarized, nothing "kept"
-            first_kept_id = self.session.leaf_id or ""
-
             self.session.append_compaction(
-                summary=summary, first_kept_entry_id=first_kept_id, tokens_before=tokens_before
+                summary=summary, kept_from_entry_id=None, tokens_before=tokens_before
             )
 
             # In continue mode, inject synthetic continue message

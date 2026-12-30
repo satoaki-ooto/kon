@@ -114,7 +114,7 @@ def test_round_trip_all_entry_types(tmp_path, monkeypatch):
     session.append_model_change("openai", "gpt-4")
     session.append_compaction(
         summary="Compacted session",
-        first_kept_entry_id=msg_id,
+        kept_from_entry_id=msg_id,
         tokens_before=1000,
         details={"removed": 5},
     )
@@ -143,6 +143,7 @@ def test_round_trip_all_entry_types(tmp_path, monkeypatch):
     assert entries[2].model_id == "gpt-4"
     assert isinstance(entries[3], CompactionEntry)
     assert entries[3].summary == "Compacted session"
+    assert entries[3].kept_from_entry_id == msg_id
     assert entries[3].tokens_before == 1000
     assert entries[3].details == {"removed": 5}
     assert isinstance(entries[4], CustomMessageEntry)
@@ -687,3 +688,216 @@ def test_session_list_includes_parent_session_id(tmp_path, monkeypatch):
 
     assert by_id[parent_id].parent_session_id is None
     assert by_id[child.id].parent_session_id == parent_id
+
+
+# ---------------------------------------------------------------------------
+# Session schema v2 tests
+# ---------------------------------------------------------------------------
+
+
+def _base_header(**overrides) -> dict:
+    header = {
+        "type": "header",
+        "version": 1,
+        "id": "test-session",
+        "timestamp": "2024-01-01T00:00:00+00:00",
+        "cwd": "/test/project",
+    }
+    header.update(overrides)
+    return header
+
+
+def _assistant_entry(entry_id: str, parent_id: str | None) -> dict:
+    return {
+        "type": "message",
+        "id": entry_id,
+        "parent_id": parent_id,
+        "timestamp": "2024-01-01T00:00:01+00:00",
+        "message": {
+            "role": "assistant",
+            "content": [{"type": "text", "text": "Hi"}],
+            "stop_reason": "stop",
+        },
+    }
+
+
+def _write_session_file(path, header: dict, entries: list[dict] | None = None) -> None:
+    lines = [json.dumps(header), *(json.dumps(entry) for entry in entries or [])]
+    path.write_text("\n".join(lines) + "\n")
+
+
+def test_new_session_writes_version_2(tmp_path, monkeypatch):
+    monkeypatch.setattr("kon.session.Session.get_sessions_dir", lambda cwd: tmp_path)
+
+    session = Session.create("/test/project")
+    session.append_message(AssistantMessage(content=[TextContent(text="hi")]))
+
+    assert session.session_file is not None
+    header = json.loads(session.session_file.read_text().splitlines()[0])
+    assert header["version"] == 2
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_load_supported_header_versions(tmp_path, version):
+    path = tmp_path / f"session-v{version}.jsonl"
+    _write_session_file(path, _base_header(version=version), [_assistant_entry("msg-1", None)])
+
+    loaded = Session.load(path)
+
+    assert loaded._header is not None
+    assert loaded._header.version == version
+    assert len(loaded.messages) == 1
+
+
+def test_load_header_without_version_defaults_to_2(tmp_path):
+    header = _base_header()
+    del header["version"]
+    path = tmp_path / "no-version.jsonl"
+    _write_session_file(path, header, [_assistant_entry("msg-1", None)])
+
+    loaded = Session.load(path)
+
+    assert loaded._header is not None
+    assert loaded._header.version == 2
+
+
+@pytest.mark.parametrize("bad_version", [0, 3, -1, True, "2", 2.0, None])
+def test_load_unsupported_header_version_raises(tmp_path, bad_version):
+    path = tmp_path / "bad-version.jsonl"
+    _write_session_file(path, _base_header(version=bad_version))
+
+    with pytest.raises(ValueError):
+        Session.load(path)
+
+
+def test_session_list_skips_unsupported_version(tmp_path, monkeypatch):
+    monkeypatch.setattr("kon.session.Session.get_sessions_dir", lambda cwd: tmp_path)
+    _write_session_file(
+        tmp_path / "valid-v1.jsonl",
+        _base_header(id="valid-session", version=1),
+        [_assistant_entry("msg-1", None)],
+    )
+    _write_session_file(
+        tmp_path / "future-v3.jsonl",
+        _base_header(id="future-session", version=3),
+        [_assistant_entry("msg-1", None)],
+    )
+
+    sessions = Session.list("/test/project")
+
+    assert [s.id for s in sessions] == ["valid-session"]
+
+
+def test_load_legacy_compaction_entry_normalizes_kept_from_entry_id(tmp_path):
+    legacy_compaction = {
+        "type": "compaction",
+        "id": "cmp-1",
+        "parent_id": "msg-1",
+        "timestamp": "2024-01-01T00:00:02+00:00",
+        "summary": "Earlier discussion",
+        "first_kept_entry_id": "msg-1",
+        "tokens_before": 500,
+    }
+    path = tmp_path / "legacy-compaction.jsonl"
+    _write_session_file(
+        path, _base_header(version=1), [_assistant_entry("msg-1", None), legacy_compaction]
+    )
+
+    loaded = Session.load(path)
+
+    compactions = [e for e in loaded.entries if isinstance(e, CompactionEntry)]
+    assert len(compactions) == 1
+    assert compactions[0].kept_from_entry_id is None
+
+
+def test_load_v1_append_and_reload_preserves_original_bytes(tmp_path):
+    original = (
+        '{"type":"header","version":1,"id":"v1-session","timestamp":"2024-01-01T00:00:00+00:00","cwd":"/test/project"}\n'
+        '{"type":"message","id":"msg-1","parent_id":null,"timestamp":"2024-01-01T00:00:01+00:00","message":{"role":"user","content":"Hello"}}\n'
+        '{"type":"message","id":"msg-2","parent_id":"msg-1","timestamp":"2024-01-01T00:00:02+00:00","message":{"role":"assistant","content":[{"type":"text","text":"Hi"}],"stop_reason":"stop"}}\n'
+        '{"type":"compaction","id":"cmp-1","parent_id":"msg-2",'
+        '"timestamp":"2024-01-01T00:00:03+00:00","summary":"Old summary",'
+        '"first_kept_entry_id":"msg-1","tokens_before":500}\n'
+    )
+    path = tmp_path / "v1-session.jsonl"
+    path.write_text(original)
+
+    session = Session.load(path)
+    session.append_message(UserMessage(content="New question"))
+    session.append_compaction(summary="New summary", kept_from_entry_id=None, tokens_before=900)
+    session.append_message(AssistantMessage(content=[TextContent(text="New answer")]))
+    session.ensure_persisted()
+
+    data = path.read_bytes()
+    assert data.startswith(original.encode("utf-8"))
+
+    lines = data.decode("utf-8").splitlines()
+    assert json.loads(lines[0])["version"] == 1
+    compaction_lines = [
+        json.loads(line) for line in lines if json.loads(line).get("type") == "compaction"
+    ]
+    assert len(compaction_lines) == 2
+    assert compaction_lines[0]["first_kept_entry_id"] == "msg-1"
+    assert compaction_lines[1]["kept_from_entry_id"] is None
+    assert "first_kept_entry_id" not in compaction_lines[1]
+
+    loaded = Session.load(path)
+    assert len(loaded.entries) == 6
+    compactions = [e for e in loaded.entries if isinstance(e, CompactionEntry)]
+    assert len(compactions) == 2
+    assert all(c.kept_from_entry_id is None for c in compactions)
+
+
+def test_ensure_persisted_on_loaded_v1_preserves_bytes_and_legacy_compaction(tmp_path):
+    original = (
+        '{"type":"header","version":1,"id":"v1-session","timestamp":"2024-01-01T00:00:00+00:00","cwd":"/test/project"}\n'
+        '{"type":"message","id":"msg-1","parent_id":null,"timestamp":"2024-01-01T00:00:01+00:00","message":{"role":"user","content":"Hello"}}\n'
+        '{"type":"compaction","id":"cmp-1","parent_id":"msg-1",'
+        '"timestamp":"2024-01-01T00:00:02+00:00","summary":"Old summary",'
+        '"first_kept_entry_id":"msg-1","tokens_before":500}\n'
+    )
+    path = tmp_path / "v1-session.jsonl"
+    path.write_text(original)
+
+    session = Session.load(path)
+    session.append_custom_message("note", "handoff note", display=False)
+    session.ensure_persisted()
+
+    data = path.read_bytes()
+    assert data.startswith(original.encode("utf-8"))
+
+    lines = data.decode("utf-8").splitlines()
+    assert json.loads(lines[0])["version"] == 1
+    legacy_lines = [line for line in lines if "first_kept_entry_id" in line]
+    assert len(legacy_lines) == 1
+
+    loaded = Session.load(path)
+    custom_entries = [e for e in loaded.entries if isinstance(e, CustomMessageEntry)]
+    assert len(custom_entries) == 1
+    assert custom_entries[0].custom_type == "note"
+
+
+def test_loaded_v1_without_assistant_appends_preserve_prefix(tmp_path):
+    original = (
+        '{"type":"header","version":1,"id":"v1-session","timestamp":"2024-01-01T00:00:00+00:00","cwd":"/test/project"}\n'
+        '{"type":"custom_message","id":"cm-1","parent_id":null,'
+        '"timestamp":"2024-01-01T00:00:01+00:00","custom_type":"note",'
+        '"content":"earlier note","display":true}\n'
+    )
+    path = tmp_path / "v1-no-assistant.jsonl"
+    path.write_text(original)
+
+    session = Session.load(path)
+    session.append_message(UserMessage(content="hi"))
+    session.append_message(AssistantMessage(content=[TextContent(text="hello")]))
+
+    data = path.read_bytes()
+    assert data.startswith(original.encode("utf-8"))
+
+    loaded = Session.load(path)
+    assert len(loaded.entries) == 3
+    assert isinstance(loaded.entries[0], CustomMessageEntry)
+    assert isinstance(loaded.entries[1], MessageEntry)
+    assert isinstance(loaded.entries[2], MessageEntry)
+    assert loaded.entries[1].message.role == "user"
+    assert loaded.entries[2].message.role == "assistant"
