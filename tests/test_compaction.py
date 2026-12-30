@@ -957,6 +957,34 @@ class TestCompactionUsageBacktracking:
         assert 180_235 + provider.stream_max_tokens < 196_608
 
 
+@pytest.mark.asyncio
+async def test_compact_command_on_resumed_v1_session(tmp_path, fake_chat, monkeypatch):
+    path = tmp_path / "session.jsonl"
+    original = (
+        b'{"type":"header", "version":1,"id":"s","timestamp":"t","cwd":"/test"}\n'
+        b'{"type":"compaction","id":"c","parent_id":null,"timestamp":"t",'
+        b'"summary":"old","first_kept_entry_id":"previous","tokens_before":10}\n'
+        b'{"type":"message","id":"m","parent_id":"c","timestamp":"t",'
+        b'"message":{"role":"user","content":"continue"}}\n'
+    )
+    path.write_bytes(original)
+    app = _TestCommandsApp(Session.load(path), MockProvider(scenario="simple_text"), fake_chat)
+    monkeypatch.setattr(fake_chat, "show_spinner_status", fake_chat.show_status, raising=False)
+    workers = []
+    monkeypatch.setattr(
+        app, "run_worker", lambda coro, **kwargs: workers.append(coro), raising=False
+    )
+    assert app._handle_command("/compact")
+    await workers.pop()
+    assert fake_chat.errors == []
+    assert path.read_bytes().startswith(original)
+    entries = Session.load(path).entries
+    assert len(entries) == 3
+    for entry in (entries[0], entries[-1]):
+        assert isinstance(entry, CompactionEntry)
+        assert entry.kept_from_entry_id is None
+
+
 # ---------------------------------------------------------------------------
 # Config tests
 # ---------------------------------------------------------------------------

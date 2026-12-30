@@ -23,7 +23,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, field_validator, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from kon import get_config_dir
 
@@ -94,31 +94,23 @@ class ModelChangeEntry(EntryBase):
 class CompactionEntry(EntryBase):
     type: Literal["compaction"] = "compaction"
     summary: str
-    kept_from_entry_id: str | None
+    kept_from_entry_id: str | None = Field(strict=True)
     tokens_before: int
     details: dict[str, Any] | None = None
 
     @model_validator(mode="before")
     @classmethod
-    def _select_entry_format(cls, data: Any) -> Any:
-        if not isinstance(data, dict):
-            return data
-        normalized = dict(data)
-        if "kept_from_entry_id" in normalized:
-            value = normalized["kept_from_entry_id"]
-            if value is not None and not isinstance(value, str):
-                raise ValueError("kept_from_entry_id must be a string or null")
-            normalized.pop("first_kept_entry_id", None)
-            return normalized
-        if "first_kept_entry_id" in normalized:
-            value = normalized.pop("first_kept_entry_id")
-            if not isinstance(value, str):
-                raise ValueError("legacy first_kept_entry_id must be a string")
-            normalized["kept_from_entry_id"] = None
-            return normalized
-        raise ValueError(
-            "CompactionEntry requires 'kept_from_entry_id' or legacy 'first_kept_entry_id'"
-        )
+    def select_boundary_format(cls, data: Any) -> Any:
+        # A resumed v1 file can mix both formats; the entry's own keys, not the
+        # header version, decide. The legacy ID was metadata only and never
+        # retained entries, so it always maps to keep-nothing.
+        if isinstance(data, dict) and "kept_from_entry_id" not in data:
+            if not isinstance(data.get("first_kept_entry_id"), str):
+                raise ValueError(
+                    "Expected kept_from_entry_id or a legacy first_kept_entry_id string"
+                )
+            return {**data, "kept_from_entry_id": None}
+        return data
 
 
 class CustomMessageEntry(EntryBase):
@@ -308,7 +300,7 @@ class Session:
         has_assistant = any(
             isinstance(e, MessageEntry) and e.message.role == "assistant" for e in self._entries
         ) or isinstance(entry, LeafEntry)
-        if not has_assistant:
+        if not self._flushed and not has_assistant:
             return
 
         self._flush()
