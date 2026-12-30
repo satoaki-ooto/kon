@@ -19,6 +19,7 @@ from . import config as kon_config
 from .async_utils import sleep_or_cancel
 from .context import Context, formatted_agent_mds, formatted_git_context, formatted_skills
 from .core.compaction import (
+    CONTINUATION_PROMPT,
     calculate_request_budget,
     generate_summary,
     is_overflow,
@@ -354,13 +355,7 @@ class Agent:
 
             # In continue mode, inject synthetic continue message
             if kon_config.compaction.on_overflow == "continue":
-                continue_msg = UserMessage(
-                    content=(
-                        "Continue if you have next steps, or stop and ask for clarification if you"
-                        " are unsure how to proceed. If there is nothing to do don't add a large"
-                        " preamble, just summarise everything so far in 2-3 lines and be done."
-                    )
-                )
+                continue_msg = UserMessage(content=CONTINUATION_PROMPT)
                 self.session.append_message(continue_msg)
 
             yield CompactionEndEvent(tokens_before=tokens_before)

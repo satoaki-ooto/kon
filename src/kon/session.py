@@ -39,6 +39,7 @@ from .core.types import (
 )
 
 CURRENT_VERSION = 1
+SUMMARY_QUESTION = "What did we do so far?"
 _SKILL_TRIGGER_HEADER_RE = re.compile(r"^\[([a-z0-9-]+)\]\s*$")
 
 
@@ -526,7 +527,7 @@ class Session:
         # 2. Assistant message with the compaction summary
         # 3. All MessageEntry entries after the compaction entry
         result: list[Message] = [
-            UserMessage(content="What did we do so far?"),
+            UserMessage(content=SUMMARY_QUESTION),
             AssistantMessage(
                 content=[TextContent(text=last_compaction.summary)], stop_reason=StopReason.STOP
             ),

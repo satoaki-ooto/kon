@@ -17,9 +17,15 @@ from typing import Protocol
 
 from ..core.types import Message, ToolDefinition, Usage, UserMessage
 from ..llm.base import BaseProvider
-from ..session import SessionEntry
+from ..session import SUMMARY_QUESTION, SessionEntry
 from .completion import collect_completed_text
-from .token_estimation import calibrate_context, estimate_text_tokens
+from .token_estimation import calibrate_context, estimate_text_tokens, estimate_tool_tokens
+
+CONTINUATION_PROMPT = (
+    "Continue if you have next steps, or stop and ask for clarification if you"
+    " are unsure how to proceed. If there is nothing to do don't add a large"
+    " preamble, just summarise everything so far in 2-3 lines and be done."
+)
 
 _SUMMARY_TEMPLATE = """---
 ## Goal
@@ -180,6 +186,29 @@ def fit_output_tokens(context_window: int, max_output_tokens: int, buffer_tokens
     return max_output_tokens
 
 
+def _usable_context(context_window: int, max_output_tokens: int, buffer_tokens: int) -> int:
+    return context_window - min(buffer_tokens, max_output_tokens, context_window // 4)
+
+
+def calculate_keep_budget(
+    *,
+    keep_recent_tokens: int,
+    context_window: int,
+    max_output_tokens: int,
+    provider_max_tokens: int | None,
+    buffer_tokens: int,
+    system_prompt: str | None = None,
+    tools: Iterable[ToolDefinition] | None = None,
+) -> int:
+    """Use the agent's overflow threshold but reserve the provider's summary cap."""
+    usable = _usable_context(context_window, max_output_tokens, buffer_tokens)
+    overhead = estimate_text_tokens(system_prompt) + estimate_tool_tokens(tools)
+    output = summary_output_cap(context_window, provider_max_tokens, buffer_tokens)
+    fixed = estimate_text_tokens(SUMMARY_QUESTION) + estimate_text_tokens(CONTINUATION_PROMPT)
+    remaining = usable - overhead - output - fixed
+    return max(0, min(keep_recent_tokens, usable * 3 // 10, remaining))
+
+
 def is_overflow(
     usage: Usage, context_window: int, max_output_tokens: int, buffer_tokens: int
 ) -> bool:
@@ -189,9 +218,7 @@ def is_overflow(
         + usage.cache_read_tokens
         + usage.cache_write_tokens
     )
-    reserved = min(buffer_tokens, max_output_tokens, context_window // 4)
-    usable = context_window - reserved
-    return count >= usable
+    return count >= _usable_context(context_window, max_output_tokens, buffer_tokens)
 
 
 def _calculate_context_tokens(usage: Usage) -> int:

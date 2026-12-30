@@ -11,9 +11,12 @@ from pydantic import ValidationError
 from kon import config as kon_config
 from kon.config import CompactionConfig, Config
 from kon.core.compaction import (
+    CONTINUATION_PROMPT,
     SUMMARIZATION_PROMPT,
     UPDATE_SUMMARIZATION_PROMPT,
+    calculate_keep_budget,
     calculate_request_budget,
+    fit_output_tokens,
     generate_summary,
     is_overflow,
     summary_max_tokens,
@@ -47,7 +50,7 @@ from kon.llm.models import get_model
 from kon.llm.providers.mock import MockProvider
 from kon.loop import Agent, AgentConfig
 from kon.runtime import ConversationRuntime
-from kon.session import CompactionEntry, Session
+from kon.session import SUMMARY_QUESTION, CompactionEntry, Session
 from kon.tools import get_tool_definitions, get_tools
 from kon.ui.commands import CommandsMixin
 
@@ -136,6 +139,62 @@ class TestIsOverflow:
         assert not is_overflow(
             usage, context_window=200_000, max_output_tokens=16_000, buffer_tokens=20_000
         )
+
+
+@pytest.mark.parametrize(
+    ("window", "target", "prompt_tokens", "expected"),
+    [
+        (1000, 0, 0, 0),
+        (1000, 200, 0, 200),  # requested target
+        (1000, 500, 0, 270),  # 30% of 900 usable tokens
+        (1003, 500, 0, 270),  # floor(270.9)
+        (1000, 270, 470, 270),  # all three limits coincide
+        (1000, 500, 471, 269),  # remaining capacity
+        (1000, 500, 740, 0),
+        (1000, 500, 2000, 0),
+        (3, 500, 0, 0),
+    ],
+)
+def test_keep_budget_limits(window, target, prompt_tokens, expected):
+    # The synthetic question and continuation cost 6 and 54 tokens respectively.
+    assert (
+        calculate_keep_budget(
+            keep_recent_tokens=target,
+            context_window=window,
+            max_output_tokens=100,
+            provider_max_tokens=100,
+            buffer_tokens=200,
+            system_prompt="abcd" * prompt_tokens,
+        )
+        == expected
+    )
+
+
+@pytest.mark.parametrize("provider_limit", [None, 16000])
+def test_keep_budget_reserves_summary_and_next_turn_overhead(provider_limit):
+    window = 8000
+    buffer = 3000
+    usable = window - 1000  # agent output limit differs from the summary provider limit
+    output = fit_output_tokens(window, provider_limit, buffer) if provider_limit else buffer
+    tools = [ToolDefinition(name="read", description="Read a file", parameters={"type": "object"})]
+    prompt = "abcd" * 3200
+    budget = calculate_keep_budget(
+        keep_recent_tokens=20000,
+        context_window=window,
+        max_output_tokens=1000,
+        provider_max_tokens=provider_limit,
+        buffer_tokens=buffer,
+        system_prompt=prompt,
+        tools=tools,
+    )
+    fixed = estimate_history_tokens(
+        [UserMessage(content=SUMMARY_QUESTION), UserMessage(content=CONTINUATION_PROMPT)]
+    )
+    assert budget > 0
+    assert (
+        budget + estimate_text_tokens(prompt) + estimate_tool_tokens(tools) + output + fixed
+        == usable
+    )
 
 
 # ---------------------------------------------------------------------------
