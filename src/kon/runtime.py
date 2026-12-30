@@ -9,10 +9,10 @@ from pathlib import Path
 from . import config as kon_config
 from .context import Context
 from .core.compaction import (
+    calculate_request_budget,
     fit_output_tokens,
     generate_summary,
     prepare_compaction_input,
-    summary_max_tokens,
 )
 from .core.handoff import generate_handoff_prompt
 from .core.token_estimation import latest_interval_usage
@@ -31,7 +31,7 @@ from .llm.base import AuthMode
 from .llm.models import DEFAULT_MAX_TOKENS
 from .loop import Agent, build_system_prompt
 from .session import CustomMessageEntry, MessageEntry, Session
-from .tools import BaseTool
+from .tools import BaseTool, get_tool_definitions
 
 
 def default_base_url_for_api(api_type: ApiType, provider: str | None = None) -> str | None:
@@ -548,24 +548,38 @@ class ConversationRuntime:
         usage = latest_interval_usage(self.session.active_entries)
         return usage.total_tokens if usage is not None else 0
 
+    def _resolve_context_window(self) -> int | None:
+        model_info = _catalog_model(self.model, self.model_provider)
+        if self.context_window is not None:
+            return self.context_window
+        if model_info is not None and model_info.context_window is not None:
+            return model_info.context_window
+        if self.agent is not None and self.agent.config.context_window is not None:
+            return self.agent.config.context_window
+        return kon_config.agent.default_context_window
+
     async def compact_now(self) -> CompactionResult:
         if self.provider is None or self.session is None or self.agent is None:
             raise RuntimeError("Agent not initialized")
 
         tokens_before = self.latest_assistant_usage_tokens()
-        context_window = (
-            self.context_window
-            or self.agent.config.context_window
-            or kon_config.agent.default_context_window
-        )
+        context_window = self._resolve_context_window()
         compaction_input = prepare_compaction_input(self.session)
+        budget = calculate_request_budget(
+            active_entries=self.session.active_entries,
+            view_messages=compaction_input.messages,
+            instruction=compaction_input.prompt,
+            context_window=context_window,
+            provider_max_tokens=self.provider.config.max_tokens,
+            buffer_tokens=kon_config.compaction.buffer_tokens,
+            system_prompt=self.agent.system_prompt,
+            tools=get_tool_definitions(self.tools) if self.tools else None,
+        )
         summary = await generate_summary(
             compaction_input.messages,
             self.provider,
             system_prompt=self.agent.system_prompt,
-            max_tokens=summary_max_tokens(
-                context_window, tokens_before, self.provider.config.max_tokens
-            ),
+            max_tokens=budget.max_tokens,
             prompt=compaction_input.prompt,
         )
         self.session.append_compaction(
