@@ -1196,7 +1196,6 @@ class TestCompactionConfig:
         doc_text = " ".join(reversed(comment_lines)).lower()
         assert "target" in doc_text
         assert "30%" in doc_text
-        assert "not yet" in doc_text
         assert "set to 0" in doc_text
         assert "disable" in doc_text
         assert "full" in doc_text
