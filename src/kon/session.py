@@ -195,6 +195,38 @@ class SessionMessageCounts:
         return self.user_messages + self.assistant_messages
 
 
+@dataclass(frozen=True)
+class RetentionBoundary:
+    latest_compaction: CompactionEntry | None
+    start_index: int
+    invalid_compactions: tuple[CompactionEntry, ...]
+
+
+def resolve_retention_boundary(active_entries: list[SessionEntry]) -> RetentionBoundary:
+    """Resolve the inclusive start index in a root-to-leaf branch, before filtering messages."""
+    latest = None
+    start = 0
+    user_positions: dict[str, int] = {}
+    invalid: list[CompactionEntry] = []
+    for index, entry in enumerate(active_entries):
+        if isinstance(entry, MessageEntry) and isinstance(entry.message, UserMessage):
+            if entry.id:
+                user_positions[entry.id] = index
+        elif isinstance(entry, CompactionEntry):
+            latest = entry
+            target = entry.kept_from_entry_id
+            if target is not None:
+                position = user_positions.get(target)
+                # Only earlier users are indexed. Never move behind a previous cut.
+                if position is not None and position >= start:
+                    start = position
+                    continue
+                invalid.append(entry)
+            start = index + 1
+
+    return RetentionBoundary(latest, start, tuple(invalid))
+
+
 class Session:
     """
     Manages conversation persistence as append-only JSONL.

@@ -24,6 +24,7 @@ from kon.session import (
     SessionHeader,
     SessionInfoEntry,
     ThinkingLevelChangeEntry,
+    resolve_retention_boundary,
 )
 
 
@@ -1459,3 +1460,40 @@ def test_v1_session_mixed_compaction_entries_reload_with_byte_prefix(v1_session_
     assert isinstance(new_kept, CompactionEntry)
     assert new_kept.id == kept_id
     assert new_kept.kept_from_entry_id == "msg-1"
+
+
+@pytest.mark.parametrize(
+    ("boundary", "invalid"),
+    [
+        ({"first_kept_entry_id": "msg-1"}, False),
+        ({"kept_from_entry_id": None}, False),
+        ({"kept_from_entry_id": ""}, True),
+    ],
+)
+def test_loaded_keep_nothing_prevents_later_revival(v1_session_path, boundary, invalid):
+    header, user, cut = map(json.loads, v1_session_path.read_bytes().splitlines())
+    del cut["first_kept_entry_id"]
+    cut.update(boundary)
+    later = {**cut, "id": "cmp-2", "parent_id": "cmp-1", "kept_from_entry_id": "msg-1"}
+    v1_session_path.write_text(
+        "".join(json.dumps(row) + "\n" for row in (header, user, cut, later))
+    )
+    original = v1_session_path.read_bytes()
+    modified = v1_session_path.stat().st_mtime_ns
+    session = Session.load(v1_session_path)
+    entries = session.active_entries
+    before = [entry.model_dump() for entry in entries]
+
+    first = resolve_retention_boundary(entries[:2])
+    assert first.latest_compaction is not None
+    assert first.latest_compaction.kept_from_entry_id == boundary.get("kept_from_entry_id")
+    assert first.start_index == 2
+    assert first.invalid_compactions == ((entries[1],) if invalid else ())
+
+    result = resolve_retention_boundary(entries)
+    assert result.latest_compaction == entries[2]
+    assert result.start_index == 3
+    assert result.invalid_compactions == (*first.invalid_compactions, entries[2])
+    assert [entry.model_dump() for entry in session.all_entries] == before
+    assert v1_session_path.read_bytes() == original
+    assert v1_session_path.stat().st_mtime_ns == modified
