@@ -317,17 +317,31 @@ class Session:
         if not self._session_file:
             return
 
-        if not self._flushed:
+        if not self._flushed or not self._session_file.exists():
             self._write_all()
             self._flushed = True
             self._persisted_entries_count = len(self._entries)
             return
 
-        if self._persisted_entries_count < len(self._entries):
-            with open(self._session_file, "a", encoding="utf-8") as f:
-                for entry in self._entries[self._persisted_entries_count :]:
-                    f.write(entry.model_dump_json() + "\n")
-            self._persisted_entries_count = len(self._entries)
+        if self._persisted_entries_count >= len(self._entries):
+            return
+
+        with open(self._session_file, "a", encoding="utf-8") as f:
+            if self._missing_trailing_newline():
+                f.write("\n")
+            for entry in self._entries[self._persisted_entries_count :]:
+                f.write(entry.model_dump_json() + "\n")
+                self._persisted_entries_count += 1
+
+    def _missing_trailing_newline(self) -> bool:
+        if self._session_file is None:
+            return False
+        size = self._session_file.stat().st_size
+        if size == 0:
+            return False
+        with open(self._session_file, "rb") as f:
+            f.seek(size - 1)
+            return f.read(1) != b"\n"
 
     def _write_all(self) -> None:
         if not self._session_file:

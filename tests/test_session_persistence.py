@@ -591,6 +591,33 @@ def test_append_after_ensure_persisted_backfills_skipped_entries(tmp_path, monke
     assert assistant_entry.parent_id == user_id
 
 
+def test_flush_recreates_session_file_deleted_after_persist(tmp_path, monkeypatch):
+    monkeypatch.setattr("kon.session.Session.get_sessions_dir", lambda cwd: tmp_path)
+
+    session = Session.create("/test/project")
+    session.append_custom_message("handoff_backlink", "origin", display=False)
+    session.ensure_persisted()
+
+    assert session.session_file is not None
+    assert session.session_file.exists()
+    session.session_file.unlink()
+
+    session.append_message(UserMessage(content="hello from handoff"))
+    session.append_message(AssistantMessage(content=[TextContent(text="ready")]))
+
+    assert session.session_file.exists()
+    loaded = Session.load(session.session_file)
+    assert loaded.id == session.id
+
+    entries = loaded.entries
+    assert len(entries) == 3
+    assert isinstance(entries[0], CustomMessageEntry)
+    assert isinstance(entries[1], MessageEntry)
+    assert isinstance(entries[2], MessageEntry)
+    assert entries[1].message.role == "user"
+    assert entries[2].message.role == "assistant"
+
+
 def test_continue_by_id_not_found(tmp_path, monkeypatch):
     monkeypatch.setattr("kon.session.Session.get_sessions_dir", lambda cwd: tmp_path)
 
@@ -901,3 +928,30 @@ def test_loaded_v1_without_assistant_appends_preserve_prefix(tmp_path):
     assert isinstance(loaded.entries[2], MessageEntry)
     assert loaded.entries[1].message.role == "user"
     assert loaded.entries[2].message.role == "assistant"
+
+
+def test_append_to_v1_file_missing_trailing_newline_preserves_prefix(tmp_path):
+    original = (
+        '{"type":"header","version":1,"id":"v1-session","timestamp":"2024-01-01T00:00:00+00:00","cwd":"/test/project"}\n'
+        '{"type":"message","id":"msg-1","parent_id":null,"timestamp":"2024-01-01T00:00:01+00:00","message":{"role":"user","content":"Hello"}}\n'
+        '{"type":"message","id":"msg-2","parent_id":"msg-1","timestamp":"2024-01-01T00:00:02+00:00","message":{"role":"assistant","content":[{"type":"text","text":"Hi"}],"stop_reason":"stop"}}'
+    )
+    path = tmp_path / "v1-no-trailing-newline.jsonl"
+    path.write_text(original)
+
+    session = Session.load(path)
+    session.append_message(UserMessage(content="Follow up"))
+    session.append_message(AssistantMessage(content=[TextContent(text="Answer")]))
+
+    data = path.read_bytes()
+    assert data.startswith(original.encode("utf-8"))
+
+    loaded = Session.load(path)
+    entries = loaded.entries
+    assert len(entries) == 4
+    new_user = entries[2]
+    new_assistant = entries[3]
+    assert isinstance(new_user, MessageEntry)
+    assert new_user.message.role == "user"
+    assert isinstance(new_assistant, MessageEntry)
+    assert new_assistant.message.role == "assistant"
