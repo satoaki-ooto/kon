@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from kon.core.types import (
     AssistantMessage,
@@ -20,6 +21,7 @@ from kon.session import (
     MessageEntry,
     ModelChangeEntry,
     Session,
+    SessionHeader,
     SessionInfoEntry,
     ThinkingLevelChangeEntry,
 )
@@ -117,7 +119,7 @@ def test_round_trip_all_entry_types(tmp_path, monkeypatch):
     session.append_model_change("openai", "gpt-4")
     session.append_compaction(
         summary="Compacted session",
-        first_kept_entry_id=msg_id,
+        kept_from_entry_id=msg_id,
         tokens_before=1000,
         details={"removed": 5},
     )
@@ -883,7 +885,7 @@ def test_resumed_session_compaction_before_assistant_appends_immediately(v1_sess
     original = v1_session_path.read_bytes()
 
     compaction_id = session.append_compaction(
-        summary="new compaction", first_kept_entry_id="msg-1", tokens_before=600
+        summary="new compaction", kept_from_entry_id="msg-1", tokens_before=600
     )
     assert compaction_id.encode() in v1_session_path.read_bytes()
 
@@ -1242,7 +1244,7 @@ def test_fresh_session_leaf_entry_triggers_delayed_write(tmp_path, monkeypatch, 
     user_id = session.append_message(user_message)
     session.append_model_change("openai", "gpt-4")
     session.append_compaction(
-        summary="early compaction", first_kept_entry_id=user_id, tokens_before=100
+        summary="early compaction", kept_from_entry_id=user_id, tokens_before=100
     )
     assert session.session_file is not None
     assert not session.session_file.exists()
@@ -1259,7 +1261,7 @@ def test_fresh_session_leaf_entry_triggers_delayed_write(tmp_path, monkeypatch, 
     assert isinstance(loaded.all_entries[1], ModelChangeEntry)
     assert loaded.all_entries[1].model_id == "gpt-4"
     assert isinstance(loaded.all_entries[2], CompactionEntry)
-    assert loaded.all_entries[2].first_kept_entry_id == user_id
+    assert loaded.all_entries[2].kept_from_entry_id == user_id
     assert isinstance(loaded.all_entries[3], LeafEntry)
     assert loaded.all_entries[3].target_id == user_id
     assert loaded.leaf_id == user_id
@@ -1328,3 +1330,132 @@ def test_ensure_persisted_full_write_without_post_write_stat(tmp_path, monkeypat
     assert len(loaded.entries) == 1
     assert isinstance(loaded.entries[0], CustomMessageEntry)
     assert loaded.entries[0].content == "リンク 🌸"
+
+
+def test_new_session_writes_schema_version_2(tmp_path, monkeypatch):
+    monkeypatch.setattr("kon.session.Session.get_sessions_dir", lambda cwd: tmp_path)
+    session = Session.create("/test/project")
+    session.append_message(UserMessage(content="hi"))
+    session.append_message(AssistantMessage(content=[TextContent(text="hello")]))
+
+    assert session.session_file is not None
+    header = json.loads(session.session_file.read_bytes().splitlines()[0])
+    assert header["version"] == 2
+
+    loaded = Session.load(session.session_file)
+    assert loaded._header is not None
+    assert loaded._header.version == 2
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_load_accepts_supported_header_versions(tmp_path, version):
+    path = tmp_path / f"session-v{version}.jsonl"
+    path.write_text(
+        json.dumps(
+            {
+                "type": "header",
+                "version": version,
+                "id": "s",
+                "timestamp": "2024-01-01T00:00:00+00:00",
+                "cwd": "/test/project",
+            }
+        )
+        + "\n"
+    )
+
+    loaded = Session.load(path)
+
+    assert loaded._header is not None
+    assert loaded._header.version == version
+
+
+@pytest.mark.parametrize("version", [-1, 0, 3, 99, True, False, "2", "1", 1.0, 2.0, None])
+def test_load_rejects_unsupported_header_versions(tmp_path, version):
+    path = tmp_path / "invalid.jsonl"
+    path.write_text(
+        json.dumps(
+            {
+                "type": "header",
+                "version": version,
+                "id": "s",
+                "timestamp": "2024-01-01T00:00:00+00:00",
+                "cwd": "/test/project",
+            }
+        )
+        + "\n"
+    )
+
+    with pytest.raises(ValueError, match="version") as exc_info:
+        Session.load(path)
+    assert str(path) in str(exc_info.value)
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_session_header_accepts_supported_versions(version):
+    header = SessionHeader.model_validate(
+        {
+            "type": "header",
+            "version": version,
+            "id": "s",
+            "timestamp": "2024-01-01T00:00:00+00:00",
+            "cwd": "/test/project",
+        }
+    )
+    assert header.version == version
+
+
+@pytest.mark.parametrize("version", [-1, 0, 3, 99, True, False, "2", 1.0, None])
+def test_session_header_rejects_unsupported_versions(version):
+    with pytest.raises(ValidationError, match="version"):
+        SessionHeader.model_validate(
+            {
+                "type": "header",
+                "version": version,
+                "id": "s",
+                "timestamp": "2024-01-01T00:00:00+00:00",
+                "cwd": "/test/project",
+            }
+        )
+
+
+def test_v1_session_mixed_compaction_entries_reload_with_byte_prefix(v1_session_path):
+    session = Session.load(v1_session_path)
+    original = v1_session_path.read_bytes()
+
+    none_id = session.append_compaction(
+        summary="keep nothing", kept_from_entry_id=None, tokens_before=600
+    )
+    kept_id = session.append_compaction(
+        summary="keep some", kept_from_entry_id="msg-1", tokens_before=700
+    )
+
+    saved = v1_session_path.read_bytes()
+    assert saved.startswith(original)
+    assert json.loads(saved.splitlines()[0])["version"] == 1
+
+    appended_lines = saved[len(original) :].decode().splitlines()
+    assert len(appended_lines) == 2
+    for line, expected_id, boundary in zip(
+        appended_lines, [none_id, kept_id], [None, "msg-1"], strict=True
+    ):
+        record = json.loads(line)
+        assert record["type"] == "compaction"
+        assert record["id"] == expected_id
+        assert "kept_from_entry_id" in record
+        assert record["kept_from_entry_id"] == boundary
+        assert "first_kept_entry_id" not in record
+
+    loaded = Session.load(v1_session_path)
+    legacy, new_none, new_kept = loaded.entries[1], loaded.entries[2], loaded.entries[3]
+
+    assert isinstance(legacy, CompactionEntry)
+    assert legacy.summary == "legacy summary"
+    assert legacy.kept_from_entry_id is None
+
+    assert isinstance(new_none, CompactionEntry)
+    assert new_none.id == none_id
+    assert new_none.kept_from_entry_id is None
+
+    assert isinstance(new_kept, CompactionEntry)
+    assert new_kept.id == kept_id
+    assert new_kept.kept_from_entry_id == "msg-1"

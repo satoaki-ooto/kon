@@ -93,9 +93,9 @@ def test_fit_output_tokens_caps_when_buffer_is_small(make_runtime, monkeypatch):
 
 
 def _seed_prior_compaction(agent):
-    leaf = agent.session.append_message(UserMessage(content="discarded"))
+    agent.session.append_message(UserMessage(content="discarded"))
     agent.session.append_compaction(
-        summary="previous", first_kept_entry_id=leaf, tokens_before=3000
+        summary="previous", kept_from_entry_id=None, tokens_before=3000
     )
 
 
