@@ -19,6 +19,7 @@ import json
 import os
 import re
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -193,6 +194,105 @@ class SessionMessageCounts:
     @property
     def total_messages(self) -> int:
         return self.user_messages + self.assistant_messages
+
+
+RetentionBoundaryInvalidReason = Literal[
+    "empty_id",
+    "not_on_active_branch",
+    "not_before_compaction",
+    "before_previous_boundary",
+    "not_message_entry",
+    "not_user_message",
+]
+
+
+@dataclass(frozen=True)
+class InvalidRetentionReference:
+    compaction_entry_id: str
+    kept_from_entry_id: str
+    reason: RetentionBoundaryInvalidReason
+
+
+@dataclass(frozen=True)
+class RetentionBoundary:
+    latest_compaction: CompactionEntry | None
+    latest_compaction_index: int | None
+    effective_start_index: int
+    invalid_references: tuple[InvalidRetentionReference, ...] = ()
+
+    @property
+    def has_invalid_references(self) -> bool:
+        return bool(self.invalid_references)
+
+
+def _kept_target_error(
+    kept_id: str,
+    compaction_idx: int,
+    effective_start: int,
+    index_by_id: dict[str, int],
+    active_entries: Sequence[SessionEntry],
+) -> int | RetentionBoundaryInvalidReason:
+    """Return the retained target index, or the reason the reference is invalid."""
+    if kept_id == "":
+        return "empty_id"
+    target_idx = index_by_id.get(kept_id)
+    if target_idx is None:
+        return "not_on_active_branch"
+    if target_idx >= compaction_idx:
+        return "not_before_compaction"
+    if target_idx < effective_start:
+        return "before_previous_boundary"
+    target_entry = active_entries[target_idx]
+    if not isinstance(target_entry, MessageEntry):
+        return "not_message_entry"
+    if not isinstance(target_entry.message, UserMessage):
+        return "not_user_message"
+    return target_idx
+
+
+def resolve_retention_boundary(active_entries: Sequence[SessionEntry]) -> RetentionBoundary:
+    """Resolve the retention boundary of the ordered active-branch entries.
+
+    Pure query: no entry mutation and no file I/O. Invalid non-null
+    ``kept_from_entry_id`` references never raise; each is recorded in
+    ``invalid_references`` and falls back to keep-nothing so a later
+    compaction cannot revive the discarded range.
+    """
+    index_by_id: dict[str, int] = {}
+    for idx, entry in enumerate(active_entries):
+        index_by_id.setdefault(entry.id, idx)
+
+    effective_start = 0
+    latest_compaction: CompactionEntry | None = None
+    latest_compaction_index: int | None = None
+    invalid_refs: list[InvalidRetentionReference] = []
+
+    for idx, entry in enumerate(active_entries):
+        if not isinstance(entry, CompactionEntry):
+            continue
+        latest_compaction = entry
+        latest_compaction_index = idx
+        kept_id = entry.kept_from_entry_id
+        if kept_id is None:
+            effective_start = idx + 1
+            continue
+        resolved = _kept_target_error(kept_id, idx, effective_start, index_by_id, active_entries)
+        if isinstance(resolved, int):
+            effective_start = resolved
+        else:
+            invalid_refs.append(
+                InvalidRetentionReference(
+                    compaction_entry_id=entry.id, kept_from_entry_id=kept_id, reason=resolved
+                )
+            )
+            effective_start = idx + 1
+
+    return RetentionBoundary(
+        latest_compaction=latest_compaction,
+        latest_compaction_index=latest_compaction_index,
+        effective_start_index=effective_start,
+        invalid_references=tuple(invalid_refs),
+    )
 
 
 class Session:
