@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 from conftest import NonSelfClosingStream, non_self_closing_stream, scripted_stream
+from pydantic import ValidationError
 
 from kon.config import Config
 from kon.core.compaction import generate_summary, is_overflow, summary_max_tokens
@@ -842,13 +843,25 @@ class TestCompactionConfig:
         cfg = Config({})
         assert cfg.compaction.on_overflow == "continue"
         assert cfg.compaction.buffer_tokens == 20_000
+        assert cfg.compaction.keep_recent_tokens == 20_000
         assert cfg.agent.default_context_window == 200_000
 
     def test_config_override(self):
         cfg = Config({"compaction": {"on_overflow": "pause", "buffer_tokens": 10_000}})
         assert cfg.compaction.on_overflow == "pause"
         assert cfg.compaction.buffer_tokens == 10_000
+        assert cfg.compaction.keep_recent_tokens == 20_000
         assert cfg.agent.default_context_window == 200_000
+
+    @pytest.mark.parametrize("tokens", [0, 8192])
+    def test_keep_recent_tokens_override(self, tokens):
+        cfg = Config({"compaction": {"keep_recent_tokens": tokens}})
+        assert cfg.compaction.keep_recent_tokens == tokens
+
+    @pytest.mark.parametrize("tokens", [-1, 1.5, True, "100"])
+    def test_invalid_keep_recent_tokens(self, tokens):
+        with pytest.raises(ValidationError, match=r"compaction\.keep_recent_tokens"):
+            Config({"compaction": {"keep_recent_tokens": tokens}})
 
     def test_badge_colors_default(self):
         cfg = Config({})

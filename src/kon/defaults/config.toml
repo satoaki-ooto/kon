@@ -51,6 +51,10 @@ on_overflow = "continue" # "continue" or "pause"
 # Safety margin reserved before the model context window is treated as full.
 # Larger values make kon compact earlier, up to a cap of 25% of the context window.
 buffer_tokens = 20000
+# Target number of recent tokens to keep verbatim after compaction (retention is not yet active).
+# Capped at 30% of the usable context window and the space available for the next turn.
+# Set to 0 to summarize all history without keeping recent messages.
+keep_recent_tokens = 20000
 
 [agent]
 # Maximum assistant/tool loop turns kon may use for a single user request.

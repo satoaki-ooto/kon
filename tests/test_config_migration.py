@@ -14,6 +14,10 @@ def test_old_config_is_migrated_and_backed_up(tmp_path, monkeypatch):
 [meta]
 config_version = 2
 
+[compaction]
+buffer_tokens = 12345
+on_overflow = "pause"
+
 [ui.colors]
 warning = "#123456"
 """.strip()
@@ -26,6 +30,9 @@ warning = "#123456"
     reset_config()
     cfg = get_config()
 
+    assert cfg.compaction.keep_recent_tokens == 20_000
+    assert cfg.compaction.buffer_tokens == 12_345
+    assert cfg.compaction.on_overflow == "pause"
     assert cfg.ui.theme == "gruvbox-dark"
     assert cfg.ui.colors.notice == "#fe8019"
 
