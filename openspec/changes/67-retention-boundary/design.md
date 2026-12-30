@@ -68,9 +68,7 @@ class RetentionBoundary:
         return bool(self.invalid_references)
 
 
-def resolve_retention_boundary(
-    active_entries: Sequence[SessionEntry],
-) -> RetentionBoundary: ...
+def resolve_retention_boundary(active_entries: Sequence[SessionEntry]) -> RetentionBoundary: ...
 ```
 
 - **Why a pure module-level function rather than a `Session` method**: It is directly testable with both `session.active_entries` / `session.get_branch(...)` and synthetic entry sequences, keeps `Session` untouched in #67, and gives #49 a clean helper to call from both `Session.messages` and `Session.load()`.
