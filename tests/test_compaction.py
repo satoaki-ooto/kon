@@ -466,6 +466,7 @@ class TestCompactionFailurePreservesSession:
         assert end_event.reason
         # The failed iterative attempt still selected the compacted view + update prompt.
         assert requests[-1][-1] == UserMessage(content=UPDATE_SUMMARIZATION_PROMPT)
+        assert "old question" not in str(requests[-1])
         assert session.entries == entries_before
         compaction_entries = [e for e in session.entries if isinstance(e, CompactionEntry)]
         assert len(compaction_entries) == 1
@@ -793,8 +794,11 @@ class _TestCommandsApp(CommandsMixin):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["pause", "continue"])
-@pytest.mark.parametrize("automatic", [True, False])
-async def test_iterative_compaction_requests(monkeypatch, fake_chat, mode, automatic):
+@pytest.mark.parametrize("first_automatic", [True, False])
+@pytest.mark.parametrize("alternate", [True, False])
+async def test_iterative_compaction_requests(
+    monkeypatch, fake_chat, mode, first_automatic, alternate
+):
     monkeypatch.setattr(kon_config.compaction, "on_overflow", mode)
     session = Session.in_memory()
     provider = MockProvider()
@@ -817,6 +821,9 @@ async def test_iterative_compaction_requests(monkeypatch, fake_chat, mode, autom
     )
     history = []
     expected = []
+    automatic = first_automatic
+    first_leaf = None
+    first_user = first_reply = None
     for step in range(1, 4):
         user = UserMessage(content=f"raw question {step}")
         reply = AssistantMessage(
@@ -826,6 +833,9 @@ async def test_iterative_compaction_requests(monkeypatch, fake_chat, mode, autom
         session.append_message(reply)
         history.extend([user, reply])
         leaf = session.leaf_id
+        if step == 1:
+            first_leaf = leaf
+            first_user, first_reply = user, reply
         if automatic:
             events = [e async for e in agent._check_compaction(StopReason.STOP, "test", None)]
             assert events[-1].type == "compaction_end" and not events[-1].aborted
@@ -858,7 +868,7 @@ async def test_iterative_compaction_requests(monkeypatch, fake_chat, mode, autom
             history.append(continuation)
         assert session.messages == expected
         assert session.all_messages == history
-        automatic = not automatic
+        automatic = not automatic if alternate else first_automatic
 
     # A sibling branch without compactions starts with the initial prompt again,
     # even when a real user message repeats the synthetic summary question.
@@ -867,6 +877,14 @@ async def test_iterative_compaction_requests(monkeypatch, fake_chat, mode, autom
     session.append_message(question)
     await app._do_compact()
     assert requests[-1] == [question, UserMessage(content=SUMMARIZATION_PROMPT)]
+
+    # Navigating back to an ancestor before the first compaction also uses the
+    # initial prompt with that branch's raw messages.
+    assert first_leaf is not None and first_user is not None and first_reply is not None
+    session.move_to(first_leaf)
+    await app._do_compact()
+    assert fake_chat.errors == []
+    assert requests[-1] == [first_user, first_reply, UserMessage(content=SUMMARIZATION_PROMPT)]
 
 
 class TestCompactionUsageBacktracking:

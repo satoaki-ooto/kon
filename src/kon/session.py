@@ -447,7 +447,6 @@ class Session:
 
     @property
     def has_compaction(self) -> bool:
-        """Whether the active branch contains a prior compaction entry."""
         return any(isinstance(entry, CompactionEntry) for entry in self.active_entries)
 
     @property

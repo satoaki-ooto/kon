@@ -18,7 +18,35 @@ from ..core.types import Message, Usage, UserMessage
 from ..llm.base import BaseProvider
 from .completion import collect_completed_text
 
-SUMMARIZATION_PROMPT = """Provide a detailed prompt for continuing our \
+_SUMMARY_TEMPLATE = """---
+## Goal
+
+[What goal(s) is the user trying to accomplish?]
+
+## Instructions
+
+- [What important instructions did the user give you that are relevant]
+- [If there is a plan or spec, include information about it
+  so next agent can continue using it]
+
+## Discoveries
+
+[What notable things were learned during this conversation that would
+be useful for the next agent to know when continuing the work]
+
+## Accomplished
+
+[What work has been completed, what work is still in progress,
+and what work is left?]
+
+## Relevant files / directories
+
+[Construct a structured list of relevant files that have been read,
+edited, or created that pertain to the task at hand. If all the files
+in a directory are relevant, include the path to the directory.]
+---"""
+
+SUMMARIZATION_PROMPT = f"""Provide a detailed prompt for continuing our \
 conversation above. Focus on information that would be helpful for \
 continuing the conversation, including what we did, what we're doing, \
 which files we're working on, and what we're going to do next. \
@@ -26,36 +54,10 @@ The summary that you construct will be used so that another agent \
 can read it and continue the work.
 
 When constructing the summary, try to stick to this template:
----
-## Goal
-
-[What goal(s) is the user trying to accomplish?]
-
-## Instructions
-
-- [What important instructions did the user give you that are relevant]
-- [If there is a plan or spec, include information about it
-  so next agent can continue using it]
-
-## Discoveries
-
-[What notable things were learned during this conversation that would
-be useful for the next agent to know when continuing the work]
-
-## Accomplished
-
-[What work has been completed, what work is still in progress,
-and what work is left?]
-
-## Relevant files / directories
-
-[Construct a structured list of relevant files that have been read,
-edited, or created that pertain to the task at hand. If all the files
-in a directory are relevant, include the path to the directory.]
----"""
+{_SUMMARY_TEMPLATE}"""
 
 
-UPDATE_SUMMARIZATION_PROMPT = """The conversation above begins with an earlier summary \
+UPDATE_SUMMARIZATION_PROMPT = f"""The conversation above begins with an earlier summary \
 pair — a synthetic user question and the assistant's previous summary — followed \
 by subsequent messages. Update and integrate the previous summary with the new \
 progress, discoveries, accomplished work, remaining steps, and relevant \
@@ -63,33 +65,7 @@ files/directories, preserving still-relevant earlier context while removing \
 obsolete details.
 
 When constructing the updated summary, try to stick to this template:
----
-## Goal
-
-[What goal(s) is the user trying to accomplish?]
-
-## Instructions
-
-- [What important instructions did the user give you that are relevant]
-- [If there is a plan or spec, include information about it
-  so next agent can continue using it]
-
-## Discoveries
-
-[What notable things were learned during this conversation that would
-be useful for the next agent to know when continuing the work]
-
-## Accomplished
-
-[What work has been completed, what work is still in progress,
-and what work is left?]
-
-## Relevant files / directories
-
-[Construct a structured list of relevant files that have been read,
-edited, or created that pertain to the task at hand. If all the files
-in a directory are relevant, include the path to the directory.]
----"""
+{_SUMMARY_TEMPLATE}"""
 
 
 @dataclass(frozen=True)
