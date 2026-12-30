@@ -152,7 +152,8 @@ class TestRetainedTurnBudget:
         self,
         *,
         context_window: int = 200_000,
-        max_output_tokens: int | None = 16_384,
+        max_output_tokens: int = 16_384,
+        provider_max_tokens: int | None = 16_384,
         buffer_tokens: int = 20_000,
         keep_recent_tokens: int = 10_000,
         overhead_tokens: int = 0,
@@ -160,6 +161,7 @@ class TestRetainedTurnBudget:
         return retained_turn_budget(
             context_window=context_window,
             max_output_tokens=max_output_tokens,
+            provider_max_tokens=provider_max_tokens,
             buffer_tokens=buffer_tokens,
             keep_recent_tokens=keep_recent_tokens,
             overhead_tokens=overhead_tokens,
@@ -169,6 +171,7 @@ class TestRetainedTurnBudget:
         (
             "context_window",
             "max_output_tokens",
+            "provider_max_tokens",
             "buffer_tokens",
             "keep_recent_tokens",
             "overhead_tokens",
@@ -177,28 +180,29 @@ class TestRetainedTurnBudget:
         [
             # keep_recent_tokens is the smallest term
             # (usable = 183_616, window_cap = 55_084, remaining = 167_172)
-            (200_000, 16_384, 20_000, 10_000, 0, 10_000),
-            (200_000, 16_384, 20_000, 5_000, 0, 5_000),
+            (200_000, 16_384, 16_384, 20_000, 10_000, 0, 10_000),
+            (200_000, 16_384, 16_384, 20_000, 5_000, 0, 5_000),
             # floor(usable * 0.30) = 55_084 is the smallest term
-            (200_000, 16_384, 20_000, 100_000, 0, 55_084),
+            (200_000, 16_384, 16_384, 20_000, 100_000, 0, 55_084),
             # remaining = 7_172 is the smallest term
-            (200_000, 16_384, 20_000, 100_000, 160_000, 7_172),
+            (200_000, 16_384, 16_384, 20_000, 100_000, 160_000, 7_172),
             # exact 30% boundary: usable = 10_000 -> cap = 3_000 exactly
-            (12_000, None, 2_000, 5_000, 0, 3_000),
-            (12_000, None, 2_000, 3_001, 0, 3_000),
-            (12_000, None, 2_000, 2_999, 0, 2_999),
+            (12_000, 2_000, None, 2_000, 5_000, 0, 3_000),
+            (12_000, 2_000, None, 2_000, 3_001, 0, 3_000),
+            (12_000, 2_000, None, 2_000, 2_999, 0, 2_999),
             # all three terms coincide at 3_000
-            (12_000, None, 2_000, 3_000, 4_940, 3_000),
+            (12_000, 2_000, None, 2_000, 3_000, 4_940, 3_000),
             # non-divisible window: floor(10_003 * 0.30) = 3_000, not 3_001
-            (12_003, None, 2_000, 5_000, 0, 3_000),
+            (12_003, 2_000, None, 2_000, 5_000, 0, 3_000),
             # 8k window fitted by fit_output_tokens: usable = 6_144 -> 1_843
-            (8_192, 16_384, 20_000, 5_000, 0, 1_843),
+            (8_192, 16_384, 16_384, 20_000, 5_000, 0, 1_843),
         ],
     )
     def test_returns_min_of_three_limiting_terms(
         self,
         context_window: int,
-        max_output_tokens: int | None,
+        max_output_tokens: int,
+        provider_max_tokens: int | None,
         buffer_tokens: int,
         keep_recent_tokens: int,
         overhead_tokens: int,
@@ -208,6 +212,7 @@ class TestRetainedTurnBudget:
             retained_turn_budget(
                 context_window=context_window,
                 max_output_tokens=max_output_tokens,
+                provider_max_tokens=provider_max_tokens,
                 buffer_tokens=buffer_tokens,
                 keep_recent_tokens=keep_recent_tokens,
                 overhead_tokens=overhead_tokens,
@@ -226,7 +231,8 @@ class TestRetainedTurnBudget:
         assert (
             self._budget(
                 context_window=12_000,
-                max_output_tokens=None,
+                max_output_tokens=2_000,
+                provider_max_tokens=None,
                 buffer_tokens=2_000,
                 overhead_tokens=overhead_tokens,
             )
@@ -242,6 +248,7 @@ class TestRetainedTurnBudget:
             self._budget(
                 context_window=8_192,
                 max_output_tokens=16_384,
+                provider_max_tokens=16_384,
                 buffer_tokens=20_000,
                 keep_recent_tokens=5_000,
             )
@@ -255,6 +262,7 @@ class TestRetainedTurnBudget:
             self._budget(
                 context_window=8_192,
                 max_output_tokens=16_384,
+                provider_max_tokens=16_384,
                 buffer_tokens=20_000,
                 keep_recent_tokens=5_000,
                 overhead_tokens=overhead_tokens,
@@ -263,14 +271,14 @@ class TestRetainedTurnBudget:
         )
 
     @pytest.mark.parametrize("context_window", [1, 2, 3])
-    @pytest.mark.parametrize("max_output_tokens", [16_384, None])
+    @pytest.mark.parametrize("provider_max_tokens", [16_384, None])
     def test_tiny_windows_below_four_return_zero(
-        self, context_window: int, max_output_tokens: int | None
+        self, context_window: int, provider_max_tokens: int | None
     ):
         assert (
             self._budget(
                 context_window=context_window,
-                max_output_tokens=max_output_tokens,
+                provider_max_tokens=provider_max_tokens,
                 keep_recent_tokens=1_000,
             )
             == 0
@@ -280,21 +288,31 @@ class TestRetainedTurnBudget:
     def test_non_positive_context_window_returns_zero(self, context_window: int):
         assert self._budget(context_window=context_window, keep_recent_tokens=1_000) == 0
 
-    @pytest.mark.parametrize("max_output_tokens", [None, 0, -1])
-    def test_unset_max_output_tokens_falls_back_to_buffer_tokens(
-        self, max_output_tokens: int | None
+    @pytest.mark.parametrize("provider_max_tokens", [None, 0, -1])
+    def test_unset_provider_max_tokens_falls_back_to_buffer_tokens(
+        self, provider_max_tokens: int | None
     ):
         # R = buffer_tokens = 20_000 -> usable = 180_000,
         # window_cap = 54_000 is the smallest term.
         assert (
-            self._budget(max_output_tokens=max_output_tokens, keep_recent_tokens=100_000) == 54_000
+            self._budget(
+                max_output_tokens=20_000,
+                provider_max_tokens=provider_max_tokens,
+                keep_recent_tokens=100_000,
+            )
+            == 54_000
         )
 
-    def test_unset_max_output_tokens_reserves_min_of_buffer_and_quarter_window(self):
+    def test_unset_provider_max_tokens_reserves_min_of_buffer_and_quarter_window(self):
         # context_window // 4 = 10_000 < buffer_tokens = 20_000
         # -> usable = 30_000, window_cap = 9_000 is the smallest term.
         assert (
-            self._budget(context_window=40_000, max_output_tokens=None, keep_recent_tokens=50_000)
+            self._budget(
+                context_window=40_000,
+                max_output_tokens=20_000,
+                provider_max_tokens=None,
+                keep_recent_tokens=50_000,
+            )
             == 9_000
         )
 
@@ -303,7 +321,8 @@ class TestRetainedTurnBudget:
         assert (
             self._budget(
                 context_window=20_000,
-                max_output_tokens=None,
+                max_output_tokens=12_000,
+                provider_max_tokens=None,
                 buffer_tokens=12_000,
                 keep_recent_tokens=10_000,
                 overhead_tokens=0,
@@ -314,7 +333,8 @@ class TestRetainedTurnBudget:
         assert (
             self._budget(
                 context_window=20_000,
-                max_output_tokens=None,
+                max_output_tokens=12_000,
+                provider_max_tokens=None,
                 buffer_tokens=12_000,
                 keep_recent_tokens=10_000,
                 overhead_tokens=-500,
@@ -325,7 +345,8 @@ class TestRetainedTurnBudget:
         assert (
             self._budget(
                 context_window=20_000,
-                max_output_tokens=None,
+                max_output_tokens=12_000,
+                provider_max_tokens=None,
                 buffer_tokens=12_000,
                 keep_recent_tokens=10_000,
                 overhead_tokens=100,
@@ -337,27 +358,29 @@ class TestRetainedTurnBudget:
         (
             "context_window",
             "max_output_tokens",
+            "provider_max_tokens",
             "buffer_tokens",
             "keep_recent_tokens",
             "overhead_tokens",
         ),
         [
-            (200_000, 16_384, 20_000, 10_000, 0),
-            (200_000, 16_384, 20_000, 100_000, 160_000),
-            (12_000, None, 2_000, 5_000, 0),
-            (12_003, None, 2_000, 5_000, 4_940),
-            (8_192, 16_384, 20_000, 5_000, 0),
-            (8_192, 16_384, 20_000, 5_000, 4_000),
-            (40_000, None, 20_000, 50_000, 0),
-            (20_000, None, 12_000, 10_000, -500),
-            (200_000, 0, 20_000, 100_000, 0),
-            (12_000, None, 2_000, 5_000, 7_940),
+            (200_000, 16_384, 16_384, 20_000, 10_000, 0),
+            (200_000, 16_384, 16_384, 20_000, 100_000, 160_000),
+            (12_000, 2_000, None, 2_000, 5_000, 0),
+            (12_003, 2_000, None, 2_000, 5_000, 4_940),
+            (8_192, 16_384, 16_384, 20_000, 5_000, 0),
+            (8_192, 16_384, 16_384, 20_000, 5_000, 4_000),
+            (40_000, 20_000, None, 20_000, 50_000, 0),
+            (20_000, 12_000, None, 12_000, 10_000, -500),
+            (200_000, 20_000, 0, 20_000, 100_000, 0),
+            (12_000, 2_000, None, 2_000, 5_000, 7_940),
         ],
     )
     def test_positive_budget_preserves_room_invariant(
         self,
         context_window: int,
-        max_output_tokens: int | None,
+        max_output_tokens: int,
+        provider_max_tokens: int | None,
         buffer_tokens: int,
         keep_recent_tokens: int,
         overhead_tokens: int,
@@ -365,14 +388,19 @@ class TestRetainedTurnBudget:
         budget = retained_turn_budget(
             context_window=context_window,
             max_output_tokens=max_output_tokens,
+            provider_max_tokens=provider_max_tokens,
             buffer_tokens=buffer_tokens,
             keep_recent_tokens=keep_recent_tokens,
             overhead_tokens=overhead_tokens,
         )
         if budget <= 0:
             return
-        output_reserve = summary_output_cap(context_window, max_output_tokens, buffer_tokens)
-        usable = context_window - min(buffer_tokens, output_reserve, context_window // 4)
+        output_reserve = summary_output_cap(
+            context_window, provider_max_tokens, max(0, buffer_tokens)
+        )
+        usable = context_window - min(
+            max(0, buffer_tokens), max(0, max_output_tokens), context_window // 4
+        )
         assert (
             max(0, overhead_tokens) + output_reserve + FIXED_COMPACTION_OVERHEAD_TOKENS + budget
             <= usable
@@ -391,6 +419,72 @@ class TestRetainedTurnBudget:
         ]
         assert FIXED_COMPACTION_OVERHEAD_TOKENS == 60
         assert estimate_history_tokens(fixed_text_messages) == FIXED_COMPACTION_OVERHEAD_TOKENS
+
+    def test_unequal_max_output_and_provider_max_tokens_match_is_overflow(self):
+        # max_output_tokens (overflow limit) and provider_max_tokens (summary
+        # output cap R) are independent: usable must follow is_overflow()'s
+        # threshold rather than the smaller provider cap.
+        context_window = 8_000
+        buffer_tokens = 3_000
+        max_output_tokens = 2_000
+        provider_max_tokens = 1_000
+
+        assert summary_output_cap(context_window, provider_max_tokens, buffer_tokens) == 1_000
+        # is_overflow reserves min(3_000, 2_000, 8_000 // 4) = 2_000 -> usable = 6_000.
+        assert not is_overflow(
+            Usage(input_tokens=5_999), context_window, max_output_tokens, buffer_tokens
+        )
+        assert is_overflow(
+            Usage(input_tokens=6_000), context_window, max_output_tokens, buffer_tokens
+        )
+        # usable = 6_000, R = 1_000
+        # -> remaining = 6_000 - 4_000 - 1_000 - 60 = 940.
+        assert (
+            self._budget(
+                context_window=context_window,
+                max_output_tokens=max_output_tokens,
+                provider_max_tokens=provider_max_tokens,
+                buffer_tokens=buffer_tokens,
+                keep_recent_tokens=5_000,
+                overhead_tokens=4_000,
+            )
+            == 940
+        )
+
+    @pytest.mark.parametrize(
+        ("max_output_tokens", "buffer_tokens"),
+        [(2_000, -100_000), (-100_000, 2_000), (-100_000, -100_000)],
+    )
+    def test_negative_limits_are_clamped_to_zero(self, max_output_tokens: int, buffer_tokens: int):
+        # Negative buffer_tokens / max_output_tokens must not inflate usable
+        # beyond context_window or produce a negative output reserve R.
+        budget = self._budget(
+            context_window=10_000,
+            max_output_tokens=max_output_tokens,
+            provider_max_tokens=None,
+            buffer_tokens=buffer_tokens,
+            keep_recent_tokens=50_000,
+            overhead_tokens=0,
+        )
+        # reserved = 0 -> usable = 10_000; window_cap = 3_000 is the bound.
+        assert budget == 3_000
+        assert budget <= 10_000
+
+    def test_negative_buffer_tokens_does_not_produce_negative_output_reserve(self):
+        # With provider_max_tokens unset, R falls back to the clamped
+        # buffer_tokens (0), not the raw negative value.
+        # usable = 10_000, R = 0 -> remaining = 10_000 - 7_000 - 0 - 60 = 2_940.
+        assert (
+            self._budget(
+                context_window=10_000,
+                max_output_tokens=2_000,
+                provider_max_tokens=None,
+                buffer_tokens=-100_000,
+                keep_recent_tokens=50_000,
+                overhead_tokens=7_000,
+            )
+            == 2_940
+        )
 
 
 # ---------------------------------------------------------------------------

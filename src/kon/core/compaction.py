@@ -212,17 +212,24 @@ FIXED_COMPACTION_OVERHEAD_TOKENS = estimate_text_tokens(
 def retained_turn_budget(
     *,
     context_window: int,
-    max_output_tokens: int | None,
+    max_output_tokens: int,
+    provider_max_tokens: int | None,
     buffer_tokens: int,
     keep_recent_tokens: int,
     overhead_tokens: int = 0,
 ) -> int:
-    """Calculate the maximum token budget for recent turns retained across compaction."""
+    """Calculate the maximum token budget for recent turns retained across compaction.
+
+    ``max_output_tokens`` is the overflow limit shared with ``is_overflow()``;
+    ``provider_max_tokens`` is the provider output cap feeding the reserve ``R``.
+    """
     if keep_recent_tokens <= 0 or context_window <= 0:
         return 0
 
-    output_reserve = summary_output_cap(context_window, max_output_tokens, buffer_tokens)
-    reserved = min(buffer_tokens, output_reserve, context_window // 4)
+    safe_buffer = max(0, buffer_tokens)
+    safe_max_output = max(0, max_output_tokens)
+    output_reserve = summary_output_cap(context_window, provider_max_tokens, safe_buffer)
+    reserved = min(safe_buffer, safe_max_output, context_window // 4)
     usable = context_window - reserved
     if usable <= 0:
         return 0

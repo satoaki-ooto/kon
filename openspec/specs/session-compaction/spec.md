@@ -140,7 +140,7 @@ The request-budget calculation SHALL return `max_tokens=None` when the context w
 - **THEN** the summary provider call receives `max_tokens=None` and `did_compact` still suppresses back-to-back re-compaction on a still-overflowing follow-up turn while allowing retry after an aborted compaction
 
 ### Requirement: Retained turn token budget bounds recent context safely
-Compaction SHALL provide a pure `retained_turn_budget(...)` calculation near `is_overflow()` returning `min(keep_recent_tokens, (usable * 30) // 100, remaining)`, using `R = summary_output_cap(context_window, max_output_tokens, buffer_tokens)`, `usable = context_window - min(buffer_tokens, R, context_window // 4)`, and `remaining = usable - max(0, overhead_tokens) - R - est(fixed text)`.
+Compaction SHALL provide a pure `retained_turn_budget(...)` calculation near `is_overflow()` returning `min(keep_recent_tokens, (usable * 30) // 100, remaining)`, with `usable = context_window - min(buffer_tokens, max_output_tokens, context_window // 4)` matching `is_overflow()` (`buffer_tokens` and `max_output_tokens` clamped non-negative), `R = summary_output_cap(context_window, provider_max_tokens, buffer_tokens)`, and `remaining = usable - max(0, overhead_tokens) - R - est(fixed text)`.
 
 #### Scenario: Each of the three limiting terms bounds keep_budget
 - **WHEN** `retained_turn_budget` is evaluated in cases where (a) `keep_recent_tokens` is smallest, (b) `floor(usable * 0.30)` is smallest, and (c) `remaining` is smallest
@@ -150,9 +150,17 @@ Compaction SHALL provide a pure `retained_turn_budget(...)` calculation near `is
 - **WHEN** `usable` is evenly divisible by 10 (exact 30% boundary) or not evenly divisible by 10 (fractional 30% value) and the 30% cap is the limiting term
 - **THEN** the returned budget equals exact `(usable * 30) // 100` on the divisible boundary and rounds down to the integer floor on the non-divisible window
 
-#### Scenario: Unset max_output_tokens falls back to buffer_tokens for R
-- **WHEN** `max_output_tokens` is `None` or non-positive
-- **THEN** `R` equals `buffer_tokens` and `usable` reserves `min(buffer_tokens, context_window // 4)`
+#### Scenario: Unset provider_max_tokens falls back to buffer_tokens for R
+- **WHEN** `provider_max_tokens` is `None` or non-positive
+- **THEN** `R` equals `buffer_tokens` and `usable` reserves `min(buffer_tokens, max_output_tokens, context_window // 4)` matching `is_overflow()`
+
+#### Scenario: Unequal max_output_tokens and provider_max_tokens bound usable and R independently
+- **WHEN** the overflow limit `max_output_tokens` differs from the provider output cap `provider_max_tokens`
+- **THEN** `usable` is computed from `max_output_tokens` exactly as `is_overflow()` does while `R` is fitted from `provider_max_tokens`, so the retained budget cannot overflow the next turn
+
+#### Scenario: Negative buffer_tokens or max_output_tokens are clamped to zero
+- **WHEN** `buffer_tokens` or `max_output_tokens` is negative
+- **THEN** the value is treated as `0` so `usable` never exceeds `context_window` and `R` is never negative
 
 #### Scenario: Positive budget leaves room for reserved output and fixed text inside usable window
 - **WHEN** `retained_turn_budget` returns a positive budget `keep_budget > 0`
@@ -170,8 +178,8 @@ Compaction SHALL provide a pure `retained_turn_budget(...)` calculation near `is
 - **THEN** `retained_turn_budget` returns `0`
 
 #### Scenario: Small window uses fit_output_tokens and tiny windows below 4 return zero
-- **WHEN** `context_window` is a small window (such as 8,192 with a larger `max_output_tokens`) or a tiny window below 4 (1, 2, or 3)
-- **THEN** `R` is fitted via `fit_output_tokens(context_window, max_output_tokens, buffer_tokens)`, a small window with remaining room returns the bounded positive budget, a small window with oversized overhead returns `0`, and tiny windows below 4 return `0` without error
+- **WHEN** `context_window` is a small window (such as 8,192 with a larger `provider_max_tokens`) or a tiny window below 4 (1, 2, or 3)
+- **THEN** `R` is fitted via `fit_output_tokens(context_window, provider_max_tokens, buffer_tokens)`, a small window with remaining room returns the bounded positive budget, a small window with oversized overhead returns `0`, and tiny windows below 4 return `0` without error
 
 #### Scenario: Existing overflow threshold behavior is preserved
 - **WHEN** `is_overflow` is evaluated on usage below, at, and above the usable threshold
