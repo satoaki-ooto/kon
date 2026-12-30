@@ -15,11 +15,19 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
-from ..core.types import Message, ToolDefinition, Usage, UserMessage
+from ..core.types import (
+    AssistantMessage,
+    Message,
+    ToolCall,
+    ToolDefinition,
+    ToolResultMessage,
+    Usage,
+    UserMessage,
+)
 from ..llm.base import BaseProvider
-from ..session import SessionEntry
+from ..session import CompactedView, CompactionEntry, MessageEntry, RetentionBoundary, SessionEntry
 from .completion import collect_completed_text
-from .token_estimation import calibrate_context, estimate_text_tokens
+from .token_estimation import ContextCalibration, calibrate_context, estimate_text_tokens
 
 _SUMMARY_TEMPLATE = """---
 ## Goal
@@ -242,6 +250,134 @@ def retained_turn_budget(
 
     window_cap = (usable * 30) // 100
     return min(keep_recent_tokens, window_cap, remaining)
+
+
+@dataclass(frozen=True)
+class RetentionPlan:
+    """Atomic partition of a CompactedView into summary input and retained turns."""
+
+    summary_messages: tuple[Message, ...]
+    retained_entries: tuple[MessageEntry, ...]
+    kept_from_entry_id: str | None
+
+    @property
+    def retained_messages(self) -> tuple[Message, ...]:
+        return tuple(entry.message for entry in self.retained_entries)
+
+
+def select_recent_context(
+    view: CompactedView, calibration: ContextCalibration, keep_budget: int
+) -> RetentionPlan:
+    """Partition ``view`` into pre-cut summary input and retained recent turns.
+
+    Walks ``view.message_entries`` backward and keeps the oldest whole
+    ``UserMessage`` turn whose complete calibrated suffix fits ``keep_budget``.
+    Returns a no-retention plan (the full view as ``summary_messages``) when no
+    consistent partition exists. Raises ``ValueError`` on structurally invalid
+    input or an ambiguous selected boundary ID; never guesses an ID, splits a
+    turn, or repairs history. Reference validation of historical
+    ``kept_from_entry_id`` values stays with ``resolve_retention_boundary``.
+    """
+    if not isinstance(view, CompactedView):
+        raise ValueError("view must be a CompactedView")
+    if not isinstance(view.boundary, RetentionBoundary):
+        raise ValueError("view.boundary must be a RetentionBoundary")
+
+    summary_messages = view.summary_messages
+    if not isinstance(summary_messages, tuple) or not all(
+        isinstance(message, Message) for message in summary_messages
+    ):
+        raise ValueError("view.summary_messages must be a tuple of Message")
+    latest_compaction = view.latest_compaction
+    if latest_compaction is not None and not isinstance(latest_compaction, CompactionEntry):
+        raise ValueError("view.latest_compaction must be a CompactionEntry or None")
+    if latest_compaction is None:
+        if summary_messages:
+            raise ValueError("view.summary_messages must be empty without a compaction")
+    elif not (
+        len(summary_messages) == 2
+        and isinstance(summary_messages[0], UserMessage)
+        and isinstance(summary_messages[1], AssistantMessage)
+    ):
+        raise ValueError(
+            "view.summary_messages must be the synthetic (UserMessage, AssistantMessage) pair"
+        )
+
+    entries = view.message_entries
+    if not isinstance(entries, tuple) or not all(
+        isinstance(entry, MessageEntry)
+        and isinstance(entry.id, str)
+        and isinstance(entry.message, Message)
+        for entry in entries
+    ):
+        raise ValueError(
+            "view.message_entries must be a tuple of MessageEntry with str id and Message"
+        )
+
+    if not isinstance(calibration, ContextCalibration):
+        raise ValueError("calibration must be a ContextCalibration")
+    for value in (
+        calibration.observed_tokens,
+        calibration.denominator_tokens,
+        calibration.view_tokens,
+        calibration.overhead_tokens,
+    ):
+        if type(value) is not int or value < 0:
+            raise ValueError("ContextCalibration fields must be non-negative ints")
+
+    if type(keep_budget) is not int:
+        raise ValueError("keep_budget must be an int")
+
+    all_messages = (*summary_messages, *(entry.message for entry in entries))
+    if keep_budget <= 0 or not entries:
+        return RetentionPlan(
+            summary_messages=all_messages, retained_entries=(), kept_from_entry_id=None
+        )
+
+    cut_index: int | None = None
+    for index in range(len(entries) - 1, -1, -1):
+        if not isinstance(entries[index].message, UserMessage):
+            continue
+        suffix_messages = tuple(entry.message for entry in entries[index:])
+        # deliberate: each candidate re-estimates its whole suffix, an O(turns^2)
+        # cost bounded by small compaction views; if views ever grow large,
+        # accumulate raw history tokens once and scale the total to preserve
+        # ContextCalibration's single-ceiling rounding.
+        suffix_tokens = calibration.estimate_messages(suffix_messages)
+        if type(suffix_tokens) is not int or suffix_tokens < 0:
+            raise ValueError("calibration.estimate_messages must return a non-negative int")
+        if suffix_tokens > keep_budget:
+            break
+        cut_index = index
+
+    if cut_index is None or cut_index == 0:
+        return RetentionPlan(
+            summary_messages=all_messages, retained_entries=(), kept_from_entry_id=None
+        )
+
+    candidate_id = entries[cut_index].id
+    if candidate_id == "" or (
+        sum(1 for entry in view.message_entries if entry.id == candidate_id) != 1
+    ):
+        raise ValueError("selected boundary entry ID must be non-empty and unique")
+
+    seen_tool_call_ids: set[str] = set()
+    for entry in entries[cut_index:]:
+        message = entry.message
+        if isinstance(message, AssistantMessage):
+            seen_tool_call_ids.update(
+                block.id for block in message.content if isinstance(block, ToolCall)
+            )
+        elif isinstance(message, ToolResultMessage) and (
+            message.tool_call_id not in seen_tool_call_ids
+        ):
+            raise ValueError("Retained suffix contains a tool result without a matching tool call")
+
+    return RetentionPlan(
+        summary_messages=(*summary_messages, *(entry.message for entry in entries[:cut_index])),
+        retained_entries=entries[cut_index:],
+        kept_from_entry_id=candidate_id,
+    )
 
 
 def _calculate_context_tokens(usage: Usage) -> int:
