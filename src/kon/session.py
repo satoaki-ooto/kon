@@ -575,6 +575,38 @@ class Session:
         self._append_entry(entry)
         return entry.id
 
+    def append_custom_message_persisted(
+        self,
+        custom_type: str,
+        content: str,
+        display: bool = True,
+        details: dict[str, Any] | None = None,
+    ) -> str:
+        """Append a custom message, confirming persistence or rolling back in-memory state."""
+        prev_len = len(self._entries)
+        prev_leaf_id = self._leaf_id
+        entry = CustomMessageEntry(
+            id=self._generate_entry_id(),
+            parent_id=self._leaf_id,
+            timestamp=_now_iso(),
+            custom_type=custom_type,
+            content=content,
+            display=display,
+            details=details,
+        )
+        self._entries.append(entry)
+        self._by_id[entry.id] = entry
+        self._leaf_id = entry.id
+        try:
+            self.ensure_persisted()
+        except BaseException:
+            if self._persisted_entries_count <= prev_len:
+                self._entries.pop()
+                self._by_id.pop(entry.id, None)
+                self._leaf_id = prev_leaf_id
+            raise
+        return entry.id
+
     def append_session_info(self, name: str) -> str:
         entry = SessionInfoEntry(
             id=self._generate_entry_id(), parent_id=self._leaf_id, timestamp=_now_iso(), name=name

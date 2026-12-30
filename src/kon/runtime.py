@@ -14,7 +14,7 @@ from .core.compaction import (
     generate_summary,
     prepare_compaction_input,
 )
-from .core.handoff import generate_handoff_prompt
+from .core.handoff import format_handoff_prompt, generate_handoff_prompt
 from .core.token_estimation import latest_interval_usage
 from .core.types import TextContent, UserMessage
 from .llm import (
@@ -560,8 +560,9 @@ class ConversationRuntime:
                 if model_info.context_window is not None
                 else kon_config.agent.default_context_window
             )
-        if self.agent is not None and self.agent.config.context_window is not None:
-            return self.agent.config.context_window
+        agent_config = getattr(self.agent, "config", None)
+        if agent_config is not None and agent_config.context_window is not None:
+            return agent_config.context_window
         return kon_config.agent.default_context_window
 
     async def compact_now(self) -> CompactionResult:
@@ -598,11 +599,24 @@ class ConversationRuntime:
             raise RuntimeError("Agent not initialized")
 
         source_session = self.session
+        view_messages = source_session.messages
+        handoff_instruction = format_handoff_prompt(query)
+        budget = calculate_request_budget(
+            active_entries=source_session.active_entries,
+            view_messages=view_messages,
+            instruction=handoff_instruction,
+            context_window=self._resolve_context_window(),
+            provider_max_tokens=self.provider.config.max_tokens,
+            buffer_tokens=kon_config.compaction.buffer_tokens,
+            system_prompt=self.agent.system_prompt,
+            tools=get_tool_definitions(self.tools) if self.tools else None,
+        )
         prompt = await generate_handoff_prompt(
-            source_session.all_messages,
+            view_messages,
             self.provider,
             system_prompt=self.agent.system_prompt,
             query=query,
+            max_tokens=budget.max_tokens,
         )
 
         source_session_id = source_session.id
@@ -613,15 +627,14 @@ class ConversationRuntime:
             display=False,
             details={"target_session_id": source_session_id, "query": query},
         )
-        source_session.append_custom_message(
+        new_session.ensure_persisted()
+
+        source_session.append_custom_message_persisted(
             "handoff_forward_link",
             f"Handoff to {new_session.id[:8]}",
             display=False,
             details={"target_session_id": new_session.id, "query": query},
         )
-
-        new_session.ensure_persisted()
-        source_session.ensure_persisted()
 
         self.session = new_session
         self._sync_provider_session_id()
