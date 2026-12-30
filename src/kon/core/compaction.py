@@ -92,24 +92,9 @@ def fit_output_tokens(context_window: int, max_output_tokens: int, buffer_tokens
 def is_overflow(
     usage: Usage, context_window: int, max_output_tokens: int, buffer_tokens: int
 ) -> bool:
-    count = (
-        usage.input_tokens
-        + usage.output_tokens
-        + usage.cache_read_tokens
-        + usage.cache_write_tokens
-    )
     reserved = min(buffer_tokens, max_output_tokens, context_window // 4)
     usable = context_window - reserved
-    return count >= usable
-
-
-def _calculate_context_tokens(usage: Usage) -> int:
-    return (
-        usage.input_tokens
-        + usage.output_tokens
-        + usage.cache_read_tokens
-        + usage.cache_write_tokens
-    )
+    return usage.total_tokens >= usable
 
 
 async def generate_summary(

@@ -6,9 +6,20 @@ Each image adds 1,600 tokens. Omit framing, IDs, signatures, UI metadata and usa
 """
 
 import json
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 
-from .types import ImageContent, Message, TextContent, ThinkingContent, ToolCall, ToolDefinition
+from ..session import CompactionEntry, MessageEntry, SessionEntry
+from .types import (
+    AssistantMessage,
+    ImageContent,
+    Message,
+    TextContent,
+    ThinkingContent,
+    ToolCall,
+    ToolDefinition,
+    Usage,
+)
 
 # A rough allowance for a full-size screenshot, independent of base64 size or compression.
 _IMAGE_TOKENS = 1_600
@@ -47,3 +58,50 @@ def estimate_history_tokens(messages: Iterable[Message]) -> int:
 
 def estimate_tool_tokens(tools: Iterable[ToolDefinition] | None) -> int:
     return sum(estimate_text_tokens(tool.model_dump_json()) for tool in tools or ())
+
+
+@dataclass(frozen=True)
+class ContextObservation:
+    usage: Usage
+    trailing_messages: int
+
+
+def latest_observation(active_entries: Sequence[SessionEntry]) -> ContextObservation | None:
+    """Only entries on the active path since compaction can measure this view."""
+    trailing = 0
+    for entry in reversed(active_entries):
+        if isinstance(entry, CompactionEntry):
+            break
+        if isinstance(entry, MessageEntry):
+            message = entry.message
+            if isinstance(message, AssistantMessage) and message.usage is not None:
+                return ContextObservation(message.usage, trailing)
+            trailing += 1
+    return None
+
+
+def estimate_view_tokens(
+    view: Sequence[Message], active_entries: Sequence[SessionEntry], *, suffix_start: int = 0
+) -> int:
+    """Estimate the full view or a suffix using the same measured prefix.
+
+    The view may include retained history and a synthetic summary. Only the
+    trailing messages after the observation are unmeasured. Charge those once
+    at their heuristic cost. The ratio already absorbs system and tool overhead
+    from usage, so do not add that overhead again to this context estimate.
+    """
+    suffix_start = slice(suffix_start, None).indices(len(view))[0]
+    observation = latest_observation(active_entries)
+    if observation is None or observation.trailing_messages >= len(view):
+        return estimate_history_tokens(view[suffix_start:])
+
+    end = len(view) - observation.trailing_messages
+    measured = estimate_history_tokens(view[:end])
+    observed = observation.usage.total_tokens
+    if not measured or observed <= measured:
+        return estimate_history_tokens(view[suffix_start:])
+
+    candidate = estimate_history_tokens(view[suffix_start:end])
+    # Round up the scaled portion without floating-point rounding errors.
+    calibrated = (candidate * observed + measured - 1) // measured
+    return calibrated + estimate_history_tokens(view[max(end, suffix_start) :])

@@ -20,8 +20,8 @@ from .async_utils import sleep_or_cancel
 from .context import Context, formatted_agent_mds, formatted_git_context, formatted_skills
 from .core.compaction import generate_summary, is_overflow, summary_max_tokens
 from .core.errors import format_error
+from .core.token_estimation import latest_observation
 from .core.types import (
-    AssistantMessage,
     ImageContent,
     Message,
     StopReason,
@@ -42,7 +42,7 @@ from .events import (
     TurnStartEvent,
 )
 from .llm import BaseProvider
-from .session import MessageEntry, Session
+from .session import Session
 from .tools import BaseTool
 from .turn import run_single_turn
 
@@ -276,15 +276,8 @@ class Agent:
         yield AgentEndEvent(stop_reason=stop_reason, total_turns=turn, total_usage=self._run_usage)
 
     def _latest_assistant_usage(self) -> Usage | None:
-        # The most recent assistant entry can be interrupted/error and have no usage.
-        for entry in reversed(self.session.active_entries):
-            if (
-                isinstance(entry, MessageEntry)
-                and isinstance(entry.message, AssistantMessage)
-                and entry.message.usage is not None
-            ):
-                return entry.message.usage
-        return None
+        observation = latest_observation(self.session.active_entries)
+        return observation.usage if observation else None
 
     def _is_context_overflow(self) -> bool:
         last_usage = self._latest_assistant_usage()
@@ -315,12 +308,7 @@ class Agent:
         if cancel_event and cancel_event.is_set():
             return
 
-        tokens_before = (
-            last_usage.input_tokens
-            + last_usage.output_tokens
-            + last_usage.cache_read_tokens
-            + last_usage.cache_write_tokens
-        )
+        tokens_before = last_usage.total_tokens
 
         # Yield start event immediately so UI can show status
         yield CompactionStartEvent()

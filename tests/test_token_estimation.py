@@ -5,6 +5,7 @@ from kon.core.token_estimation import (
     estimate_message_tokens,
     estimate_text_tokens,
     estimate_tool_tokens,
+    estimate_view_tokens,
 )
 from kon.core.types import (
     AssistantMessage,
@@ -17,6 +18,7 @@ from kon.core.types import (
     Usage,
     UserMessage,
 )
+from kon.session import Session
 
 
 @pytest.mark.parametrize(
@@ -96,3 +98,60 @@ def test_tool_definitions_include_name_description_and_schema():
     edit = ToolDefinition(name="edit", description="編集", parameters={"type": "object"})
     assert estimate_tool_tokens([read]) == 17
     assert estimate_tool_tokens([read, edit]) == 34
+
+
+@pytest.mark.parametrize(("observed", "full", "suffix"), [(1, 3, 2), (8, 8, 6)])
+def test_view_and_suffix_share_calibration_floor(observed, full, suffix):
+    session = Session.in_memory()
+    session.append_message(UserMessage(content="hi"))
+    session.append_message(
+        AssistantMessage(content=[TextContent(text="hello")], usage=Usage(input_tokens=observed))
+    )
+    assert estimate_view_tokens(session.messages, session.active_entries) == full
+    assert estimate_view_tokens(session.messages, session.active_entries, suffix_start=1) == suffix
+    assert estimate_view_tokens([], session.active_entries) == 0
+
+
+def test_unmeasured_tail_is_charged_once():
+    session = Session.in_memory()
+    session.append_message(UserMessage(content="hi"))
+    session.append_message(
+        AssistantMessage(
+            content=[TextContent(text="ok")],
+            usage=Usage(
+                input_tokens=1, output_tokens=2, cache_read_tokens=3, cache_write_tokens=4
+            ),
+        )
+    )
+    session.append_message(
+        ToolResultMessage(tool_call_id="1", tool_name="read", content=[TextContent(text="12345")])
+    )
+    session.append_message(AssistantMessage(content=[TextContent(text="oops")], usage=None))
+    session.append_message(UserMessage(content="go"))
+    view, entries = session.messages, session.active_entries
+    assert estimate_view_tokens(view, entries) == 14
+    assert estimate_view_tokens(view, entries, suffix_start=1) == 9
+    assert estimate_view_tokens(view, entries, suffix_start=2) == 4
+    assert estimate_view_tokens(view, entries, suffix_start=4) == 1
+
+
+def test_retained_and_other_branch_usage_cannot_calibrate_view():
+    session = Session.in_memory()
+    old = AssistantMessage(content=[TextContent(text="old")], usage=Usage(input_tokens=999))
+    kept = session.append_message(old)
+    session.append_compaction(summary="summary", first_kept_entry_id=kept, tokens_before=999)
+    fork = session.leaf_id
+    session.append_message(AssistantMessage(content=[], usage=Usage(input_tokens=777)))
+    session.move_to(fork)
+    session.append_message(UserMessage(content="new"))
+    view = [old, *session.messages]
+    assert estimate_view_tokens(view, session.active_entries) == estimate_history_tokens(view)
+    session.append_message(AssistantMessage(content=[], usage=Usage(input_tokens=100)))
+    assert estimate_view_tokens(session.messages, session.active_entries) == 100
+
+
+def test_zero_length_measured_prefix_uses_heuristic():
+    session = Session.in_memory()
+    session.append_message(AssistantMessage(content=[], usage=Usage(input_tokens=100)))
+    session.append_message(UserMessage(content="new"))
+    assert estimate_view_tokens(session.messages, session.active_entries) == 1

@@ -10,7 +10,8 @@ from . import config as kon_config
 from .context import Context
 from .core.compaction import fit_output_tokens, generate_summary, summary_max_tokens
 from .core.handoff import generate_handoff_prompt
-from .core.types import AssistantMessage, TextContent, UserMessage
+from .core.token_estimation import latest_observation
+from .core.types import TextContent, UserMessage
 from .llm import (
     PROVIDER_API_BY_NAME,
     ApiType,
@@ -539,18 +540,8 @@ class ConversationRuntime:
     def latest_assistant_usage_tokens(self) -> int:
         if self.session is None:
             return 0
-        for entry in reversed(self.session.active_entries):
-            if isinstance(entry, MessageEntry) and isinstance(entry.message, AssistantMessage):
-                usage = entry.message.usage
-                if usage is None:
-                    continue
-                return (
-                    usage.input_tokens
-                    + usage.output_tokens
-                    + usage.cache_read_tokens
-                    + usage.cache_write_tokens
-                )
-        return 0
+        observation = latest_observation(self.session.active_entries)
+        return observation.usage.total_tokens if observation else 0
 
     async def compact_now(self) -> CompactionResult:
         if self.provider is None or self.session is None or self.agent is None:

@@ -679,6 +679,33 @@ class _TestCommandsApp(CommandsMixin):
 
 
 class TestCompactionUsageBacktracking:
+    @pytest.mark.asyncio
+    async def test_immediate_second_compaction_has_no_fresh_usage(self, fake_chat):
+        session = Session.in_memory()
+        session.append_message(UserMessage(content="hi"))
+        session.append_message(
+            AssistantMessage(content=[TextContent(text="ok")], usage=Usage(input_tokens=5000))
+        )
+        provider = MockProvider(scenario="simple_text")
+        app = _TestCommandsApp(session=session, provider=provider, chat=fake_chat)
+        agent = Agent(
+            provider=provider,
+            tools=[],
+            session=session,
+            system_prompt="test",
+            config=AgentConfig(context_window=1000, max_output_tokens=1),
+        )
+        assert agent._is_context_overflow()
+        await app._do_compact()
+        assert fake_chat.compaction_tokens == 5000
+        assert not agent._is_context_overflow()
+        await app._do_compact()
+        assert fake_chat.errors == []
+        assert fake_chat.compaction_tokens == 0
+        assert [
+            e.tokens_before for e in session.active_entries if isinstance(e, CompactionEntry)
+        ] == [5000, 0]
+
     def test_manual_compaction_without_messages_is_error(self, fake_chat):
         session = Session.in_memory()
         provider = MockProvider()
