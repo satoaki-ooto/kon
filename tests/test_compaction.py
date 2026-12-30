@@ -11,11 +11,14 @@ from pydantic import ValidationError
 from kon import config as kon_config
 from kon.config import CompactionConfig, Config
 from kon.core.compaction import (
+    FIXED_COMPACTION_OVERHEAD_TOKENS,
     SUMMARIZATION_PROMPT,
     UPDATE_SUMMARIZATION_PROMPT,
     calculate_request_budget,
+    fit_output_tokens,
     generate_summary,
     is_overflow,
+    retained_turn_budget,
     summary_max_tokens,
     summary_output_cap,
 )
@@ -136,6 +139,257 @@ class TestIsOverflow:
         assert not is_overflow(
             usage, context_window=200_000, max_output_tokens=16_000, buffer_tokens=20_000
         )
+
+
+# ---------------------------------------------------------------------------
+# retained_turn_budget tests
+# ---------------------------------------------------------------------------
+
+
+class TestRetainedTurnBudget:
+    def _budget(
+        self,
+        *,
+        context_window: int = 200_000,
+        max_output_tokens: int | None = 16_384,
+        buffer_tokens: int = 20_000,
+        keep_recent_tokens: int = 10_000,
+        overhead_tokens: int = 0,
+    ) -> int:
+        return retained_turn_budget(
+            context_window=context_window,
+            max_output_tokens=max_output_tokens,
+            buffer_tokens=buffer_tokens,
+            keep_recent_tokens=keep_recent_tokens,
+            overhead_tokens=overhead_tokens,
+        )
+
+    @pytest.mark.parametrize(
+        (
+            "context_window",
+            "max_output_tokens",
+            "buffer_tokens",
+            "keep_recent_tokens",
+            "overhead_tokens",
+            "expected",
+        ),
+        [
+            # keep_recent_tokens is the smallest term
+            # (usable = 183_616, window_cap = 55_084, remaining = 167_172)
+            (200_000, 16_384, 20_000, 10_000, 0, 10_000),
+            (200_000, 16_384, 20_000, 5_000, 0, 5_000),
+            # floor(usable * 0.30) = 55_084 is the smallest term
+            (200_000, 16_384, 20_000, 100_000, 0, 55_084),
+            # remaining = 7_172 is the smallest term
+            (200_000, 16_384, 20_000, 100_000, 160_000, 7_172),
+            # exact 30% boundary: usable = 10_000 -> cap = 3_000 exactly
+            (12_000, None, 2_000, 5_000, 0, 3_000),
+            (12_000, None, 2_000, 3_001, 0, 3_000),
+            (12_000, None, 2_000, 2_999, 0, 2_999),
+            # all three terms coincide at 3_000
+            (12_000, None, 2_000, 3_000, 4_940, 3_000),
+            # non-divisible window: floor(10_003 * 0.30) = 3_000, not 3_001
+            (12_003, None, 2_000, 5_000, 0, 3_000),
+            # 8k window fitted by fit_output_tokens: usable = 6_144 -> 1_843
+            (8_192, 16_384, 20_000, 5_000, 0, 1_843),
+        ],
+    )
+    def test_returns_min_of_three_limiting_terms(
+        self,
+        context_window: int,
+        max_output_tokens: int | None,
+        buffer_tokens: int,
+        keep_recent_tokens: int,
+        overhead_tokens: int,
+        expected: int,
+    ):
+        assert (
+            retained_turn_budget(
+                context_window=context_window,
+                max_output_tokens=max_output_tokens,
+                buffer_tokens=buffer_tokens,
+                keep_recent_tokens=keep_recent_tokens,
+                overhead_tokens=overhead_tokens,
+            )
+            == expected
+        )
+
+    @pytest.mark.parametrize("keep_recent_tokens", [0, -1, -1_000])
+    def test_non_positive_keep_recent_tokens_returns_zero(self, keep_recent_tokens: int):
+        assert self._budget(keep_recent_tokens=keep_recent_tokens) == 0
+
+    @pytest.mark.parametrize("overhead_tokens", [7_940, 7_941, 20_000])
+    def test_oversized_overhead_returns_zero(self, overhead_tokens: int):
+        # usable = 10_000, R = buffer_tokens = 2_000
+        # -> remaining = 10_000 - overhead - 2_000 - 60
+        assert (
+            self._budget(
+                context_window=12_000,
+                max_output_tokens=None,
+                buffer_tokens=2_000,
+                overhead_tokens=overhead_tokens,
+            )
+            == 0
+        )
+
+    def test_small_window_uses_fit_output_tokens(self):
+        # fit_output_tokens(8_192, 16_384, 20_000) = 2_048 -> usable = 6_144,
+        # window_cap = 1_843 limits before remaining = 4_036.
+        assert fit_output_tokens(8_192, 16_384, 20_000) == 2_048
+        assert summary_output_cap(8_192, 16_384, 20_000) == 2_048
+        assert (
+            self._budget(
+                context_window=8_192,
+                max_output_tokens=16_384,
+                buffer_tokens=20_000,
+                keep_recent_tokens=5_000,
+            )
+            == 1_843
+        )
+
+    @pytest.mark.parametrize("overhead_tokens", [4_036, 4_037, 5_000])
+    def test_small_window_with_exhausted_overhead_returns_zero(self, overhead_tokens: int):
+        # remaining = 6_144 - overhead - 2_048 - 60
+        assert (
+            self._budget(
+                context_window=8_192,
+                max_output_tokens=16_384,
+                buffer_tokens=20_000,
+                keep_recent_tokens=5_000,
+                overhead_tokens=overhead_tokens,
+            )
+            == 0
+        )
+
+    @pytest.mark.parametrize("context_window", [1, 2, 3])
+    @pytest.mark.parametrize("max_output_tokens", [16_384, None])
+    def test_tiny_windows_below_four_return_zero(
+        self, context_window: int, max_output_tokens: int | None
+    ):
+        assert (
+            self._budget(
+                context_window=context_window,
+                max_output_tokens=max_output_tokens,
+                keep_recent_tokens=1_000,
+            )
+            == 0
+        )
+
+    @pytest.mark.parametrize("context_window", [0, -1])
+    def test_non_positive_context_window_returns_zero(self, context_window: int):
+        assert self._budget(context_window=context_window, keep_recent_tokens=1_000) == 0
+
+    @pytest.mark.parametrize("max_output_tokens", [None, 0, -1])
+    def test_unset_max_output_tokens_falls_back_to_buffer_tokens(
+        self, max_output_tokens: int | None
+    ):
+        # R = buffer_tokens = 20_000 -> usable = 180_000,
+        # window_cap = 54_000 is the smallest term.
+        assert (
+            self._budget(max_output_tokens=max_output_tokens, keep_recent_tokens=100_000) == 54_000
+        )
+
+    def test_unset_max_output_tokens_reserves_min_of_buffer_and_quarter_window(self):
+        # context_window // 4 = 10_000 < buffer_tokens = 20_000
+        # -> usable = 30_000, window_cap = 9_000 is the smallest term.
+        assert (
+            self._budget(context_window=40_000, max_output_tokens=None, keep_recent_tokens=50_000)
+            == 9_000
+        )
+
+    def test_negative_overhead_tokens_is_clamped_to_zero(self):
+        # usable = 15_000, R = buffer_tokens = 12_000 -> remaining = 2_940.
+        assert (
+            self._budget(
+                context_window=20_000,
+                max_output_tokens=None,
+                buffer_tokens=12_000,
+                keep_recent_tokens=10_000,
+                overhead_tokens=0,
+            )
+            == 2_940
+        )
+        # A negative overhead must not inflate remaining beyond the clamped value.
+        assert (
+            self._budget(
+                context_window=20_000,
+                max_output_tokens=None,
+                buffer_tokens=12_000,
+                keep_recent_tokens=10_000,
+                overhead_tokens=-500,
+            )
+            == 2_940
+        )
+        # A positive overhead does subtract: remaining = 2_840.
+        assert (
+            self._budget(
+                context_window=20_000,
+                max_output_tokens=None,
+                buffer_tokens=12_000,
+                keep_recent_tokens=10_000,
+                overhead_tokens=100,
+            )
+            == 2_840
+        )
+
+    @pytest.mark.parametrize(
+        (
+            "context_window",
+            "max_output_tokens",
+            "buffer_tokens",
+            "keep_recent_tokens",
+            "overhead_tokens",
+        ),
+        [
+            (200_000, 16_384, 20_000, 10_000, 0),
+            (200_000, 16_384, 20_000, 100_000, 160_000),
+            (12_000, None, 2_000, 5_000, 0),
+            (12_003, None, 2_000, 5_000, 4_940),
+            (8_192, 16_384, 20_000, 5_000, 0),
+            (8_192, 16_384, 20_000, 5_000, 4_000),
+            (40_000, None, 20_000, 50_000, 0),
+            (20_000, None, 12_000, 10_000, -500),
+            (200_000, 0, 20_000, 100_000, 0),
+            (12_000, None, 2_000, 5_000, 7_940),
+        ],
+    )
+    def test_positive_budget_preserves_room_invariant(
+        self,
+        context_window: int,
+        max_output_tokens: int | None,
+        buffer_tokens: int,
+        keep_recent_tokens: int,
+        overhead_tokens: int,
+    ):
+        budget = retained_turn_budget(
+            context_window=context_window,
+            max_output_tokens=max_output_tokens,
+            buffer_tokens=buffer_tokens,
+            keep_recent_tokens=keep_recent_tokens,
+            overhead_tokens=overhead_tokens,
+        )
+        if budget <= 0:
+            return
+        output_reserve = summary_output_cap(context_window, max_output_tokens, buffer_tokens)
+        usable = context_window - min(buffer_tokens, output_reserve, context_window // 4)
+        assert (
+            max(0, overhead_tokens) + output_reserve + FIXED_COMPACTION_OVERHEAD_TOKENS + budget
+            <= usable
+        )
+
+    def test_fixed_overhead_matches_summary_pair_and_continuation_text(self):
+        fixed_text_messages = [
+            UserMessage(content="What did we do so far?"),
+            UserMessage(
+                content=(
+                    "Continue if you have next steps, or stop and ask for clarification if you"
+                    " are unsure how to proceed. If there is nothing to do don't add a large"
+                    " preamble, just summarise everything so far in 2-3 lines and be done."
+                )
+            ),
+        ]
+        assert FIXED_COMPACTION_OVERHEAD_TOKENS == 60
+        assert estimate_history_tokens(fixed_text_messages) == FIXED_COMPACTION_OVERHEAD_TOKENS
 
 
 # ---------------------------------------------------------------------------
