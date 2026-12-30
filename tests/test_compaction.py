@@ -284,6 +284,75 @@ class TestGenerateSummaryStreamCompletion:
 
 
 # ---------------------------------------------------------------------------
+# aclose() failure masking tests
+# ---------------------------------------------------------------------------
+
+
+async def _raise_close_error() -> None:
+    raise RuntimeError("aclose failed")
+
+
+class TestAcloseFailureMasking:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("parts", "match"),
+        [
+            (
+                (TextPart(text="partial"), StreamError(error="provider blew up")),
+                "provider blew up",
+            ),
+            ((TextPart(text="partial"), StreamDone(stop_reason=StopReason.LENGTH)), "length"),
+        ],
+    )
+    async def test_aclose_failure_does_not_mask_completion_error(
+        self, provider_returning_stream, parts: tuple[StreamPart, ...], match: str
+    ):
+        stream = non_self_closing_stream(*parts)
+        stream.set_close_callback(_raise_close_error)
+        provider = provider_returning_stream(stream)
+
+        with pytest.raises(RuntimeError, match=match):
+            await generate_summary([UserMessage(content="hi")], provider)
+
+        assert stream.aclose_count == 1
+
+    @pytest.mark.asyncio
+    async def test_aclose_failure_does_not_mask_cancellation(self, provider_returning_stream):
+        started = asyncio.Event()
+
+        async def _hang() -> AsyncIterator[StreamPart]:
+            yield TextPart(text="partial")
+            started.set()
+            await asyncio.sleep(3600)
+
+        stream = NonSelfClosingStream()
+        stream.set_iterator(_hang())
+        stream.set_close_callback(_raise_close_error)
+        provider = provider_returning_stream(stream)
+
+        task = asyncio.create_task(generate_summary([UserMessage(content="hi")], provider))
+        await asyncio.wait_for(started.wait(), timeout=5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert stream.aclose_count == 1
+
+    @pytest.mark.asyncio
+    async def test_aclose_failure_propagates_on_success(self, provider_returning_stream):
+        stream = non_self_closing_stream(
+            TextPart(text="summary"), StreamDone(stop_reason=StopReason.STOP)
+        )
+        stream.set_close_callback(_raise_close_error)
+        provider = provider_returning_stream(stream)
+
+        with pytest.raises(RuntimeError, match="aclose failed"):
+            await generate_summary([UserMessage(content="hi")], provider)
+
+        assert stream.aclose_count == 1
+
+
+# ---------------------------------------------------------------------------
 # Compaction caller integrity on generation failure
 # ---------------------------------------------------------------------------
 

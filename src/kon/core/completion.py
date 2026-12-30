@@ -13,6 +13,7 @@ from ..llm.base import LLMStream
 
 async def collect_completed_text(stream: LLMStream, operation: str) -> str:
     text_parts: list[str] = []
+    propagating = False
     try:
         async for part in stream:
             if isinstance(part, StreamError):
@@ -27,5 +28,13 @@ async def collect_completed_text(stream: LLMStream, operation: str) -> str:
                     raise RuntimeError(f"{operation} generation failed: empty response")
                 return text
         raise RuntimeError(f"{operation} generation failed: stream ended without completion")
+    except BaseException:
+        propagating = True
+        raise
     finally:
-        await stream.aclose()
+        try:
+            await stream.aclose()
+        except Exception:
+            # A close failure must not mask an in-flight exception.
+            if not propagating:
+                raise
