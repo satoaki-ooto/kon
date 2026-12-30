@@ -1,4 +1,5 @@
 import json
+import os
 
 import pytest
 
@@ -708,10 +709,16 @@ def v1_session_path(tmp_path):
     return path
 
 
-def _fail_next_open(monkeypatch, mode, fail_at):
-    """Fail the next ``kon.session.open`` in ``mode`` once at ``write`` or ``flush``."""
+def _fail_next_open(monkeypatch, mode, fail_at, error=None):
+    """Fail the next ``kon.session.open`` in ``mode`` once at ``write`` or ``flush``.
+
+    ``error`` defaults to ``OSError``; pass another ``BaseException`` (e.g.
+    ``KeyboardInterrupt``) to simulate non-``OSError`` failures.
+    """
     real_open = open
     state = {"failed": False}
+    if error is None:
+        error = OSError(f"simulated {fail_at} failure")
 
     class _Wrapper:
         def __init__(self, f):
@@ -728,13 +735,13 @@ def _fail_next_open(monkeypatch, mode, fail_at):
             if not state["failed"] and fail_at == "write":
                 state["failed"] = True
                 self._f.write(data[:10])
-                raise OSError("simulated write failure")
+                raise error
             return self._f.write(data)
 
         def flush(self):
             if not state["failed"] and fail_at == "flush":
                 state["failed"] = True
-                raise OSError("simulated flush failure")
+                raise error
             return self._f.flush()
 
         def __getattr__(self, name):
@@ -745,6 +752,21 @@ def _fail_next_open(monkeypatch, mode, fail_at):
         if open_mode == mode and not state["failed"]:
             return _Wrapper(f)
         return f
+
+    monkeypatch.setattr("kon.session.open", fake_open, raising=False)
+    return state
+
+
+def _fail_next_open_call(monkeypatch, mode, error):
+    """Raise ``error`` once when ``kon.session.open`` is called in ``mode``."""
+    real_open = open
+    state = {"failed": False}
+
+    def fake_open(file, open_mode="r", *args, **kwargs):
+        if open_mode == mode and not state["failed"]:
+            state["failed"] = True
+            raise error
+        return real_open(file, open_mode, *args, **kwargs)
 
     monkeypatch.setattr("kon.session.open", fake_open, raising=False)
     return state
@@ -773,7 +795,10 @@ def test_resumed_session_ordinary_append_preserves_prefix(tmp_path, monkeypatch,
     session.append_message(user_message)
     session.append_message(AssistantMessage(content=[TextContent(text="hi")]))
     assert session.session_file is not None
-    original = session.session_file.read_bytes()
+    # Inject non-canonical whitespace: a "w"-mode rewrite would canonicalize it
+    # away, so the byte-prefix check below proves appends never rewrite the file.
+    original = session.session_file.read_bytes().replace(b"\n", b" \n", 1)
+    session.session_file.write_bytes(original)
     original_ids = [e.id for e in session.entries]
 
     resumed = Session.load(session.session_file)
@@ -860,10 +885,17 @@ def test_fresh_session_delayed_write_then_incremental_appends(tmp_path, monkeypa
     assert session.session_file.exists()
     first_write = session.session_file.read_bytes()
     assert json.loads(first_write.splitlines()[0])["type"] == "header"
+    # Inject non-canonical whitespace: a "w"-mode rewrite would canonicalize it
+    # away, so the byte-prefix check below proves appends never rewrite the file.
+    first_write = first_write.replace(b"\n", b" \n", 1)
+    session.session_file.write_bytes(first_write)
 
     new_id = session.append_message(UserMessage(content="next"))
     saved = session.session_file.read_bytes()
     assert saved.startswith(first_write)
+    appended = saved[len(first_write) :]
+    assert appended.count(b"\n") == 1
+    assert json.loads(appended)["id"] == new_id
     loaded = Session.load(session.session_file)
     assert len(loaded.entries) == 4
     assert loaded.entries[-1].id == new_id
@@ -1062,6 +1094,64 @@ def test_failed_append_rolls_back_partial_write(
     assert [e.id for e in loaded.entries] == ["msg-1", "cmp-1", pending_id]
 
 
+def test_failed_append_open_error_skips_rollback(v1_session_path, user_message, monkeypatch):
+    original = v1_session_path.read_bytes()
+    session = Session.load(v1_session_path)
+    truncate_calls = []
+    monkeypatch.setattr("os.truncate", lambda *args: truncate_calls.append(args))
+    _fail_next_open_call(monkeypatch, "a", PermissionError("simulated open failure"))
+
+    with pytest.raises(PermissionError, match="simulated open failure"):
+        session.append_message(user_message)
+
+    assert truncate_calls == []
+    assert session._append_blocked is False
+    assert session._persisted_entries_count == 2
+    assert v1_session_path.read_bytes() == original
+
+    pending_id = session.all_entries[-1].id
+    session.ensure_persisted()
+    session.ensure_persisted()
+
+    saved = v1_session_path.read_bytes()
+    assert saved.startswith(original)
+    loaded = Session.load(v1_session_path)
+    assert [e.id for e in loaded.entries] == ["msg-1", "cmp-1", pending_id]
+
+
+@pytest.mark.parametrize("fail_at", ["write", "flush"])
+def test_failed_append_base_exception_rolls_back(
+    v1_session_path, user_message, monkeypatch, fail_at
+):
+    original = v1_session_path.read_bytes()
+    session = Session.load(v1_session_path)
+    truncate_sizes = []
+    real_truncate = os.truncate
+
+    def _record_truncate(path, size):
+        truncate_sizes.append(size)
+        return real_truncate(path, size)
+
+    monkeypatch.setattr("os.truncate", _record_truncate)
+    _fail_next_open(monkeypatch, "a", fail_at, KeyboardInterrupt())
+
+    with pytest.raises(KeyboardInterrupt):
+        session.append_message(user_message)
+
+    assert truncate_sizes == [len(original)]
+    assert v1_session_path.read_bytes() == original
+    assert session._persisted_entries_count == 2
+    pending_id = session.all_entries[-1].id
+
+    session.ensure_persisted()
+    session.ensure_persisted()
+
+    saved = v1_session_path.read_bytes()
+    assert saved.startswith(original)
+    loaded = Session.load(v1_session_path)
+    assert [e.id for e in loaded.entries] == ["msg-1", "cmp-1", pending_id]
+
+
 def test_failed_rollback_latches_append_blocked(v1_session_path, user_message, monkeypatch):
     session = Session.load(v1_session_path)
     _fail_next_open(monkeypatch, "a", "write")
@@ -1074,6 +1164,7 @@ def test_failed_rollback_latches_append_blocked(v1_session_path, user_message, m
     with pytest.raises(RuntimeError, match="unknown state") as exc_info:
         session.append_message(user_message)
     assert isinstance(exc_info.value.__cause__, OSError)
+    assert str(exc_info.value.__cause__) == "simulated write failure"
     assert session._append_blocked is True
 
     corrupted = v1_session_path.read_bytes()
@@ -1125,11 +1216,16 @@ def test_fresh_session_leaf_entry_triggers_delayed_write(tmp_path, monkeypatch, 
 
 
 def test_ensure_persisted_on_non_persistent_session_writes_nothing(tmp_path):
-    session = Session.create("/test/project", persist=False)
+    session_file = tmp_path / "non_persistent.jsonl"
+    session = Session(
+        session_id="non-persistent", cwd="/test/project", session_file=session_file, persist=False
+    )
     session.append_message(UserMessage(content="hello"))
     session.append_message(AssistantMessage(content=[TextContent(text="hi")]))
 
+    assert session.session_file is session_file
+
     session.ensure_persisted()
 
-    assert session.session_file is None
+    assert not session_file.exists()
     assert list(tmp_path.glob("*.jsonl")) == []

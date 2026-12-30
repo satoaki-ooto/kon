@@ -331,11 +331,14 @@ class Session:
             entry.model_dump_json() + "\n" for entry in pending
         )
 
+        # Open before the rollback handler: a failed open() must not trigger
+        # os.truncate() or latch _append_blocked.
+        f = open(path, "a", encoding="utf-8", newline="\n")  # noqa: SIM115
         try:
-            with open(path, "a", encoding="utf-8", newline="\n") as f:
+            with f:
                 f.write(payload)
                 f.flush()
-        except OSError as exc:
+        except BaseException as exc:
             try:
                 os.truncate(path, pre_size)
             except OSError:
