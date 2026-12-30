@@ -715,3 +715,35 @@ def test_append_to_v1_preserves_original_bytes(tmp_path, assistant_message):
     assert saved.startswith(original)
     assert json.loads(saved.splitlines()[0])["version"] == 1
     assert Session.load(path).entries == session.entries
+
+
+def test_append_to_v1_file_without_trailing_newline(tmp_path, assistant_message):
+    path = tmp_path / "old.jsonl"
+    original = (
+        b'{"type":"header", "version":1,"id":"old","timestamp":"t","cwd":"/test"}\n'
+        b'{"type":"message","id":"msg-1","parent_id":null,"timestamp":"t",'
+        b'"message":{"role":"user","content":"hello"}}\n'
+        b'{"type":"message","id":"msg-2","parent_id":"msg-1","timestamp":"t",'
+        b'"message":{"role":"assistant","content":[{"type":"text","text":"hi"}],'
+        b'"stop_reason":"stop"}}'
+    )
+    path.write_bytes(original)
+
+    session = Session.load(path)
+    user_id = session.append_message(UserMessage(content="after crash"))
+    session.append_message(assistant_message)
+
+    saved = path.read_bytes()
+    assert saved.startswith(original)
+    assert saved[len(original) :].startswith(b"\n")
+    for line in saved.splitlines():
+        json.loads(line)
+
+    loaded = Session.load(path)
+    entry_ids = [entry.id for entry in loaded.entries]
+    assert entry_ids[:3] == ["msg-1", "msg-2", user_id]
+    assert len(entry_ids) == 4
+    assert isinstance(loaded.entries[2], MessageEntry)
+    assert loaded.entries[2].message.content == "after crash"
+    assert isinstance(loaded.entries[3], MessageEntry)
+    assert loaded.entries[3].message.role == "assistant"

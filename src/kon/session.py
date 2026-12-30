@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import builtins
 import json
+import os
 import re
 import uuid
 from dataclasses import dataclass, field
@@ -293,8 +294,16 @@ class Session:
                 self.ensure_persisted()
             return
 
+        # A resumed file may end mid-line (truncated write); the new entry must
+        # start on its own line or reload loses both.
+        needs_newline = False
+        if self._session_file.stat().st_size:
+            with open(self._session_file, "rb") as f:
+                f.seek(-1, os.SEEK_END)
+                needs_newline = f.read(1) != b"\n"
+
         with open(self._session_file, "a", encoding="utf-8") as f:
-            f.write(entry.model_dump_json() + "\n")
+            f.write(("\n" if needs_newline else "") + entry.model_dump_json() + "\n")
 
     def _write_all(self) -> None:
         if not self._session_file:
