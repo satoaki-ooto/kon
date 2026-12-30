@@ -5,6 +5,7 @@ from kon import config as kon_config
 from kon.core.compaction import (
     SUMMARIZATION_PROMPT,
     UPDATE_SUMMARIZATION_PROMPT,
+    calculate_request_budget,
     fit_output_tokens,
 )
 from kon.core.types import (
@@ -98,9 +99,11 @@ def _seed_prior_compaction(agent):
     )
 
 
-def _record_summary(requests, *, fail_first=False):
+def _record_summary(requests, *, fail_first=False, calls=None):
     async def record(messages, **kwargs):
         requests.append(messages)
+        if calls is not None:
+            calls.append(kwargs)
         if fail_first and len(requests) == 1:
             raise RuntimeError("transient compaction error")
         return scripted_stream(TextPart(text="updated"), StreamDone(stop_reason=StopReason.STOP))
@@ -135,9 +138,10 @@ async def test_small_window_does_not_loop(
     if seeded:
         _seed_prior_compaction(agent)
     requests = []
+    calls = []
 
     monkeypatch.setattr("kon.loop.run_single_turn", fake_turn)
-    monkeypatch.setattr(agent.provider, "stream", _record_summary(requests))
+    monkeypatch.setattr(agent.provider, "stream", _record_summary(requests, calls=calls))
 
     events = [e async for e in agent.run("hi")]
 
@@ -148,6 +152,8 @@ async def test_small_window_does_not_loop(
         if seeded:
             # Iterative compaction excludes discarded raw text.
             assert UserMessage(content="discarded") not in requests[0]
+    # Exhausted small windows leave max_tokens unset (provider default).
+    assert all(call["max_tokens"] is None for call in calls)
     assert sum(isinstance(e, CompactionEndEvent) for e in events) == compactions
     assert isinstance(events[-1], AgentEndEvent)
     assert events[-1].total_turns == turns
@@ -171,9 +177,10 @@ async def test_small_window_tool_use_does_not_compact_every_turn(
     if seeded:
         _seed_prior_compaction(agent)
     requests = []
+    calls = []
 
     monkeypatch.setattr("kon.loop.run_single_turn", fake_turn)
-    monkeypatch.setattr(agent.provider, "stream", _record_summary(requests))
+    monkeypatch.setattr(agent.provider, "stream", _record_summary(requests, calls=calls))
 
     events = [e async for e in agent.run("hi")]
 
@@ -182,6 +189,8 @@ async def test_small_window_tool_use_does_not_compact_every_turn(
     assert requests[0][-1] == UserMessage(content=expected_prompt)
     if seeded:
         assert UserMessage(content="discarded") not in requests[0]
+    # Exhausted small windows leave max_tokens unset (provider default).
+    assert all(call["max_tokens"] is None for call in calls)
     assert sum(isinstance(e, CompactionEndEvent) for e in events) == 1
     assert isinstance(events[-1], AgentEndEvent)
     assert events[-1].total_turns == 4
@@ -205,9 +214,12 @@ async def test_aborted_compaction_does_not_suppress_subsequent_retry(
     if seeded:
         _seed_prior_compaction(agent)
     requests = []
+    calls = []
 
     monkeypatch.setattr("kon.loop.run_single_turn", fake_turn)
-    monkeypatch.setattr(agent.provider, "stream", _record_summary(requests, fail_first=True))
+    monkeypatch.setattr(
+        agent.provider, "stream", _record_summary(requests, fail_first=True, calls=calls)
+    )
 
     events = [e async for e in agent.run("hi")]
 
@@ -215,6 +227,8 @@ async def test_aborted_compaction_does_not_suppress_subsequent_retry(
     assert len(compactions) == 2
     assert compactions[0].aborted is True
     assert compactions[1].aborted is False
+    # Exhausted small windows leave max_tokens unset (provider default).
+    assert all(call["max_tokens"] is None for call in calls)
     # Both attempts used the same prompt on the current compacted view.
     expected_prompt = UPDATE_SUMMARIZATION_PROMPT if seeded else SUMMARIZATION_PROMPT
     assert len(requests) == 2
@@ -222,6 +236,63 @@ async def test_aborted_compaction_does_not_suppress_subsequent_retry(
         assert request[-1] == UserMessage(content=expected_prompt)
         if seeded:
             assert UserMessage(content="discarded") not in request
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("cli_window", "model", "provider", "expected_window"),
+    [
+        # CLI override beats the catalog window.
+        (50_000, "deepseek-flash", "deepseek", 50_000),
+        # Small override window still clamps against the fitted output cap.
+        (8_192, "deepseek-flash", "deepseek", 8_192),
+        # Window too small for the request input -> max_tokens=None.
+        (1_024, "deepseek-flash", "deepseek", 1_024),
+        # Catalog model window when no override is given.
+        (None, "deepseek-flash", "deepseek", 1_000_000),
+        # Unlisted model + no override falls back to the configured default.
+        (None, "local-model", "openai", None),
+    ],
+)
+async def test_compact_now_max_tokens_uses_resolved_context_window(
+    make_runtime, monkeypatch, cli_window, model, provider, expected_window
+):
+    rt = make_runtime(cli_window, model, provider)
+    agent = _prepared(rt)
+    if expected_window is None:
+        expected_window = kon_config.agent.default_context_window
+    assert rt._resolve_context_window() == expected_window
+
+    assert rt.session is not None
+    rt.session.append_message(UserMessage(content="hello there"))
+    rt.session.append_message(
+        AssistantMessage(
+            content=[TextContent(text="hi")], usage=Usage(input_tokens=3000, output_tokens=5)
+        )
+    )
+    view = rt.session.messages
+    entries = list(rt.session.active_entries)
+    expected = calculate_request_budget(
+        active_entries=entries,
+        view_messages=view,
+        instruction=SUMMARIZATION_PROMPT,
+        context_window=expected_window,
+        provider_max_tokens=rt.provider.config.max_tokens,
+        buffer_tokens=kon_config.compaction.buffer_tokens,
+        system_prompt=agent.system_prompt,
+        tools=None,
+    )
+
+    calls = []
+    monkeypatch.setattr(rt.provider, "stream", _record_summary([], calls=calls))
+    await rt.compact_now()
+
+    assert len(calls) == 1
+    assert calls[0]["max_tokens"] == expected.max_tokens
+    assert calls[0]["tools"] is None
+    if cli_window == 1_024:
+        # Exhausted window: nothing sensible to send, provider default applies.
+        assert expected.max_tokens is None
 
 
 @pytest.mark.asyncio

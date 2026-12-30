@@ -14,12 +14,21 @@ from kon.config import CompactionConfig, Config
 from kon.core.compaction import (
     SUMMARIZATION_PROMPT,
     UPDATE_SUMMARIZATION_PROMPT,
+    calculate_request_budget,
     generate_summary,
     is_overflow,
     summary_max_tokens,
+    summary_output_cap,
+)
+from kon.core.token_estimation import (
+    calibrate_context,
+    estimate_history_tokens,
+    estimate_text_tokens,
+    estimate_tool_tokens,
 )
 from kon.core.types import (
     AssistantMessage,
+    Message,
     StopReason,
     StreamDone,
     StreamError,
@@ -30,14 +39,17 @@ from kon.core.types import (
     ToolCall,
     ToolCallDelta,
     ToolCallStart,
+    ToolDefinition,
     ToolResultMessage,
     Usage,
     UserMessage,
 )
+from kon.llm.models import get_model
 from kon.llm.providers.mock import MockProvider
 from kon.loop import Agent, AgentConfig
 from kon.runtime import ConversationRuntime
 from kon.session import CompactionEntry, Session
+from kon.tools import get_tool_definitions, get_tools
 from kon.ui.commands import CommandsMixin
 
 
@@ -159,6 +171,160 @@ class TestSummaryMaxTokens:
 
     def test_no_provider_default_uses_full_budget(self):
         assert summary_max_tokens(200_000, 10_000, None) == 200_000 - 10_000 - 256
+
+    @pytest.mark.parametrize("provider_max_tokens", [0, -1])
+    def test_non_positive_provider_cap_uses_full_budget(self, provider_max_tokens):
+        assert summary_max_tokens(200_000, 10_000, provider_max_tokens) == 200_000 - 10_000 - 256
+
+
+# ---------------------------------------------------------------------------
+# Request budget unit tests
+# ---------------------------------------------------------------------------
+
+
+class TestSummaryOutputCap:
+    def test_small_window_fits_provider_cap(self):
+        # 8k window: fit_output_tokens caps 16_384 down to window // 4.
+        assert summary_output_cap(8192, 16_384, 20_000) == 2048
+
+    def test_large_window_keeps_provider_cap(self):
+        assert summary_output_cap(200_000, 16_384, 20_000) == 16_384
+
+    def test_unknown_window_returns_unfitted_provider_cap(self):
+        assert summary_output_cap(None, 16_384, 20_000) == 16_384
+
+    @pytest.mark.parametrize("provider_max_tokens", [None, 0, -1])
+    def test_unset_provider_cap_falls_back_to_buffer_tokens(self, provider_max_tokens):
+        assert summary_output_cap(200_000, provider_max_tokens, 20_000) == 20_000
+        # Without a provider cap there is nothing to fit: buffer_tokens is R.
+        assert summary_output_cap(8192, provider_max_tokens, 20_000) == 20_000
+
+
+class TestCalculateRequestBudget:
+    def _session_with_exchange(self) -> Session:
+        session = Session.in_memory()
+        session.append_message(UserMessage(content="question"))
+        session.append_message(AssistantMessage(content=[TextContent(text="answer")]))
+        return session
+
+    def _budget(
+        self,
+        session: Session,
+        instruction: str,
+        *,
+        context_window: int | None = None,
+        provider_max_tokens: int | None = None,
+        buffer_tokens: int = 20_000,
+        selected_messages: list[Message] | None = None,
+        system_prompt: str | None = None,
+        tools: list[ToolDefinition] | None = None,
+    ):
+        return calculate_request_budget(
+            active_entries=session.active_entries,
+            view_messages=session.messages,
+            instruction=instruction,
+            context_window=context_window,
+            provider_max_tokens=provider_max_tokens,
+            buffer_tokens=buffer_tokens,
+            selected_messages=selected_messages,
+            system_prompt=system_prompt,
+            tools=tools,
+        )
+
+    def test_unknown_window_returns_none_max_tokens(self):
+        session = self._session_with_exchange()
+        budget = self._budget(session, SUMMARIZATION_PROMPT, provider_max_tokens=16_384)
+        assert budget.max_tokens is None
+        assert budget.output_cap == 16_384
+        assert budget.input_estimate > 0
+
+    def test_exhausted_window_returns_none_max_tokens(self):
+        session = self._session_with_exchange()
+        probe = self._budget(session, SUMMARIZATION_PROMPT)
+        # input_estimate + margin exactly fills the window -> no room left.
+        exhausted = self._budget(
+            session, SUMMARIZATION_PROMPT, context_window=probe.input_estimate + 256
+        )
+        assert exhausted.max_tokens is None
+        # One token of room remains -> max_tokens is that single token.
+        boundary = self._budget(
+            session, SUMMARIZATION_PROMPT, context_window=probe.input_estimate + 257
+        )
+        assert boundary.max_tokens == 1
+
+    def test_initial_and_update_instructions_change_input_estimate(self):
+        session = self._session_with_exchange()
+        initial = self._budget(session, SUMMARIZATION_PROMPT)
+        update = self._budget(session, UPDATE_SUMMARIZATION_PROMPT)
+        delta = estimate_text_tokens(UPDATE_SUMMARIZATION_PROMPT) - estimate_text_tokens(
+            SUMMARIZATION_PROMPT
+        )
+        assert update.input_estimate - initial.input_estimate == delta
+        # No system/tools/usage: raw heuristic view + exact instruction.
+        assert initial.input_estimate == estimate_history_tokens(
+            session.messages
+        ) + estimate_text_tokens(SUMMARIZATION_PROMPT)
+        # A tighter window exposes the larger instruction in max_tokens.
+        window = initial.input_estimate + 256 + 5000
+        tight_initial = self._budget(session, SUMMARIZATION_PROMPT, context_window=window)
+        tight_update = self._budget(session, UPDATE_SUMMARIZATION_PROMPT, context_window=window)
+        assert tight_initial.max_tokens == 5000
+        assert tight_update.max_tokens == 5000 - delta
+
+    def test_system_prompt_and_tools_are_budgeted(self):
+        session = self._session_with_exchange()
+        system_prompt = "system " * 500
+        tools = [
+            ToolDefinition(name="read", description="Read a file", parameters={"type": "object"})
+        ]
+        with_overhead = self._budget(session, "instr", system_prompt=system_prompt, tools=tools)
+        without = self._budget(session, "instr")
+        expected_overhead = estimate_text_tokens(system_prompt) + estimate_tool_tokens(tools)
+        assert with_overhead.input_estimate - without.input_estimate == expected_overhead
+
+    def test_unmeasured_messages_after_observation_are_charged_once(self):
+        session = Session.in_memory()
+        session.append_message(UserMessage(content="hi"))
+        session.append_message(
+            AssistantMessage(content=[TextContent(text="usable")], usage=Usage(input_tokens=100))
+        )
+        session.append_message(UserMessage(content="tail " * 10))
+        budget = self._budget(session, "instr")
+        # Measured prefix "hi"(1) + "usable"(2) = 3 -> scale 100/3.
+        # Whole view 3 + "tail "*10(13) = 16 -> ceil(16 * 100 / 3) = 534.
+        assert budget.input_estimate == 534 + estimate_text_tokens("instr")
+
+    def test_selected_messages_subset_overrides_view_for_input_estimate(self):
+        session = Session.in_memory()
+        session.append_message(UserMessage(content="x" * 40))
+        session.append_message(
+            AssistantMessage(content=[TextContent(text="y" * 8)], usage=Usage(input_tokens=1000))
+        )
+        session.append_message(UserMessage(content="z" * 40))
+        session.append_message(AssistantMessage(content=[TextContent(text="w" * 8)]))
+        view = session.messages
+        full = self._budget(session, "instr")
+        subset = self._budget(session, "instr", selected_messages=view[:2])
+        # Calibration still uses the full view/entries; only the charged
+        # request payload shrinks to the selected prefix.
+        # measured prefix "x"*40(10) + "y"*8(2) = 12, observed 1000 -> scale 1000/12.
+        assert full.input_estimate == 2000 + estimate_text_tokens("instr")
+        assert subset.input_estimate == 1000 + estimate_text_tokens("instr")
+
+    def test_large_instruction_with_little_room_tightens_max_tokens(self):
+        session = Session.in_memory()
+        session.append_message(UserMessage(content="hi"))
+        instruction = "x" * 4000  # 1_000 tokens
+        probe = self._budget(session, instruction)
+        window = probe.input_estimate + 256 + 100
+        budget = self._budget(session, instruction, context_window=window)
+        # The full instruction is inside input_estimate; the 256-token margin
+        # stays reserved separately on top.
+        assert budget.input_estimate == estimate_history_tokens(
+            session.messages
+        ) + estimate_text_tokens(instruction)
+        assert budget.max_tokens == 100
+        assert budget.max_tokens + budget.input_estimate + 256 == window
 
 
 # ---------------------------------------------------------------------------
@@ -877,6 +1043,286 @@ async def test_iterative_compaction_requests(
     await app._do_compact()
     assert fake_chat.errors == []
     assert requests[-1] == [first_user, first_reply, UserMessage(content=SUMMARIZATION_PROMPT)]
+
+
+# ---------------------------------------------------------------------------
+# Request budget wiring tests (automatic and manual compaction)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("automatic", [True, False])
+@pytest.mark.parametrize("update", [True, False])
+async def test_summary_request_budget_uses_calibrated_input(
+    monkeypatch, fake_chat, automatic, update
+):
+    session = Session.in_memory()
+    if update:
+        leaf = session.append_message(UserMessage(content="discarded"))
+        session.append_compaction(
+            summary="previous summary", first_kept_entry_id=leaf, tokens_before=50
+        )
+    session.append_message(UserMessage(content="question"))
+    reply = AssistantMessage(content=[TextContent(text="reply")])
+    session.append_message(reply)
+    # A large unmeasured tail keeps the tools-vs-no-tools budgets distinct.
+    session.append_message(UserMessage(content="t" * 12_000))
+
+    system = "s" * 80_000
+    tools = get_tools(["read", "edit", "write", "bash", "grep", "find", "web_search", "web_fetch"])
+    tool_defs = get_tool_definitions(tools)
+
+    # Snapshot the exact view and entries the budget is computed from.
+    view = session.messages
+    entries = list(session.active_entries)
+
+    # Observed usage equal to the measured denominator keeps the calibration
+    # scale at exactly 1 so expectations stay deterministic.
+    reply.usage = Usage(input_tokens=1)  # placeholder so calibration finds it
+    calibration = calibrate_context(entries, view, system_prompt=system, tools=tool_defs)
+    reply.usage = Usage(input_tokens=calibration.denominator_tokens)
+    observed = calibration.denominator_tokens
+
+    prompt = UPDATE_SUMMARIZATION_PROMPT if update else SUMMARIZATION_PROMPT
+    buffer_tokens = kon_config.compaction.buffer_tokens
+    probe = calculate_request_budget(
+        active_entries=entries,
+        view_messages=view,
+        instruction=prompt,
+        context_window=None,
+        provider_max_tokens=None,
+        buffer_tokens=buffer_tokens,
+        system_prompt=system,
+        tools=tool_defs,
+    )
+    remaining = 2_000
+    window = probe.input_estimate + 256 + remaining
+
+    provider = MockProvider()
+    requests = []
+
+    async def record(messages, **kwargs):
+        requests.append((messages, kwargs))
+        return scripted_stream(TextPart(text="summary"), StreamDone(stop_reason=StopReason.STOP))
+
+    monkeypatch.setattr(provider, "stream", record)
+
+    expected = calculate_request_budget(
+        active_entries=entries,
+        view_messages=view,
+        instruction=prompt,
+        context_window=window,
+        provider_max_tokens=provider.config.max_tokens,
+        buffer_tokens=buffer_tokens,
+        system_prompt=system,
+        tools=tool_defs,
+    )
+    assert expected.max_tokens == remaining
+    # Active tools are budgeted into the calibration denominator/overhead even
+    # though the summary request itself sends tools=None. Dropping them would
+    # inflate the calibration scale on the unmeasured tail and tighten
+    # max_tokens, so the recorded value discriminates the wiring.
+    no_tools = calculate_request_budget(
+        active_entries=entries,
+        view_messages=view,
+        instruction=prompt,
+        context_window=window,
+        provider_max_tokens=provider.config.max_tokens,
+        buffer_tokens=buffer_tokens,
+        system_prompt=system,
+        tools=None,
+    )
+    assert no_tools.input_estimate > expected.input_estimate
+    assert no_tools.max_tokens != expected.max_tokens
+
+    if automatic:
+        agent = Agent(
+            provider=provider,
+            tools=tools,
+            session=session,
+            system_prompt=system,
+            config=AgentConfig(context_window=window),
+        )
+        events = [e async for e in agent._check_compaction(StopReason.STOP, system, None)]
+        assert [e.type for e in events] == ["compaction_start", "compaction_end"]
+        end_event = events[-1]
+        assert end_event.type == "compaction_end"
+        assert not end_event.aborted
+        assert end_event.tokens_before == observed
+    else:
+        app = _TestCommandsApp(
+            session=session, provider=provider, chat=fake_chat, system_prompt=system
+        )
+        app._runtime.tools = tools
+        assert app._runtime.agent is not None
+        app._runtime.agent.config.context_window = window
+        result = await app._runtime.compact_now()
+        assert result.tokens_before == observed
+
+    assert len(requests) == 1
+    messages, kwargs = requests[0]
+    assert messages[:-1] == view
+    assert messages[-1] == UserMessage(content=prompt)
+    assert kwargs["system_prompt"] == system
+    assert kwargs["tools"] is None
+    assert kwargs["max_tokens"] == expected.max_tokens == remaining
+    # tokens_before reports observed usage; max_tokens uses input_estimate.
+    assert observed != expected.input_estimate
+
+
+@pytest.mark.asyncio
+async def test_manual_compaction_after_switch_model_uses_new_catalog_window(monkeypatch, tmp_path):
+    monkeypatch.setattr("kon.session.Session.get_sessions_dir", lambda cwd: tmp_path)
+    rt = ConversationRuntime(
+        cwd=str(tmp_path),
+        model="deepseek-flash",
+        model_provider="deepseek",
+        api_key="test-key",
+        base_url="http://localhost:1/v1",
+        thinking_level="none",
+        tools=[],
+        context_window=None,
+    )
+    rt.initialize()
+    assert rt.agent is not None and rt.session is not None and rt.provider is not None
+    # prepare_for_run pins the agent config to the old model's catalog window;
+    # switch_model deliberately does not update it.
+    rt.prepare_for_run()
+    assert rt.agent.config.context_window == 1_000_000
+
+    # A large unmeasured prompt leaves the new model's smaller window binding.
+    rt.session.append_message(UserMessage(content="x" * 1_444_000))
+    target = get_model("gpt-5.6-sol", "openai-codex")
+    assert target is not None and target.context_window is not None
+    rt.switch_model(target)
+    assert rt.model == "gpt-5.6-sol"
+    assert rt.agent.config.context_window == 1_000_000  # stale on purpose
+
+    view = rt.session.messages
+    entries = list(rt.session.active_entries)
+    expected = calculate_request_budget(
+        active_entries=entries,
+        view_messages=view,
+        instruction=SUMMARIZATION_PROMPT,
+        context_window=target.context_window,
+        provider_max_tokens=rt.provider.config.max_tokens,
+        buffer_tokens=kon_config.compaction.buffer_tokens,
+        system_prompt=rt.agent.system_prompt,
+        tools=None,
+    )
+    stale_window = calculate_request_budget(
+        active_entries=entries,
+        view_messages=view,
+        instruction=SUMMARIZATION_PROMPT,
+        context_window=1_000_000,
+        provider_max_tokens=rt.provider.config.max_tokens,
+        buffer_tokens=kon_config.compaction.buffer_tokens,
+        system_prompt=rt.agent.system_prompt,
+        tools=None,
+    )
+    # The test only discriminates if the two windows give different budgets.
+    assert expected.max_tokens != stale_window.max_tokens
+
+    requests = []
+
+    async def record(messages, **kwargs):
+        requests.append((messages, kwargs))
+        return scripted_stream(TextPart(text="summary"), StreamDone(stop_reason=StopReason.STOP))
+
+    monkeypatch.setattr(rt.provider, "stream", record)
+    result = await rt.compact_now()
+
+    assert result.tokens_before == 0
+    assert len(requests) == 1
+    _, kwargs = requests[0]
+    assert kwargs["max_tokens"] == expected.max_tokens
+    assert expected.max_tokens is not None and expected.max_tokens < 16_384
+    assert kwargs["tools"] is None
+
+
+@pytest.mark.asyncio
+async def test_immediate_second_manual_compaction_reports_zero_but_still_clamps(
+    monkeypatch, fake_chat
+):
+    session = Session.in_memory()
+    session.append_message(UserMessage(content="hi"))
+    session.append_message(
+        AssistantMessage(content=[TextContent(text="ok")], usage=Usage(input_tokens=5000))
+    )
+    provider = MockProvider()
+    requests = []
+
+    async def record(messages, **kwargs):
+        requests.append((messages, kwargs))
+        return scripted_stream(TextPart(text="summary"), StreamDone(stop_reason=StopReason.STOP))
+
+    monkeypatch.setattr(provider, "stream", record)
+    app = _TestCommandsApp(
+        session=session, provider=provider, chat=fake_chat, system_prompt="s" * 24_000
+    )
+    assert app._runtime.agent is not None
+    app._runtime.agent.config.context_window = 8192
+
+    await app._do_compact()
+    assert fake_chat.compaction_tokens == 5000
+    assert requests[0][1]["max_tokens"] is not None
+
+    # Snapshot the post-compaction view before the second manual compaction.
+    view = session.messages
+    entries = list(session.active_entries)
+    await app._do_compact()
+
+    # No fresh assistant usage in the new interval: tokens_before is 0 while
+    # max_tokens is still clamped against the heuristic request estimate.
+    assert fake_chat.compaction_tokens == 0
+    assert [e.tokens_before for e in session.active_entries if isinstance(e, CompactionEntry)] == [
+        5000,
+        0,
+    ]
+    expected = calculate_request_budget(
+        active_entries=entries,
+        view_messages=view,
+        instruction=UPDATE_SUMMARIZATION_PROMPT,
+        context_window=8192,
+        provider_max_tokens=provider.config.max_tokens,
+        buffer_tokens=kon_config.compaction.buffer_tokens,
+        system_prompt=app._agent.system_prompt,
+        tools=None,
+    )
+    assert requests[1][0][-1] == UserMessage(content=UPDATE_SUMMARIZATION_PROMPT)
+    assert requests[1][1]["max_tokens"] == expected.max_tokens
+    assert expected.max_tokens is not None
+    # The larger update instruction tightens the second budget even though the
+    # compacted view is tiny.
+    assert requests[1][1]["max_tokens"] < requests[0][1]["max_tokens"]
+
+
+@pytest.mark.asyncio
+async def test_manual_compaction_without_provider_cap_uses_buffer_tokens(monkeypatch, fake_chat):
+    session = Session.in_memory()
+    session.append_message(UserMessage(content="hi"))
+    session.append_message(
+        AssistantMessage(content=[TextContent(text="ok")], usage=Usage(input_tokens=5000))
+    )
+    provider = MockProvider()
+    # Unset provider cap: the fitted-cap path is skipped and buffer_tokens is R.
+    provider.config.max_tokens = 0
+    requests = []
+
+    async def record(messages, **kwargs):
+        requests.append((messages, kwargs))
+        return scripted_stream(TextPart(text="summary"), StreamDone(stop_reason=StopReason.STOP))
+
+    monkeypatch.setattr(provider, "stream", record)
+    app = _TestCommandsApp(session=session, provider=provider, chat=fake_chat)
+
+    result = await app._runtime.compact_now()
+
+    assert result.tokens_before == 5000
+    assert len(requests) == 1
+    _, kwargs = requests[0]
+    assert kwargs["max_tokens"] == kon_config.compaction.buffer_tokens
+    assert kwargs["tools"] is None
 
 
 class TestCompactionUsageBacktracking:

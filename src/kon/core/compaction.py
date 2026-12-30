@@ -11,12 +11,15 @@ Overflow formula:
     total_tokens >= context_window - min(buffer_tokens, max_output_tokens, context_window // 4)
 """
 
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
-from ..core.types import Message, Usage, UserMessage
+from ..core.types import Message, ToolDefinition, Usage, UserMessage
 from ..llm.base import BaseProvider
+from ..session import SessionEntry
 from .completion import collect_completed_text
+from .token_estimation import calibrate_context, estimate_text_tokens
 
 _SUMMARY_TEMPLATE = """---
 ## Goal
@@ -89,28 +92,78 @@ def prepare_compaction_input(session: _CompactionSession) -> CompactionInput:
     return CompactionInput(messages=session.messages, prompt=prompt, is_update=is_update)
 
 
-# Margin reserved on top of the estimated summary input to absorb the
-# summarization prompt and tokenization rounding so the summary request can't
-# spill a token over the context window (e.g. a 1-token 400 against vLLM).
+# Margin reserved on top of the estimated summary input strictly for
+# tokenization rounding; the summarization instruction is already charged in
+# the input estimate. Keeps the summary request from spilling a token over
+# the context window (e.g. a 1-token 400 against vLLM).
 _SUMMARY_MARGIN = 256
 
 
+@dataclass(frozen=True)
+class RequestBudget:
+    input_estimate: int
+    output_cap: int
+    max_tokens: int | None
+
+
+def summary_output_cap(
+    context_window: int | None, provider_max_tokens: int | None, buffer_tokens: int
+) -> int:
+    """Resolve output cap R: fitted provider cap when set, else buffer_tokens."""
+    if provider_max_tokens is not None and provider_max_tokens > 0:
+        if context_window is not None:
+            return fit_output_tokens(context_window, provider_max_tokens, buffer_tokens)
+        return provider_max_tokens
+    return buffer_tokens
+
+
 def summary_max_tokens(
-    context_window: int | None, tokens_before: int, provider_max_tokens: int | None
+    context_window: int | None, input_estimate: int, provider_max_tokens: int | None
 ) -> int | None:
     """Clamp the summary request's output budget so input + output fits the window.
 
-    ``tokens_before`` approximates the conversation size that gets re-sent as
-    input for summarization. Returns ``None`` (use the provider default) when the
-    window is unknown or already exhausted, since nothing sensible can be done
-    there without chunked compaction.
+    ``input_estimate`` approximates the calibrated size of the summarization
+    request input (selected messages, system/tool overhead, and the exact
+    instruction). Returns ``None`` (use the provider default) when the window
+    is unknown or already exhausted, since nothing sensible can be done there
+    without chunked compaction.
     """
     if context_window is None:
         return None
-    budget = context_window - tokens_before - _SUMMARY_MARGIN
+    budget = context_window - input_estimate - _SUMMARY_MARGIN
     if budget <= 0:
         return None
-    return min(provider_max_tokens, budget) if provider_max_tokens else budget
+    return (
+        min(provider_max_tokens, budget)
+        if provider_max_tokens and provider_max_tokens > 0
+        else budget
+    )
+
+
+def calculate_request_budget(
+    *,
+    active_entries: Sequence[SessionEntry],
+    view_messages: Sequence[Message],
+    instruction: str,
+    context_window: int | None,
+    provider_max_tokens: int | None,
+    buffer_tokens: int,
+    selected_messages: Sequence[Message] | None = None,
+    system_prompt: str | None = None,
+    tools: Iterable[ToolDefinition] | None = None,
+) -> RequestBudget:
+    calibration = calibrate_context(
+        active_entries, view_messages, system_prompt=system_prompt, tools=tools
+    )
+    request_messages = view_messages if selected_messages is None else selected_messages
+    input_estimate = calibration.estimate_view(request_messages) + estimate_text_tokens(
+        instruction
+    )
+    output_cap = summary_output_cap(context_window, provider_max_tokens, buffer_tokens)
+    max_tokens = summary_max_tokens(context_window, input_estimate, output_cap)
+    return RequestBudget(
+        input_estimate=input_estimate, output_cap=output_cap, max_tokens=max_tokens
+    )
 
 
 def fit_output_tokens(context_window: int, max_output_tokens: int, buffer_tokens: int) -> int:

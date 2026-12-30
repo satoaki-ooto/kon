@@ -19,10 +19,10 @@ from . import config as kon_config
 from .async_utils import sleep_or_cancel
 from .context import Context, formatted_agent_mds, formatted_git_context, formatted_skills
 from .core.compaction import (
+    calculate_request_budget,
     generate_summary,
     is_overflow,
     prepare_compaction_input,
-    summary_max_tokens,
 )
 from .core.errors import format_error
 from .core.token_estimation import latest_interval_usage
@@ -48,7 +48,7 @@ from .events import (
 )
 from .llm import BaseProvider
 from .session import Session
-from .tools import BaseTool
+from .tools import BaseTool, get_tool_definitions
 from .turn import run_single_turn
 
 
@@ -327,13 +327,21 @@ class Agent:
             # Clamp the output budget so input + output can't exceed the context window
             # (a default-budget summary request can otherwise 400 by a single token).
             compaction_input = prepare_compaction_input(self.session)
+            budget = calculate_request_budget(
+                active_entries=self.session.active_entries,
+                view_messages=compaction_input.messages,
+                instruction=compaction_input.prompt,
+                context_window=context_window,
+                provider_max_tokens=self.provider.config.max_tokens,
+                buffer_tokens=buffer_tokens,
+                system_prompt=system_prompt,
+                tools=get_tool_definitions(self.tools) if self.tools else None,
+            )
             summary = await generate_summary(
                 compaction_input.messages,
                 self.provider,
                 system_prompt,
-                max_tokens=summary_max_tokens(
-                    context_window, tokens_before, self.provider.config.max_tokens
-                ),
+                max_tokens=budget.max_tokens,
                 prompt=compaction_input.prompt,
             )
 
