@@ -51,7 +51,7 @@ from kon.llm.models import get_model
 from kon.llm.providers.mock import MockProvider
 from kon.loop import Agent, AgentConfig
 from kon.runtime import ConversationRuntime
-from kon.session import CompactionEntry, Session
+from kon.session import CompactedView, CompactionEntry, Session
 from kon.tools import get_tool_definitions, get_tools
 from kon.ui.commands import CommandsMixin
 
@@ -1189,6 +1189,219 @@ class TestSessionCompactedMessages:
         assert len(messages) == 5
         assert messages[3].role == "assistant"
         assert messages[4].role == "tool_result"
+
+
+# ---------------------------------------------------------------------------
+# Session.compacted_view tests
+# ---------------------------------------------------------------------------
+
+
+class TestCompactedView:
+    def test_no_compaction_returns_active_messages_unchanged(self):
+        session = Session.in_memory()
+        user_one = session.append_message(UserMessage(content="one"))
+        assistant_one = session.append_message(
+            AssistantMessage(content=[TextContent(text="answer one")])
+        )
+        user_two = session.append_message(UserMessage(content="two"))
+
+        view = session.compacted_view
+
+        assert isinstance(view, CompactedView)
+        assert view.summary_messages == ()
+        assert view.latest_compaction is None
+        assert [entry.id for entry in view.message_entries] == [user_one, assistant_one, user_two]
+        assert view.messages == session.messages
+        assert view.messages == [
+            UserMessage(content="one"),
+            AssistantMessage(content=[TextContent(text="answer one")]),
+            UserMessage(content="two"),
+        ]
+        assert session.all_messages == view.messages
+
+    def test_retained_boundary_restores_turns_and_tool_pairs(self):
+        session = Session.in_memory()
+        session.append_message(UserMessage(content="old"))
+        user = UserMessage(content="read file")
+        user_id = session.append_message(user)
+        call = AssistantMessage(
+            content=[ToolCall(id="t1", name="read", arguments={"path": "file.txt"})],
+            stop_reason=StopReason.TOOL_USE,
+        )
+        call_id = session.append_message(call)
+        result = ToolResultMessage(
+            tool_call_id="t1", tool_name="read", content=[TextContent(text="contents")]
+        )
+        result_id = session.append_message(result)
+        compaction_id = session.append_compaction(
+            summary="first summary", kept_from_entry_id=user_id, tokens_before=100
+        )
+        middle = UserMessage(content="middle")
+        middle_id = session.append_message(middle)
+        newer = UserMessage(content="newer")
+        newer_id = session.append_message(newer)
+
+        view = session.compacted_view
+
+        summary_pair = (
+            UserMessage(content="What did we do so far?"),
+            AssistantMessage(
+                content=[TextContent(text="first summary")], stop_reason=StopReason.STOP
+            ),
+        )
+        assert view.summary_messages == summary_pair
+        assert view.latest_compaction is not None
+        assert view.latest_compaction.id == compaction_id
+        assert view.boundary.effective_start_index == 1
+        assert [entry.id for entry in view.message_entries] == [
+            user_id,
+            call_id,
+            result_id,
+            middle_id,
+            newer_id,
+        ]
+        assert view.messages == [*summary_pair, user, call, result, middle, newer]
+        assert session.messages == view.messages
+        assert session.all_messages == [
+            UserMessage(content="old"),
+            user,
+            call,
+            result,
+            middle,
+            newer,
+        ]
+
+    def test_explicit_none_keeps_only_messages_after_compaction(self):
+        session = Session.in_memory()
+        old_id = session.append_message(UserMessage(content="old"))
+        compaction_id = session.append_compaction(
+            summary="reset", kept_from_entry_id=None, tokens_before=50
+        )
+        after_id = session.append_message(UserMessage(content="after"))
+
+        view = session.compacted_view
+
+        assert view.latest_compaction is not None
+        assert view.latest_compaction.id == compaction_id
+        assert [entry.id for entry in view.message_entries] == [after_id]
+        assert old_id not in [entry.id for entry in view.message_entries]
+        assert view.messages == [
+            UserMessage(content="What did we do so far?"),
+            AssistantMessage(content=[TextContent(text="reset")], stop_reason=StopReason.STOP),
+            UserMessage(content="after"),
+        ]
+        assert session.all_messages == [UserMessage(content="old"), UserMessage(content="after")]
+
+    def test_legacy_first_kept_entry_id_keeps_only_messages_after_compaction(self, tmp_path):
+        path = tmp_path / "legacy.jsonl"
+        timestamp = "2024-01-01T00:00:00+00:00"
+        lines = [
+            {
+                "type": "header",
+                "version": 1,
+                "id": "s-legacy",
+                "timestamp": timestamp,
+                "cwd": "/test/project",
+            },
+            {
+                "type": "message",
+                "id": "msg-1",
+                "parent_id": None,
+                "timestamp": timestamp,
+                "message": {"role": "user", "content": "before"},
+            },
+            {
+                "type": "compaction",
+                "id": "cmp-legacy",
+                "parent_id": "msg-1",
+                "timestamp": timestamp,
+                "summary": "legacy summary",
+                "first_kept_entry_id": "msg-1",
+                "tokens_before": 10,
+            },
+            {
+                "type": "message",
+                "id": "msg-2",
+                "parent_id": "cmp-legacy",
+                "timestamp": timestamp,
+                "message": {"role": "user", "content": "after"},
+            },
+        ]
+        path.write_text("".join(json.dumps(line) + "\n" for line in lines))
+
+        session = Session.load(path)
+        view = session.compacted_view
+
+        assert view.latest_compaction is not None
+        assert view.latest_compaction.kept_from_entry_id is None
+        assert [entry.id for entry in view.message_entries] == ["msg-2"]
+        assert view.messages == [
+            UserMessage(content="What did we do so far?"),
+            AssistantMessage(
+                content=[TextContent(text="legacy summary")], stop_reason=StopReason.STOP
+            ),
+            UserMessage(content="after"),
+        ]
+        assert session.all_messages == [
+            UserMessage(content="before"),
+            UserMessage(content="after"),
+        ]
+
+    def test_consecutive_compactions_match_in_memory_and_reloaded(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("kon.session.Session.get_sessions_dir", lambda cwd: tmp_path)
+        session = Session.create("/test/project")
+
+        session.append_message(UserMessage(content="one"))
+        u2 = session.append_message(UserMessage(content="two"))
+        session.append_compaction(summary="s1", kept_from_entry_id=u2, tokens_before=10)
+        session.append_message(UserMessage(content="three"))
+        # Reuses the same retained ID as the previous compaction.
+        session.append_compaction(summary="s2", kept_from_entry_id=u2, tokens_before=10)
+        u4 = session.append_message(UserMessage(content="four"))
+        # Advances the retained boundary to a newer user message.
+        session.append_compaction(summary="s3", kept_from_entry_id=u4, tokens_before=10)
+        session.append_message(UserMessage(content="five"))
+        # While reused retained IDs are still active, reload matches in-memory.
+        assert session.session_file is not None
+        session.ensure_persisted()
+        reloaded = Session.load(session.session_file)
+        assert reloaded.compacted_view == session.compacted_view
+        assert reloaded.messages == session.messages
+        # A keep-nothing compaction discards everything before it.
+        session.append_compaction(summary="s4", kept_from_entry_id=None, tokens_before=10)
+        u6 = session.append_message(UserMessage(content="six"))
+        # Follows the prior keep-nothing boundary with a fresh valid ID.
+        c5 = session.append_compaction(summary="s5", kept_from_entry_id=u6, tokens_before=10)
+        u7 = session.append_message(UserMessage(content="seven"))
+
+        assert session.session_file is not None
+        session.ensure_persisted()
+        loaded = Session.load(session.session_file)
+
+        summary_pair = (
+            UserMessage(content="What did we do so far?"),
+            AssistantMessage(content=[TextContent(text="s5")], stop_reason=StopReason.STOP),
+        )
+        expected_messages = [
+            *summary_pair,
+            UserMessage(content="six"),
+            UserMessage(content="seven"),
+        ]
+        expected_all = [
+            UserMessage(content=text)
+            for text in ("one", "two", "three", "four", "five", "six", "seven")
+        ]
+        for current in (session, loaded):
+            view = current.compacted_view
+            assert view.latest_compaction is not None
+            assert view.latest_compaction.id == c5
+            assert view.summary_messages == summary_pair
+            assert [entry.id for entry in view.message_entries] == [u6, u7]
+            assert view.messages == expected_messages
+            assert current.all_messages == expected_all
+
+        assert loaded.compacted_view == session.compacted_view
+        assert loaded.messages == session.messages
 
 
 # ---------------------------------------------------------------------------

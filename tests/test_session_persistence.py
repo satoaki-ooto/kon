@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 from pathlib import Path
 
@@ -11,6 +12,7 @@ from kon.core.types import (
     TextContent,
     ThinkingContent,
     ToolCall,
+    ToolResultMessage,
     Usage,
     UserMessage,
 )
@@ -1459,3 +1461,214 @@ def test_v1_session_mixed_compaction_entries_reload_with_byte_prefix(v1_session_
     assert isinstance(new_kept, CompactionEntry)
     assert new_kept.id == kept_id
     assert new_kept.kept_from_entry_id == "msg-1"
+
+
+def test_compacted_view_round_trip_retained_tool_pairs(tmp_path, monkeypatch):
+    monkeypatch.setattr("kon.session.Session.get_sessions_dir", lambda cwd: tmp_path)
+    session = Session.create("/test/project")
+
+    old = UserMessage(content="old")
+    session.append_message(old)
+    user = UserMessage(content="read file")
+    user_id = session.append_message(user)
+    call = AssistantMessage(
+        content=[ToolCall(id="t1", name="read", arguments={"path": "file.txt"})],
+        stop_reason=StopReason.TOOL_USE,
+    )
+    call_id = session.append_message(call)
+    result = ToolResultMessage(
+        tool_call_id="t1", tool_name="read", content=[TextContent(text="contents")]
+    )
+    result_id = session.append_message(result)
+    session.append_compaction(
+        summary="retained summary", kept_from_entry_id=user_id, tokens_before=100
+    )
+    newer = UserMessage(content="newer")
+    newer_id = session.append_message(newer)
+    session.ensure_persisted()
+
+    assert session.session_file is not None
+    loaded = Session.load(session.session_file)
+
+    summary_pair = (
+        UserMessage(content="What did we do so far?"),
+        AssistantMessage(
+            content=[TextContent(text="retained summary")], stop_reason=StopReason.STOP
+        ),
+    )
+    for current in (session, loaded):
+        view = current.compacted_view
+        assert view.summary_messages == summary_pair
+        assert [entry.id for entry in view.message_entries] == [
+            user_id,
+            call_id,
+            result_id,
+            newer_id,
+        ]
+        assert current.messages == [*summary_pair, user, call, result, newer]
+        assert current.all_messages == [old, user, call, result, newer]
+
+    assert loaded.compacted_view == session.compacted_view
+    assert loaded.messages == session.messages
+
+
+def test_v1_header_mixed_compactions_compacted_view_round_trip(v1_session_path):
+    original = v1_session_path.read_bytes()
+    session = Session.load(v1_session_path)
+
+    second = UserMessage(content="second")
+    session.append_message(second)
+    second_answer = AssistantMessage(
+        content=[TextContent(text="second answer")], stop_reason=StopReason.STOP
+    )
+    session.append_message(second_answer)
+    session.append_compaction(summary="null boundary", kept_from_entry_id=None, tokens_before=600)
+    third = UserMessage(content="third")
+    third_id = session.append_message(third)
+    session.append_compaction(
+        summary="retained boundary", kept_from_entry_id=third_id, tokens_before=700
+    )
+    fourth = UserMessage(content="fourth")
+    fourth_id = session.append_message(fourth)
+    session.ensure_persisted()
+
+    saved = v1_session_path.read_bytes()
+    assert saved.startswith(original)
+    assert json.loads(saved.splitlines()[0])["version"] == 1
+
+    loaded = Session.load(v1_session_path)
+
+    summary_pair = (
+        UserMessage(content="What did we do so far?"),
+        AssistantMessage(
+            content=[TextContent(text="retained boundary")], stop_reason=StopReason.STOP
+        ),
+    )
+    legacy_msg = UserMessage(content="hello   world")
+    for current in (session, loaded):
+        view = current.compacted_view
+        assert view.summary_messages == summary_pair
+        assert [entry.id for entry in view.message_entries] == [third_id, fourth_id]
+        assert current.messages == [*summary_pair, third, fourth]
+        assert current.all_messages == [legacy_msg, second, second_answer, third, fourth]
+
+    assert loaded.compacted_view == session.compacted_view
+    assert loaded.messages == session.messages
+
+
+def test_load_invalid_retention_reference_warns_and_falls_back(tmp_path, caplog):
+    path = tmp_path / "invalid-boundary.jsonl"
+    timestamp = "2024-01-01T00:00:00+00:00"
+    lines = [
+        {
+            "type": "header",
+            "version": 2,
+            "id": "s-invalid",
+            "timestamp": timestamp,
+            "cwd": "/test/project",
+        },
+        {
+            "type": "message",
+            "id": "msg-1",
+            "parent_id": None,
+            "timestamp": timestamp,
+            "message": {"role": "user", "content": "before"},
+        },
+        {
+            "type": "message",
+            "id": "msg-2",
+            "parent_id": "msg-1",
+            "timestamp": timestamp,
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "answer"}],
+                "stop_reason": "stop",
+            },
+        },
+        {
+            "type": "compaction",
+            "id": "cmp-bad",
+            "parent_id": "msg-2",
+            "timestamp": timestamp,
+            "summary": "bad boundary",
+            "kept_from_entry_id": "missing-entry",
+            "tokens_before": 10,
+        },
+        {
+            "type": "message",
+            "id": "msg-3",
+            "parent_id": "cmp-bad",
+            "timestamp": timestamp,
+            "message": {"role": "user", "content": "after"},
+        },
+    ]
+    path.write_text("".join(json.dumps(line) + "\n" for line in lines))
+
+    with caplog.at_level(logging.WARNING, logger="kon.session"):
+        loaded = Session.load(path)
+
+    assert len(caplog.records) == 1
+    record = caplog.records[0]
+    assert record.levelname == "WARNING"
+    message = record.getMessage()
+    assert str(path) in message
+    assert "cmp-bad" in message
+    assert "missing-entry" in message
+    assert "not_on_active_branch" in message
+
+    invalid = loaded.compacted_view.boundary.invalid_references
+    assert len(invalid) == 1
+    assert invalid[0].compaction_entry_id == "cmp-bad"
+    assert invalid[0].kept_from_entry_id == "missing-entry"
+    assert invalid[0].reason == "not_on_active_branch"
+
+    assert loaded.compacted_view.message_entries[0].id == "msg-3"
+    assert loaded.messages == [
+        UserMessage(content="What did we do so far?"),
+        AssistantMessage(content=[TextContent(text="bad boundary")], stop_reason=StopReason.STOP),
+        UserMessage(content="after"),
+    ]
+    assert loaded.all_messages == [
+        UserMessage(content="before"),
+        AssistantMessage(content=[TextContent(text="answer")], stop_reason=StopReason.STOP),
+        UserMessage(content="after"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "cyclic_entries",
+    [
+        [{"id": "msg-loop", "parent_id": "msg-loop"}],
+        [{"id": "msg-a", "parent_id": "msg-b"}, {"id": "msg-b", "parent_id": "msg-a"}],
+    ],
+    ids=["self-cycle", "two-node-cycle"],
+)
+def test_load_cyclic_parent_id_raises_value_error(tmp_path, cyclic_entries):
+    path = tmp_path / "cyclic.jsonl"
+    timestamp = "2024-01-01T00:00:00+00:00"
+    lines = [
+        {
+            "type": "header",
+            "version": 2,
+            "id": "s-cycle",
+            "timestamp": timestamp,
+            "cwd": "/test/project",
+        },
+        *(
+            {
+                "type": "message",
+                "timestamp": timestamp,
+                "message": {"role": "user", "content": "loop"},
+                **entry,
+            }
+            for entry in cyclic_entries
+        ),
+    ]
+    path.write_text("".join(json.dumps(line) + "\n" for line in lines))
+
+    with pytest.raises(ValueError, match="Cyclic parent reference") as exc_info:
+        Session.load(path)
+
+    message = str(exc_info.value)
+    assert str(path) in message
+    assert cyclic_entries[-1]["id"] in message

@@ -1,6 +1,13 @@
 import json
 
-from kon.core.types import AssistantMessage, StopReason, TextContent, UserMessage
+from kon.core.types import (
+    AssistantMessage,
+    StopReason,
+    TextContent,
+    ToolCall,
+    ToolResultMessage,
+    UserMessage,
+)
 from kon.session import (
     CompactionEntry,
     LeafEntry,
@@ -116,6 +123,85 @@ def test_branch_switches_resolve_independent_boundaries(tmp_path, monkeypatch):
     assert boundary_b_again.latest_compaction_index == 2
     assert boundary_b_again.effective_start_index == 1
     assert boundary_b_again.invalid_references == ()
+
+
+def test_branch_switches_compacted_view_and_reload(tmp_path, monkeypatch):
+    monkeypatch.setattr(Session, "get_sessions_dir", staticmethod(lambda _cwd: tmp_path))
+    session = Session.create(str(tmp_path), provider="openai", model_id="gpt-test")
+
+    root_id = session.append_message(UserMessage(content="root"))
+    session.append_message(_assistant_message("root answer"))
+
+    # Keep-nothing branch: the compaction discards everything before it.
+    session.move_to(root_id)
+    session.append_message(UserMessage(content="branch A"))
+    session.append_compaction(summary="summary A", kept_from_entry_id=None, tokens_before=10)
+    after_a = session.append_message(UserMessage(content="after A"))
+
+    # Retained-turn branch: the compaction keeps from a real user message.
+    session.move_to(root_id)
+    user_b = session.append_message(UserMessage(content="branch B"))
+    call_message = AssistantMessage(
+        content=[ToolCall(id="t1", name="read", arguments={"path": "f.txt"})],
+        stop_reason=StopReason.TOOL_USE,
+    )
+    call_b = session.append_message(call_message)
+    result_message = ToolResultMessage(
+        tool_call_id="t1", tool_name="read", content=[TextContent(text="contents")]
+    )
+    result_b = session.append_message(result_message)
+    session.append_compaction(summary="summary B", kept_from_entry_id=user_b, tokens_before=10)
+    after_b = session.append_message(UserMessage(content="after B"))
+
+    assert session.session_file is not None
+    session.ensure_persisted()
+
+    root_msg = UserMessage(content="root")
+    user_a_msg = UserMessage(content="branch A")
+    after_a_msg = UserMessage(content="after A")
+    user_b_msg = UserMessage(content="branch B")
+    after_b_msg = UserMessage(content="after B")
+    summary_a = (
+        UserMessage(content="What did we do so far?"),
+        AssistantMessage(content=[TextContent(text="summary A")], stop_reason=StopReason.STOP),
+    )
+    summary_b = (
+        UserMessage(content="What did we do so far?"),
+        AssistantMessage(content=[TextContent(text="summary B")], stop_reason=StopReason.STOP),
+    )
+
+    cases = [
+        # Uncompacted ancestor: no summary pair, every active message kept.
+        (root_id, (), [root_id], [root_msg], [root_msg]),
+        # Keep-nothing branch: only messages after that compaction.
+        (
+            after_a,
+            summary_a,
+            [after_a],
+            [*summary_a, after_a_msg],
+            [root_msg, user_a_msg, after_a_msg],
+        ),
+        # Retained-turn branch: retained turn plus tool pair and newer message.
+        (
+            after_b,
+            summary_b,
+            [user_b, call_b, result_b, after_b],
+            [*summary_b, user_b_msg, call_message, result_message, after_b_msg],
+            [root_msg, user_b_msg, call_message, result_message, after_b_msg],
+        ),
+    ]
+    for leaf, summary, entry_ids, expected_messages, expected_all in cases:
+        session.move_to(leaf)
+        loaded = Session.load(session.session_file)
+
+        view = session.compacted_view
+        assert view.summary_messages == summary
+        assert [entry.id for entry in view.message_entries] == entry_ids
+        assert session.messages == expected_messages
+        assert session.all_messages == expected_all
+        assert loaded.compacted_view == view
+        assert loaded.messages == session.messages
+        assert loaded.all_messages == session.all_messages
 
 
 def test_consecutive_explicit_id_cuts_across_turns():
