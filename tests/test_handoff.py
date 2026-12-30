@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from typing import Any, Literal, cast
 
 import pytest
-from conftest import ScriptedStream, scripted_stream
+from conftest import NonSelfClosingStream, non_self_closing_stream, scripted_stream
 
 from kon.core.handoff import HANDOFF_PROMPT_TEMPLATE, generate_handoff_prompt
 from kon.core.types import (
@@ -219,7 +219,7 @@ class TestGenerateHandoffPromptStreamCompletion:
         )
 
         assert result == "Task: Continue phase two"
-        assert stream.aclose_count >= 1
+        assert stream.aclose_count == 1
 
     @pytest.mark.asyncio
     async def test_stop_completion_ignores_parts_after_done(self, provider_returning_stream):
@@ -233,7 +233,7 @@ class TestGenerateHandoffPromptStreamCompletion:
         )
 
         assert result == "done"
-        assert stream.aclose_count >= 1
+        assert stream.aclose_count == 1
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -257,7 +257,7 @@ class TestGenerateHandoffPromptStreamCompletion:
                 [UserMessage(content="ctx")], provider, system_prompt="sys", query="ship it"
             )
 
-        assert stream.aclose_count >= 1
+        assert stream.aclose_count == 1
 
     @pytest.mark.asyncio
     async def test_tool_use_after_tool_parts_rejected(self, provider_returning_stream):
@@ -274,11 +274,11 @@ class TestGenerateHandoffPromptStreamCompletion:
                 [UserMessage(content="ctx")], provider, system_prompt="sys", query="ship it"
             )
 
-        assert stream.aclose_count >= 1
+        assert stream.aclose_count == 1
 
     @pytest.mark.asyncio
     async def test_missing_stream_done_rejected(self, provider_returning_stream):
-        stream = scripted_stream(TextPart(text="partial prompt"))
+        stream = non_self_closing_stream(TextPart(text="partial prompt"))
         provider = provider_returning_stream(stream)
 
         with pytest.raises(RuntimeError, match="stream ended without completion"):
@@ -286,7 +286,7 @@ class TestGenerateHandoffPromptStreamCompletion:
                 [UserMessage(content="ctx")], provider, system_prompt="sys", query="ship it"
             )
 
-        assert stream.aclose_count >= 1
+        assert stream.aclose_count == 1
 
     @pytest.mark.asyncio
     async def test_stream_error_rejected(self, provider_returning_stream):
@@ -298,7 +298,7 @@ class TestGenerateHandoffPromptStreamCompletion:
                 [UserMessage(content="ctx")], provider, system_prompt="sys", query="ship it"
             )
 
-        assert stream.aclose_count >= 1
+        assert stream.aclose_count == 1
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -321,7 +321,7 @@ class TestGenerateHandoffPromptStreamCompletion:
                 [UserMessage(content="ctx")], provider, system_prompt="sys", query="ship it"
             )
 
-        assert stream.aclose_count >= 1
+        assert stream.aclose_count == 1
 
     @pytest.mark.asyncio
     async def test_cancellation_propagates_and_closes_stream(self, provider_returning_stream):
@@ -332,7 +332,7 @@ class TestGenerateHandoffPromptStreamCompletion:
             started.set()
             await asyncio.sleep(3600)
 
-        stream = ScriptedStream()
+        stream = NonSelfClosingStream()
         stream.set_iterator(_hang())
         provider = provider_returning_stream(stream)
 
@@ -346,7 +346,7 @@ class TestGenerateHandoffPromptStreamCompletion:
         with pytest.raises(asyncio.CancelledError):
             await task
 
-        assert stream.aclose_count >= 1
+        assert stream.aclose_count == 1
 
 
 @pytest.mark.asyncio

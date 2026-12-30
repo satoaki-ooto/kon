@@ -67,15 +67,35 @@ class ScriptedStream(LLMStream):
         await super().aclose()
 
 
+class NonSelfClosingStream(ScriptedStream):
+    """ScriptedStream whose __anext__ does not self-close on exhaustion or error.
+
+    LLMStream.__anext__ calls aclose() itself in those cases, so aclose_count
+    assertions on it cannot prove the consumer ran its own aclose().
+    """
+
+    async def __anext__(self) -> StreamPart:
+        if self._iterator is None:
+            raise StopAsyncIteration
+        return await self._iterator.__anext__()
+
+
+async def _iter_parts(*parts: StreamPart) -> AsyncIterator[StreamPart]:
+    for part in parts:
+        yield part
+
+
 def scripted_stream(*parts: StreamPart) -> ScriptedStream:
     """Return a ScriptedStream that yields ``parts`` in order, then ends."""
-
-    async def _iter() -> AsyncIterator[StreamPart]:
-        for part in parts:
-            yield part
-
     stream = ScriptedStream()
-    stream.set_iterator(_iter())
+    stream.set_iterator(_iter_parts(*parts))
+    return stream
+
+
+def non_self_closing_stream(*parts: StreamPart) -> NonSelfClosingStream:
+    """Return a NonSelfClosingStream that yields ``parts`` in order, then ends."""
+    stream = NonSelfClosingStream()
+    stream.set_iterator(_iter_parts(*parts))
     return stream
 
 
