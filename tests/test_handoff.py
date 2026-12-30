@@ -537,13 +537,13 @@ async def test_handoff_sends_compacted_view_after_two_compactions(session_dir, m
     source.append_message(_assistant("raw answer one"))
     leaf_one = source.leaf_id
     source.append_compaction(
-        summary="summary one", first_kept_entry_id=leaf_one or "", tokens_before=100
+        summary="summary one", kept_from_entry_id=leaf_one or "", tokens_before=100
     )
     source.append_message(UserMessage(content="raw question two"))
     source.append_message(_assistant("raw answer two"))
     leaf_two = source.leaf_id
     source.append_compaction(
-        summary="summary two", first_kept_entry_id=leaf_two or "", tokens_before=200
+        summary="summary two", kept_from_entry_id=leaf_two or "", tokens_before=200
     )
     source.append_message(UserMessage(content="retained question"))
     source.append_message(_assistant("retained answer"))
