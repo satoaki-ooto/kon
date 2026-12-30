@@ -18,10 +18,15 @@ from datetime import datetime
 from . import config as kon_config
 from .async_utils import sleep_or_cancel
 from .context import Context, formatted_agent_mds, formatted_git_context, formatted_skills
-from .core.compaction import generate_summary, is_overflow, summary_max_tokens
+from .core.compaction import (
+    generate_summary,
+    is_overflow,
+    prepare_compaction_input,
+    summary_max_tokens,
+)
 from .core.errors import format_error
+from .core.token_estimation import latest_interval_usage
 from .core.types import (
-    AssistantMessage,
     ImageContent,
     Message,
     StopReason,
@@ -42,7 +47,7 @@ from .events import (
     TurnStartEvent,
 )
 from .llm import BaseProvider
-from .session import MessageEntry, Session
+from .session import Session
 from .tools import BaseTool
 from .turn import run_single_turn
 
@@ -276,15 +281,7 @@ class Agent:
         yield AgentEndEvent(stop_reason=stop_reason, total_turns=turn, total_usage=self._run_usage)
 
     def _latest_assistant_usage(self) -> Usage | None:
-        # The most recent assistant entry can be interrupted/error and have no usage.
-        for entry in reversed(self.session.active_entries):
-            if (
-                isinstance(entry, MessageEntry)
-                and isinstance(entry.message, AssistantMessage)
-                and entry.message.usage is not None
-            ):
-                return entry.message.usage
-        return None
+        return latest_interval_usage(self.session.active_entries)
 
     def _is_context_overflow(self) -> bool:
         last_usage = self._latest_assistant_usage()
@@ -326,16 +323,18 @@ class Agent:
         yield CompactionStartEvent()
 
         try:
-            # Use all_messages (uncompacted) for summarization so LLM sees full history.
+            # Summarize the current compacted view so repeated compactions stay bounded.
             # Clamp the output budget so input + output can't exceed the context window
             # (a default-budget summary request can otherwise 400 by a single token).
+            compaction_input = prepare_compaction_input(self.session)
             summary = await generate_summary(
-                self.session.all_messages,
+                compaction_input.messages,
                 self.provider,
                 system_prompt,
                 max_tokens=summary_max_tokens(
                     context_window, tokens_before, self.provider.config.max_tokens
                 ),
+                prompt=compaction_input.prompt,
             )
 
             # Everything before is summarized, nothing "kept"

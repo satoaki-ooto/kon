@@ -8,9 +8,15 @@ from pathlib import Path
 
 from . import config as kon_config
 from .context import Context
-from .core.compaction import fit_output_tokens, generate_summary, summary_max_tokens
+from .core.compaction import (
+    fit_output_tokens,
+    generate_summary,
+    prepare_compaction_input,
+    summary_max_tokens,
+)
 from .core.handoff import generate_handoff_prompt
-from .core.types import AssistantMessage, TextContent, UserMessage
+from .core.token_estimation import latest_interval_usage
+from .core.types import TextContent, UserMessage
 from .llm import (
     PROVIDER_API_BY_NAME,
     ApiType,
@@ -539,18 +545,8 @@ class ConversationRuntime:
     def latest_assistant_usage_tokens(self) -> int:
         if self.session is None:
             return 0
-        for entry in reversed(self.session.active_entries):
-            if isinstance(entry, MessageEntry) and isinstance(entry.message, AssistantMessage):
-                usage = entry.message.usage
-                if usage is None:
-                    continue
-                return (
-                    usage.input_tokens
-                    + usage.output_tokens
-                    + usage.cache_read_tokens
-                    + usage.cache_write_tokens
-                )
-        return 0
+        usage = latest_interval_usage(self.session.active_entries)
+        return usage.total_tokens if usage is not None else 0
 
     async def compact_now(self) -> CompactionResult:
         if self.provider is None or self.session is None or self.agent is None:
@@ -562,13 +558,15 @@ class ConversationRuntime:
             or self.agent.config.context_window
             or kon_config.agent.default_context_window
         )
+        compaction_input = prepare_compaction_input(self.session)
         summary = await generate_summary(
-            self.session.all_messages,
+            compaction_input.messages,
             self.provider,
             system_prompt=self.agent.system_prompt,
             max_tokens=summary_max_tokens(
                 context_window, tokens_before, self.provider.config.max_tokens
             ),
+            prompt=compaction_input.prompt,
         )
         self.session.append_compaction(
             summary=summary,
