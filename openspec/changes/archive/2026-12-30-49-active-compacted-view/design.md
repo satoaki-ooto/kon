@@ -81,9 +81,7 @@ def build_compacted_view(active_entries: Sequence[SessionEntry]) -> CompactedVie
         if isinstance(entry, MessageEntry)
     )
     return CompactedView(
-        summary_messages=summary_messages,
-        message_entries=message_entries,
-        boundary=boundary,
+        summary_messages=summary_messages, message_entries=message_entries, boundary=boundary
     )
 ```
 
@@ -92,6 +90,7 @@ And on `Session`:
 @property
 def compacted_view(self) -> CompactedView:
     return build_compacted_view(self.active_entries)
+
 
 @property
 def messages(self) -> builtins.list[Message]:
