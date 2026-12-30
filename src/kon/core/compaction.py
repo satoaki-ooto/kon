@@ -15,7 +15,15 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
-from ..core.types import AssistantMessage, Message, ToolDefinition, Usage, UserMessage
+from ..core.types import (
+    AssistantMessage,
+    Message,
+    ToolCall,
+    ToolDefinition,
+    ToolResultMessage,
+    Usage,
+    UserMessage,
+)
 from ..llm.base import BaseProvider
 from ..session import CompactedView, CompactionEntry, MessageEntry, RetentionBoundary, SessionEntry
 from .completion import collect_completed_text
@@ -352,6 +360,18 @@ def select_recent_context(
         sum(1 for entry in view.message_entries if entry.id == candidate_id) != 1
     ):
         raise ValueError("selected boundary entry ID must be non-empty and unique")
+
+    seen_tool_call_ids: set[str] = set()
+    for entry in entries[cut_index:]:
+        message = entry.message
+        if isinstance(message, AssistantMessage):
+            seen_tool_call_ids.update(
+                block.id for block in message.content if isinstance(block, ToolCall)
+            )
+        elif isinstance(message, ToolResultMessage) and (
+            message.tool_call_id not in seen_tool_call_ids
+        ):
+            raise ValueError("Retained suffix contains a tool result without a matching tool call")
 
     return RetentionPlan(
         summary_messages=(*summary_messages, *(entry.message for entry in entries[:cut_index])),

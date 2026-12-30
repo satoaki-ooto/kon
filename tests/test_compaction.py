@@ -1985,6 +1985,72 @@ class TestSelectRecentContext:
         assert tight_plan.retained_entries == ()
         self._assert_partition(tight_plan, view)
 
+    def test_cut_orphaning_tool_result_raises_value_error(self):
+        # Malformed history: the ToolCall precedes UserMessage("next") while
+        # its ToolResultMessage follows it, so cutting at "next" would split
+        # the pair and leave an orphan result in the retained suffix.
+        view = self._view(
+            [
+                self._entry("u1", UserMessage(content="question")),
+                self._entry(
+                    "a1",
+                    AssistantMessage(
+                        content=[ToolCall(id="c1", name="read", arguments={"path": "f.txt"})],
+                        stop_reason=StopReason.TOOL_USE,
+                    ),
+                ),
+                self._entry("u2", UserMessage(content="next")),
+                self._entry(
+                    "r1",
+                    ToolResultMessage(
+                        tool_call_id="c1", tool_name="read", content=[TextContent(text="done")]
+                    ),
+                ),
+            ],
+            compacted=False,
+        )
+        cal = self._calibration()
+        entries = view.message_entries
+        budget = self._suffix_estimate(cal, entries, 2)
+        assert self._suffix_estimate(cal, entries, 0) > budget
+
+        with pytest.raises(ValueError, match="without a matching tool call"):
+            select_recent_context(view, cal, budget)
+
+    def test_tool_pair_before_cut_allows_retention(self):
+        view = self._view(
+            [
+                self._entry("u1", UserMessage(content="question")),
+                self._entry(
+                    "a1",
+                    AssistantMessage(
+                        content=[ToolCall(id="c1", name="read", arguments={"path": "f.txt"})],
+                        stop_reason=StopReason.TOOL_USE,
+                    ),
+                ),
+                self._entry(
+                    "r1",
+                    ToolResultMessage(
+                        tool_call_id="c1", tool_name="read", content=[TextContent(text="done")]
+                    ),
+                ),
+                self._entry("u2", UserMessage(content="next")),
+                self._entry("a2", AssistantMessage(content=[TextContent(text="answer")])),
+            ],
+            compacted=False,
+        )
+        cal = self._calibration()
+        entries = view.message_entries
+        budget = self._suffix_estimate(cal, entries, 3)
+        assert self._suffix_estimate(cal, entries, 0) > budget
+
+        plan = select_recent_context(view, cal, budget)
+
+        assert plan.kept_from_entry_id == "u2"
+        assert plan.retained_entries == entries[3:]
+        assert plan.summary_messages == tuple(view.messages[:3])
+        self._assert_partition(plan, view)
+
     # (f) invalid inputs raise ValueError before any plan is returned
 
     @pytest.mark.parametrize("keep_budget", [0, 10])
