@@ -1,8 +1,11 @@
+import asyncio
 import json
+from collections.abc import AsyncIterator
 from types import SimpleNamespace
 from typing import Any, Literal
 
 import pytest
+from conftest import NonSelfClosingStream, non_self_closing_stream, scripted_stream
 from pydantic import BaseModel
 
 from kon.config import Config
@@ -10,8 +13,15 @@ from kon.core.compaction import generate_summary, is_overflow, summary_max_token
 from kon.core.types import (
     AssistantMessage,
     StopReason,
+    StreamDone,
+    StreamError,
+    StreamPart,
     TextContent,
+    TextPart,
+    ThinkPart,
     ToolCall,
+    ToolCallDelta,
+    ToolCallStart,
     ToolResultMessage,
     Usage,
     UserMessage,
@@ -29,7 +39,7 @@ class _RecordingProvider(MockProvider):
     def __init__(self, max_tokens: int) -> None:
         from kon.llm.base import ProviderConfig
 
-        super().__init__(ProviderConfig(max_tokens=max_tokens))
+        super().__init__(ProviderConfig(max_tokens=max_tokens), scenario="simple_text")
         self.stream_max_tokens: int | None = None
 
     async def stream(self, *args, max_tokens: int | None = None, **kwargs):  # type: ignore[override]
@@ -141,6 +151,269 @@ class TestSummaryMaxTokens:
 
     def test_no_provider_default_uses_full_budget(self):
         assert summary_max_tokens(200_000, 10_000, None) == 200_000 - 10_000 - 256
+
+
+# ---------------------------------------------------------------------------
+# generate_summary stream completion tests
+# ---------------------------------------------------------------------------
+
+
+class TestGenerateSummaryStreamCompletion:
+    @pytest.mark.asyncio
+    async def test_stop_completion_returns_concatenated_text(self, provider_returning_stream):
+        stream = scripted_stream(
+            ThinkPart(think="reasoning"),
+            TextPart(text="Summary "),
+            TextPart(text="text"),
+            StreamDone(stop_reason=StopReason.STOP),
+        )
+        provider = provider_returning_stream(stream)
+
+        result = await generate_summary([UserMessage(content="hi")], provider)
+
+        assert result == "Summary text"
+        assert stream.aclose_count == 1
+
+    @pytest.mark.asyncio
+    async def test_stop_completion_ignores_parts_after_done(self, provider_returning_stream):
+        stream = scripted_stream(
+            TextPart(text="done"), StreamDone(stop_reason=StopReason.STOP), TextPart(text="LATE")
+        )
+        provider = provider_returning_stream(stream)
+
+        result = await generate_summary([UserMessage(content="hi")], provider)
+
+        assert result == "done"
+        assert stream.aclose_count == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "reason",
+        [
+            StopReason.LENGTH,
+            StopReason.ERROR,
+            StopReason.TOOL_USE,
+            StopReason.INTERRUPTED,
+            StopReason.STEER,
+        ],
+    )
+    async def test_non_stop_completion_rejected(
+        self, provider_returning_stream, reason: StopReason
+    ):
+        stream = scripted_stream(TextPart(text="partial summary"), StreamDone(stop_reason=reason))
+        provider = provider_returning_stream(stream)
+
+        with pytest.raises(RuntimeError, match=reason.value):
+            await generate_summary([UserMessage(content="hi")], provider)
+
+        assert stream.aclose_count == 1
+
+    @pytest.mark.asyncio
+    async def test_tool_use_after_tool_parts_rejected(self, provider_returning_stream):
+        stream = scripted_stream(
+            TextPart(text="partial"),
+            ToolCallStart(id="call-1", name="read", index=0, arguments={}),
+            ToolCallDelta(index=0, arguments_delta='{"path": "f"}'),
+            StreamDone(stop_reason=StopReason.TOOL_USE),
+        )
+        provider = provider_returning_stream(stream)
+
+        with pytest.raises(RuntimeError, match="tool_use"):
+            await generate_summary([UserMessage(content="hi")], provider)
+
+        assert stream.aclose_count == 1
+
+    @pytest.mark.asyncio
+    async def test_missing_stream_done_rejected(self, provider_returning_stream):
+        stream = non_self_closing_stream(TextPart(text="partial summary"))
+        provider = provider_returning_stream(stream)
+
+        with pytest.raises(RuntimeError, match="stream ended without completion"):
+            await generate_summary([UserMessage(content="hi")], provider)
+
+        assert stream.aclose_count == 1
+
+    @pytest.mark.asyncio
+    async def test_stream_error_rejected(self, provider_returning_stream):
+        stream = scripted_stream(TextPart(text="partial"), StreamError(error="provider blew up"))
+        provider = provider_returning_stream(stream)
+
+        with pytest.raises(RuntimeError, match="provider blew up"):
+            await generate_summary([UserMessage(content="hi")], provider)
+
+        assert stream.aclose_count == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "parts",
+        [
+            (),
+            (TextPart(text=""),),
+            (TextPart(text="  \n\t "),),
+            (ThinkPart(think="only thinking"),),
+        ],
+    )
+    async def test_blank_response_rejected(
+        self, provider_returning_stream, parts: tuple[StreamPart, ...]
+    ):
+        stream = scripted_stream(*parts, StreamDone(stop_reason=StopReason.STOP))
+        provider = provider_returning_stream(stream)
+
+        with pytest.raises(RuntimeError, match="empty response"):
+            await generate_summary([UserMessage(content="hi")], provider)
+
+        assert stream.aclose_count == 1
+
+    @pytest.mark.asyncio
+    async def test_cancellation_propagates_and_closes_stream(self, provider_returning_stream):
+        started = asyncio.Event()
+
+        async def _hang() -> AsyncIterator[StreamPart]:
+            yield TextPart(text="partial")
+            started.set()
+            await asyncio.sleep(3600)
+
+        stream = NonSelfClosingStream()
+        stream.set_iterator(_hang())
+        provider = provider_returning_stream(stream)
+
+        task = asyncio.create_task(generate_summary([UserMessage(content="hi")], provider))
+        await asyncio.wait_for(started.wait(), timeout=5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert stream.aclose_count == 1
+
+
+# ---------------------------------------------------------------------------
+# aclose() failure masking tests
+# ---------------------------------------------------------------------------
+
+
+async def _raise_close_error() -> None:
+    raise RuntimeError("aclose failed")
+
+
+class TestAcloseFailureMasking:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("parts", "match"),
+        [
+            (
+                (TextPart(text="partial"), StreamError(error="provider blew up")),
+                "provider blew up",
+            ),
+            ((TextPart(text="partial"), StreamDone(stop_reason=StopReason.LENGTH)), "length"),
+        ],
+    )
+    async def test_aclose_failure_does_not_mask_completion_error(
+        self, provider_returning_stream, parts: tuple[StreamPart, ...], match: str
+    ):
+        stream = non_self_closing_stream(*parts)
+        stream.set_close_callback(_raise_close_error)
+        provider = provider_returning_stream(stream)
+
+        with pytest.raises(RuntimeError, match=match):
+            await generate_summary([UserMessage(content="hi")], provider)
+
+        assert stream.aclose_count == 1
+
+    @pytest.mark.asyncio
+    async def test_aclose_failure_does_not_mask_cancellation(self, provider_returning_stream):
+        started = asyncio.Event()
+
+        async def _hang() -> AsyncIterator[StreamPart]:
+            yield TextPart(text="partial")
+            started.set()
+            await asyncio.sleep(3600)
+
+        stream = NonSelfClosingStream()
+        stream.set_iterator(_hang())
+        stream.set_close_callback(_raise_close_error)
+        provider = provider_returning_stream(stream)
+
+        task = asyncio.create_task(generate_summary([UserMessage(content="hi")], provider))
+        await asyncio.wait_for(started.wait(), timeout=5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert stream.aclose_count == 1
+
+    @pytest.mark.asyncio
+    async def test_aclose_failure_propagates_on_success(self, provider_returning_stream):
+        stream = non_self_closing_stream(
+            TextPart(text="summary"), StreamDone(stop_reason=StopReason.STOP)
+        )
+        stream.set_close_callback(_raise_close_error)
+        provider = provider_returning_stream(stream)
+
+        with pytest.raises(RuntimeError, match="aclose failed"):
+            await generate_summary([UserMessage(content="hi")], provider)
+
+        assert stream.aclose_count == 1
+
+
+# ---------------------------------------------------------------------------
+# Compaction caller integrity on generation failure
+# ---------------------------------------------------------------------------
+
+
+class TestCompactionFailurePreservesSession:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("scenario", ["default", "stream_error"])
+    async def test_auto_compaction_aborted_without_mutating_session(self, scenario: str):
+        session = Session.in_memory()
+        session.append_message(UserMessage(content="hi"))
+        session.append_message(
+            AssistantMessage(
+                content=[TextContent(text="usable")],
+                usage=Usage(input_tokens=180_225, output_tokens=10),
+            )
+        )
+        entries_before = list(session.entries)
+
+        provider = MockProvider(scenario=scenario)
+        agent = Agent(
+            provider=provider,
+            tools=[],
+            session=session,
+            system_prompt="system",
+            config=AgentConfig(context_window=196_608, max_output_tokens=16_384),
+        )
+
+        events = [e async for e in agent._check_compaction(StopReason.STOP, "system", None)]
+
+        assert [e.type for e in events] == ["compaction_start", "compaction_end"]
+        end_event = events[-1]
+        assert end_event.type == "compaction_end"
+        assert end_event.aborted is True
+        assert end_event.reason
+        assert session.entries == entries_before
+        assert not any(isinstance(e, CompactionEntry) for e in session.entries)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("scenario", ["default", "stream_error"])
+    async def test_manual_compaction_raises_and_preserves_session(self, scenario: str):
+        session = Session.in_memory()
+        session.append_message(UserMessage(content="hi"))
+        session.append_message(
+            AssistantMessage(
+                content=[TextContent(text="usable")],
+                usage=Usage(input_tokens=100, output_tokens=50),
+            )
+        )
+        entries_before = list(session.entries)
+
+        provider = MockProvider(scenario=scenario)
+        app = _TestCommandsApp(session=session, provider=provider, chat=None)
+
+        with pytest.raises(RuntimeError, match="generation failed"):
+            await app._runtime.compact_now()
+
+        assert session.entries == entries_before
+        assert not any(isinstance(e, CompactionEntry) for e in session.entries)
 
 
 # ---------------------------------------------------------------------------
@@ -675,6 +948,9 @@ class TestCompactionUsageBacktracking:
 
         events = [e async for e in agent._check_compaction(StopReason.STOP, "system", None)]
         assert [e.type for e in events] == ["compaction_start", "compaction_end"]
+        end_event = events[-1]
+        assert end_event.type == "compaction_end"
+        assert not end_event.aborted
         # input (180_235) + output must stay under the 196_608 window
         assert provider.stream_max_tokens is not None
         assert provider.stream_max_tokens < 16_384

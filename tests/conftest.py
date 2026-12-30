@@ -1,6 +1,12 @@
+from collections.abc import AsyncIterator, Callable
+from typing import Any
+
 import pytest
 
 from kon import get_config, reset_config
+from kon.core.types import StreamPart
+from kon.llm.base import LLMStream
+from kon.llm.providers.mock import MockProvider
 
 
 def pytest_runtest_setup(item):
@@ -47,6 +53,68 @@ def isolate_user_config(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
 @pytest.fixture
 def fake_chat() -> FakeChat:
     return FakeChat()
+
+
+class ScriptedStream(LLMStream):
+    """LLMStream that counts aclose() calls for stream-lifecycle assertions."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.aclose_count = 0
+
+    async def aclose(self) -> None:
+        self.aclose_count += 1
+        await super().aclose()
+
+
+class NonSelfClosingStream(ScriptedStream):
+    """ScriptedStream whose __anext__ does not self-close on exhaustion or error.
+
+    LLMStream.__anext__ calls aclose() itself in those cases, so aclose_count
+    assertions on it cannot prove the consumer ran its own aclose().
+    """
+
+    async def __anext__(self) -> StreamPart:
+        if self._iterator is None:
+            raise StopAsyncIteration
+        return await self._iterator.__anext__()
+
+
+async def _iter_parts(*parts: StreamPart) -> AsyncIterator[StreamPart]:
+    for part in parts:
+        yield part
+
+
+def scripted_stream(*parts: StreamPart) -> ScriptedStream:
+    """Return a ScriptedStream that yields ``parts`` in order, then ends."""
+    stream = ScriptedStream()
+    stream.set_iterator(_iter_parts(*parts))
+    return stream
+
+
+def non_self_closing_stream(*parts: StreamPart) -> NonSelfClosingStream:
+    """Return a NonSelfClosingStream that yields ``parts`` in order, then ends."""
+    stream = NonSelfClosingStream()
+    stream.set_iterator(_iter_parts(*parts))
+    return stream
+
+
+@pytest.fixture
+def provider_returning_stream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Callable[[LLMStream], MockProvider]:
+    """Factory returning a MockProvider whose stream() returns the given stream."""
+
+    def _make(stream: LLMStream) -> MockProvider:
+        provider = MockProvider()
+
+        async def _stream(*args: Any, **kwargs: Any) -> LLMStream:
+            return stream
+
+        monkeypatch.setattr(provider, "stream", _stream)
+        return provider
+
+    return _make
 
 
 def pytest_runtest_teardown(item, nextitem):
