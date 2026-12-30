@@ -5,7 +5,7 @@ Sessions are stored as append-only JSONL files. Each line is a JSON entry
 with a type field. The first line is always the session header.
 
 Structure:
-    {"type": "header", "id": "...", "version": 1, "timestamp": "...",
+    {"type": "header", "id": "...", "version": 2, "timestamp": "...",
      "cwd": "...", "system_prompt": "...", "tools": ["read", "edit", ...]}
     {"type": "message", "id": "...", "parent_id": "...", "timestamp": "...", "message": {...}}
     {"type": "message", "id": "...", "parent_id": "...", "timestamp": "...", "message": {...}}
@@ -24,7 +24,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from kon import get_config_dir
 
@@ -38,7 +38,7 @@ from .core.types import (
     UserMessage,
 )
 
-CURRENT_VERSION = 1
+CURRENT_VERSION = 2
 _SKILL_TRIGGER_HEADER_RE = re.compile(r"^\[([a-z0-9-]+)\]\s*$")
 
 
@@ -48,7 +48,7 @@ def _now_iso() -> str:
 
 class SessionHeader(BaseModel):
     type: Literal["header"] = "header"
-    version: int = CURRENT_VERSION
+    version: int = Field(default=CURRENT_VERSION, strict=True, ge=1, le=CURRENT_VERSION)
     id: str
     timestamp: str
     cwd: str
@@ -83,9 +83,23 @@ class ModelChangeEntry(EntryBase):
 class CompactionEntry(EntryBase):
     type: Literal["compaction"] = "compaction"
     summary: str
-    first_kept_entry_id: str  # Retained for compaction metadata; messages use entry order.
+    kept_from_entry_id: str | None = Field(strict=True)
     tokens_before: int
     details: dict[str, Any] | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def select_boundary_format(cls, data: Any) -> Any:
+        # A resumed v1 file can mix both formats; the entry's own keys, not the
+        # header version, decide. The legacy ID was metadata only and never
+        # retained entries, so it always maps to keep-nothing.
+        if isinstance(data, dict) and "kept_from_entry_id" not in data:
+            if not isinstance(data.get("first_kept_entry_id"), str):
+                raise ValueError(
+                    "Expected kept_from_entry_id or a legacy first_kept_entry_id string"
+                )
+            return {**data, "kept_from_entry_id": None}
+        return data
 
 
 class CustomMessageEntry(EntryBase):
@@ -410,7 +424,7 @@ class Session:
     def append_compaction(
         self,
         summary: str,
-        first_kept_entry_id: str,
+        kept_from_entry_id: str | None,
         tokens_before: int,
         details: dict[str, Any] | None = None,
     ) -> str:
@@ -419,7 +433,7 @@ class Session:
             parent_id=self._leaf_id,
             timestamp=_now_iso(),
             summary=summary,
-            first_kept_entry_id=first_kept_entry_id,
+            kept_from_entry_id=kept_from_entry_id,
             tokens_before=tokens_before,
             details=details,
         )
@@ -729,7 +743,10 @@ class Session:
                 entry_type = data.get("type")
 
                 if entry_type == "header":
-                    header = SessionHeader.model_validate(data)
+                    try:
+                        header = SessionHeader.model_validate(data)
+                    except ValidationError as exc:
+                        raise ValueError(f"Invalid session header in {path}: {exc}") from exc
                 elif entry_type == "message":
                     entries.append(MessageEntry.model_validate(data))
                 elif entry_type == "thinking_level_change":

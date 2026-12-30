@@ -1,4 +1,5 @@
 import asyncio
+import json
 import tomllib
 from collections.abc import AsyncIterator
 from importlib import resources
@@ -6,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 from conftest import NonSelfClosingStream, non_self_closing_stream, scripted_stream
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from kon import config as kon_config
 from kon.config import CompactionConfig, Config
@@ -432,9 +433,7 @@ class TestCompactionFailurePreservesSession:
                 usage=Usage(input_tokens=100, output_tokens=10),
             )
         )
-        session.append_compaction(
-            summary="Summary 1", first_kept_entry_id=session.leaf_id or "", tokens_before=110
-        )
+        session.append_compaction(summary="Summary 1", kept_from_entry_id=None, tokens_before=110)
         session.append_message(UserMessage(content="new question"))
         session.append_message(
             AssistantMessage(
@@ -498,9 +497,7 @@ class TestCompactionFailurePreservesSession:
                 usage=Usage(input_tokens=100, output_tokens=50),
             )
         )
-        session.append_compaction(
-            summary="Summary 1", first_kept_entry_id=session.leaf_id or "", tokens_before=150
-        )
+        session.append_compaction(summary="Summary 1", kept_from_entry_id=None, tokens_before=150)
         session.append_message(UserMessage(content="new question"))
         session.append_message(
             AssistantMessage(
@@ -559,7 +556,7 @@ class TestSessionCompactedMessages:
         # Compaction
         session.append_compaction(
             summary="User asked two questions and got answers.",
-            first_kept_entry_id=session.leaf_id or "",
+            kept_from_entry_id=None,
             tokens_before=50_000,
         )
 
@@ -588,9 +585,7 @@ class TestSessionCompactedMessages:
         session.append_message(UserMessage(content="Old question"))
         session.append_message(AssistantMessage(content=[TextContent(text="Old answer")]))
 
-        session.append_compaction(
-            summary="Summary", first_kept_entry_id=session.leaf_id or "", tokens_before=50_000
-        )
+        session.append_compaction(summary="Summary", kept_from_entry_id=None, tokens_before=50_000)
 
         session.append_message(UserMessage(content="New question"))
 
@@ -606,7 +601,7 @@ class TestSessionCompactedMessages:
         session.append_message(AssistantMessage(content=[TextContent(text="Answer")]))
 
         session.append_compaction(
-            summary="Had a Q&A.", first_kept_entry_id=session.leaf_id or "", tokens_before=30_000
+            summary="Had a Q&A.", kept_from_entry_id=None, tokens_before=30_000
         )
 
         messages = session.messages
@@ -627,9 +622,7 @@ class TestSessionCompactedMessages:
         session.append_message(AssistantMessage(content=[TextContent(text="A1")]))
 
         session.append_compaction(
-            summary="First summary",
-            first_kept_entry_id=session.leaf_id or "",
-            tokens_before=30_000,
+            summary="First summary", kept_from_entry_id=None, tokens_before=30_000
         )
 
         session.append_message(UserMessage(content="Q2"))
@@ -637,7 +630,7 @@ class TestSessionCompactedMessages:
 
         session.append_compaction(
             summary="Second summary (includes first)",
-            first_kept_entry_id=session.leaf_id or "",
+            kept_from_entry_id=None,
             tokens_before=60_000,
         )
 
@@ -661,9 +654,7 @@ class TestSessionCompactedMessages:
         session.append_message(UserMessage(content="Old"))
         session.append_message(AssistantMessage(content=[TextContent(text="Old answer")]))
 
-        session.append_compaction(
-            summary="Summary", first_kept_entry_id=session.leaf_id or "", tokens_before=40_000
-        )
+        session.append_compaction(summary="Summary", kept_from_entry_id=None, tokens_before=40_000)
 
         # New turn with tool calls
         session.append_message(UserMessage(content="Read file.txt"))
@@ -701,7 +692,7 @@ class TestCompactionPersistence:
 
         session.append_compaction(
             summary="Test summary",
-            first_kept_entry_id=session.leaf_id or "",
+            kept_from_entry_id=None,
             tokens_before=42_000,
             details={"model": "test"},
         )
@@ -728,9 +719,7 @@ class TestCompactionPersistence:
         session.append_message(AssistantMessage(content=[TextContent(text="Old reply")]))
 
         session.append_compaction(
-            summary="We discussed old stuff.",
-            first_kept_entry_id=session.leaf_id or "",
-            tokens_before=50_000,
+            summary="We discussed old stuff.", kept_from_entry_id=None, tokens_before=50_000
         )
 
         session.append_message(UserMessage(content="New"))
@@ -855,7 +844,7 @@ async def test_iterative_compaction_requests(
         for superseded in range(1, step - 1):
             assert f"summary {superseded}" not in request_repr
         entry = next(e for e in reversed(session.active_entries) if isinstance(e, CompactionEntry))
-        assert entry.first_kept_entry_id == leaf
+        assert entry.kept_from_entry_id is None
         expected = [
             UserMessage(content="What did we do so far?"),
             AssistantMessage(
@@ -1061,9 +1050,7 @@ class TestCompactionUsageBacktracking:
         assert agent._latest_assistant_usage() == Usage(input_tokens=5000)
         assert app._runtime.latest_assistant_usage_tokens() == 5000
 
-        session.append_compaction(
-            summary="sum", first_kept_entry_id=session.leaf_id or "", tokens_before=5000
-        )
+        session.append_compaction(summary="sum", kept_from_entry_id=None, tokens_before=5000)
 
         # No fresh usage in the new interval: pre-compaction usage is stale.
         assert agent._latest_assistant_usage() is None
@@ -1212,3 +1199,88 @@ class TestCompactionConfig:
         assert cfg.ui.theme == "one-light"
         assert cfg.ui.colors.bg == "#fafafa"
         assert cfg.ui.colors.accent == "#4078f2"
+
+
+class _V1ReaderCompactionEntry(BaseModel):
+    type: str
+    id: str
+    parent_id: str | None
+    timestamp: str
+    summary: str
+    first_kept_entry_id: str
+    tokens_before: int
+
+
+class TestCompactionEntrySchemaV2:
+    @pytest.mark.parametrize("boundary", [None, "msg-1"])
+    def test_v1_reader_rejects_new_compactions(self, boundary):
+        session = Session.in_memory()
+        session.append_compaction(summary="new", kept_from_entry_id=boundary, tokens_before=10)
+        entry = json.loads(session.entries[-1].model_dump_json())
+        assert entry["kept_from_entry_id"] == boundary
+        assert "first_kept_entry_id" not in entry
+        with pytest.raises(ValidationError, match="first_kept_entry_id"):
+            _V1ReaderCompactionEntry.model_validate(entry)
+
+    @pytest.mark.parametrize(
+        ("fields", "expected"),
+        [
+            ({"first_kept_entry_id": "old"}, None),
+            ({"kept_from_entry_id": ""}, ""),
+            ({"kept_from_entry_id": None, "first_kept_entry_id": 1}, None),
+            ({"kept_from_entry_id": "new", "first_kept_entry_id": "old"}, "new"),
+        ],
+    )
+    def test_boundary_selected_by_key_presence(self, fields, expected):
+        data = dict(id="c", parent_id=None, timestamp="t", summary="s", tokens_before=1)
+        entry = CompactionEntry.model_validate(data | fields)
+        assert entry.kept_from_entry_id == expected
+        assert "first_kept_entry_id" not in entry.model_dump()
+
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            {},
+            {"first_kept_entry_id": None},
+            {"first_kept_entry_id": 42},
+            {"kept_from_entry_id": False},
+            {"kept_from_entry_id": [], "first_kept_entry_id": "old"},
+        ],
+    )
+    def test_invalid_boundary_rejected(self, fields):
+        data = dict(id="c", parent_id=None, timestamp="t", summary="s", tokens_before=1)
+        with pytest.raises(ValidationError, match="kept_from_entry_id"):
+            CompactionEntry.model_validate(data | fields)
+
+
+@pytest.mark.asyncio
+async def test_compact_command_on_resumed_v1_session(tmp_path, fake_chat, monkeypatch):
+    path = tmp_path / "session.jsonl"
+    original = (
+        b'{"type":"header", "version":1,"id":"s","timestamp":"t","cwd":"/test"}\n'
+        b'{"type":"compaction","id":"c","parent_id":null,"timestamp":"t",'
+        b'"summary":"old","first_kept_entry_id":"previous","tokens_before":10}\n'
+        b'{"type":"message","id":"m","parent_id":"c","timestamp":"t",'
+        b'"message":{"role":"user","content":"continue"}}\n'
+    )
+    path.write_bytes(original)
+    app = _TestCommandsApp(Session.load(path), MockProvider(scenario="simple_text"), fake_chat)
+    monkeypatch.setattr(fake_chat, "show_spinner_status", fake_chat.show_status, raising=False)
+    workers = []
+    monkeypatch.setattr(
+        app,
+        "run_worker",
+        lambda coro, *, exclusive: workers.append((coro, exclusive)),
+        raising=False,
+    )
+    assert app._handle_command("/compact")
+    worker, exclusive = workers.pop()
+    await worker
+    assert exclusive is False
+    assert fake_chat.errors == []
+    assert path.read_bytes().startswith(original)
+    entries = Session.load(path).entries
+    assert len(entries) == 3
+    for entry in (entries[0], entries[-1]):
+        assert isinstance(entry, CompactionEntry)
+        assert entry.kept_from_entry_id is None

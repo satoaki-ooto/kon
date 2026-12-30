@@ -112,12 +112,12 @@ def test_round_trip_all_entry_types(tmp_path, monkeypatch):
     session = Session.create("/test/project")
 
     # Add various entry types
-    msg_id = session.append_message(UserMessage(content="Test message"))
+    session.append_message(UserMessage(content="Test message"))
     session.append_thinking_level_change("high")
     session.append_model_change("openai", "gpt-4")
     session.append_compaction(
         summary="Compacted session",
-        first_kept_entry_id=msg_id,
+        kept_from_entry_id=None,
         tokens_before=1000,
         details={"removed": 5},
     )
@@ -134,6 +134,7 @@ def test_round_trip_all_entry_types(tmp_path, monkeypatch):
     assert session.session_file is not None
     loaded_session = Session.load(session.session_file)
 
+    assert json.loads(session.session_file.read_bytes().splitlines()[0])["version"] == 2
     assert len(loaded_session.entries) == 7
 
     # Check each entry type
@@ -878,12 +879,15 @@ def test_resumed_session_without_assistant_reply_appends_immediately(
     assert [e.id for e in loaded.entries] == ["msg-1", "cmp-1", new_user, assistant_id]
 
 
-def test_resumed_session_compaction_before_assistant_appends_immediately(v1_session_path):
+@pytest.mark.parametrize("boundary", [None, "msg-1"])
+def test_resumed_session_compaction_before_assistant_appends_immediately(
+    v1_session_path, boundary
+):
     session = Session.load(v1_session_path)
     original = v1_session_path.read_bytes()
 
     compaction_id = session.append_compaction(
-        summary="new compaction", first_kept_entry_id="msg-1", tokens_before=600
+        summary="new compaction", kept_from_entry_id=boundary, tokens_before=600
     )
     assert compaction_id.encode() in v1_session_path.read_bytes()
 
@@ -895,6 +899,15 @@ def test_resumed_session_compaction_before_assistant_appends_immediately(v1_sess
     assert saved.startswith(original)
     loaded = Session.load(v1_session_path)
     assert [e.id for e in loaded.entries] == ["msg-1", "cmp-1", compaction_id, assistant_id]
+    assert json.loads(saved.splitlines()[0])["version"] == 1
+    appended = json.loads(saved[len(original) :].splitlines()[0])
+    assert appended["kept_from_entry_id"] == boundary
+    assert "first_kept_entry_id" not in appended
+    legacy, new = loaded.entries[1:3]
+    assert isinstance(legacy, CompactionEntry)
+    assert legacy.kept_from_entry_id is None
+    assert isinstance(new, CompactionEntry)
+    assert new.kept_from_entry_id == boundary
 
 
 def test_handoff_source_session_flush_appends_forward_link_once(v1_session_path):
@@ -1242,7 +1255,7 @@ def test_fresh_session_leaf_entry_triggers_delayed_write(tmp_path, monkeypatch, 
     user_id = session.append_message(user_message)
     session.append_model_change("openai", "gpt-4")
     session.append_compaction(
-        summary="early compaction", first_kept_entry_id=user_id, tokens_before=100
+        summary="early compaction", kept_from_entry_id=None, tokens_before=100
     )
     assert session.session_file is not None
     assert not session.session_file.exists()
@@ -1259,7 +1272,7 @@ def test_fresh_session_leaf_entry_triggers_delayed_write(tmp_path, monkeypatch, 
     assert isinstance(loaded.all_entries[1], ModelChangeEntry)
     assert loaded.all_entries[1].model_id == "gpt-4"
     assert isinstance(loaded.all_entries[2], CompactionEntry)
-    assert loaded.all_entries[2].first_kept_entry_id == user_id
+    assert loaded.all_entries[2].kept_from_entry_id is None
     assert isinstance(loaded.all_entries[3], LeafEntry)
     assert loaded.all_entries[3].target_id == user_id
     assert loaded.leaf_id == user_id
@@ -1328,3 +1341,13 @@ def test_ensure_persisted_full_write_without_post_write_stat(tmp_path, monkeypat
     assert len(loaded.entries) == 1
     assert isinstance(loaded.entries[0], CustomMessageEntry)
     assert loaded.entries[0].content == "リンク 🌸"
+
+
+@pytest.mark.parametrize("version", [-1, 0, 3, 99, True, "2", 1.0, None])
+def test_load_rejects_unsupported_session_versions(tmp_path, version):
+    path = tmp_path / "invalid.jsonl"
+    header = dict(type="header", version=version, id="s", timestamp="t", cwd="/test")
+    path.write_text(json.dumps(header))
+    with pytest.raises(ValueError, match="version") as exc:
+        Session.load(path)
+    assert str(path) in str(exc.value)
