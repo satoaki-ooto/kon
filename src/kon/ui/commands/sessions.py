@@ -93,7 +93,7 @@ class SessionCommands(CommandSupport):
             )
             return
 
-        if not self._runtime.session.all_messages:
+        if not self._runtime.session.messages:
             chat.add_info_message("No conversation to handoff", error=True)
             return
 

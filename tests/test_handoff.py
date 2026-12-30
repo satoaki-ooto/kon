@@ -1031,6 +1031,65 @@ async def test_do_handoff_cancellation_leaves_source_unchanged(
 
 
 @pytest.mark.asyncio
+async def test_handle_handoff_command_accepts_summary_only_session(session_dir, monkeypatch):
+    source = Session.create("/test/project", provider="mock", model_id="mock-model")
+    source.append_compaction(summary="we fixed auth", kept_from_entry_id=None, tokens_before=100)
+    assert source.all_messages == []
+    assert source.messages == [
+        UserMessage(content="What did we do so far?"),
+        _assistant("we fixed auth"),
+    ]
+
+    provider, requests = _recording_provider(monkeypatch)
+    chat = _FakeChat()
+    input_box = _FakeInput()
+    app = _TestCommandsApp(session=source, provider=provider, chat=chat, input_box=input_box)
+
+    workers = []
+
+    def _capture_worker(coro, exclusive=False):
+        workers.append(coro)
+
+    monkeypatch.setattr(app, "run_worker", _capture_worker)
+
+    app._handle_handoff_command("implement phase two")
+
+    assert chat.statuses[-1] == "Creating handoff..."
+    assert len(workers) == 1
+    await workers[0]
+
+    assert requests[0]["messages"] == [
+        UserMessage(content="What did we do so far?"),
+        _assistant("we fixed auth"),
+        UserMessage(content=format_handoff_prompt("implement phase two")),
+    ]
+    assert app._session is not source
+    assert input_box.inserted == "Task: handoff result"
+    assert input_box.focused is True
+    assert chat.statuses[-1] == "Handoff ready"
+
+
+def test_handle_handoff_command_rejects_empty_session(session_dir, monkeypatch):
+    source = Session.create("/test/project", provider="mock", model_id="mock-model")
+    provider, requests = _recording_provider(monkeypatch)
+    chat = _FakeChat()
+    app = _TestCommandsApp(session=source, provider=provider, chat=chat, input_box=_FakeInput())
+
+    workers = []
+
+    def _capture_worker(coro, exclusive=False):
+        workers.append(coro)
+
+    monkeypatch.setattr(app, "run_worker", _capture_worker)
+
+    app._handle_handoff_command("implement phase two")
+
+    assert chat.errors == ["No conversation to handoff"]
+    assert workers == []
+    assert requests == []
+
+
+@pytest.mark.asyncio
 async def test_new_conversation_resets_file_change_stats():
     session = Session.in_memory("/test/project", provider="mock", model_id="mock-model")
     provider = MockProvider()
