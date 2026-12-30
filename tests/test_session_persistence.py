@@ -889,6 +889,8 @@ def test_fresh_session_delayed_write_then_incremental_appends(tmp_path, monkeypa
     # away, so the byte-prefix check below proves appends never rewrite the file.
     first_write = first_write.replace(b"\n", b" \n", 1)
     session.session_file.write_bytes(first_write)
+    # The injection changed the file size; sync the confirmed persisted size.
+    session._persisted_size = len(first_write)
 
     new_id = session.append_message(UserMessage(content="next"))
     saved = session.session_file.read_bytes()
@@ -1184,6 +1186,78 @@ def test_failed_rollback_latches_append_blocked(v1_session_path, user_message, m
 
     assert open_calls == []
     assert v1_session_path.read_bytes() == corrupted
+
+
+def test_persist_rejects_size_mismatch_after_external_restore(v1_session_path, user_message):
+    original = v1_session_path.read_bytes()
+    session = Session.load(v1_session_path)
+    session.append_message(user_message)
+    session.ensure_persisted()
+
+    v1_session_path.write_bytes(original)
+
+    with pytest.raises(OSError, match="size changed"):
+        session.ensure_persisted()
+    assert v1_session_path.read_bytes() == original
+
+    with pytest.raises(OSError, match="size changed"):
+        session.append_message(AssistantMessage(content=[TextContent(text="hi")]))
+    assert v1_session_path.read_bytes() == original
+
+    with pytest.raises(OSError, match="size changed"):
+        session.ensure_persisted()
+    assert v1_session_path.read_bytes() == original
+
+    loaded = Session.load(v1_session_path)
+    assert [e.id for e in loaded.entries] == ["msg-1", "cmp-1"]
+
+
+def test_failed_recovery_open_preserves_restored_bytes(v1_session_path, user_message, monkeypatch):
+    original = v1_session_path.read_bytes()
+    session = Session.load(v1_session_path)
+    v1_session_path.unlink()
+    _fail_next_open_call(monkeypatch, "w", PermissionError("simulated open failure"))
+
+    with pytest.raises(PermissionError):
+        session.ensure_persisted()
+    assert session._needs_full_write is False
+    assert session._recovery_partial_size is None
+
+    v1_session_path.write_bytes(original)
+    new_id = session.append_message(user_message)
+    session.ensure_persisted()
+
+    saved = v1_session_path.read_bytes()
+    assert saved.startswith(original)
+    loaded = Session.load(v1_session_path)
+    assert [e.id for e in loaded.entries] == ["msg-1", "cmp-1", new_id]
+
+
+def test_recovery_retry_refuses_unrelated_non_empty_file(
+    v1_session_path, user_message, monkeypatch
+):
+    original = v1_session_path.read_bytes()
+    session = Session.load(v1_session_path)
+    session.append_message(user_message)
+    v1_session_path.unlink()
+    _fail_next_open(monkeypatch, "w", "write")
+
+    with pytest.raises(OSError):
+        session.ensure_persisted()
+    assert session._needs_full_write is True
+    assert session._recovery_partial_size is not None
+
+    v1_session_path.write_bytes(original)
+    with pytest.raises(OSError, match="changed during recovery"):
+        session.append_message(UserMessage(content="blocked"))
+    assert v1_session_path.read_bytes() == original
+
+    with pytest.raises(OSError, match="changed during recovery"):
+        session.ensure_persisted()
+    assert v1_session_path.read_bytes() == original
+    assert session._needs_full_write is True
+    assert session._persisted_entries_count == 3
+    assert len(session.all_entries) == 4
 
 
 def test_fresh_session_leaf_entry_triggers_delayed_write(tmp_path, monkeypatch, user_message):

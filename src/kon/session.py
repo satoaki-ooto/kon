@@ -228,6 +228,8 @@ class Session:
         self._persisted_entries_count = 0
         self._needs_full_write = False
         self._append_blocked = False
+        self._persisted_size: int = 0
+        self._recovery_partial_size: int | None = None
 
     @property
     def id(self) -> str:
@@ -271,7 +273,8 @@ class Session:
         self._persist_entry(entry)
 
     def _persist_entry(self, entry: SessionEntry) -> None:
-        if not self._persist or not self._session_file:
+        path = self._session_file
+        if not self._persist or path is None:
             return
 
         if not self._flushed:
@@ -284,6 +287,7 @@ class Session:
             self._write_all()
             self._flushed = True
             self._persisted_entries_count = len(self._entries)
+            self._persisted_size = path.stat().st_size
             return
 
         self._persist_existing()
@@ -297,11 +301,17 @@ class Session:
             raise RuntimeError("Session file left in unknown state after failed append")
 
         if self._needs_full_write:
-            if self._header is None:
-                raise RuntimeError("Cannot persist session without a header")
-            self._write_all()
-            self._needs_full_write = False
-            self._persisted_entries_count = len(self._entries)
+            try:
+                current_size = path.stat().st_size
+            except FileNotFoundError:
+                current_size = 0
+            own_partial = (
+                self._recovery_partial_size is not None
+                and current_size == self._recovery_partial_size
+            )
+            if current_size != 0 and not own_partial:
+                raise OSError(f"Session file changed during recovery: {self._session_file}")
+            self._write_all_recovering()
             return
 
         try:
@@ -310,14 +320,13 @@ class Session:
             pre_size = 0
 
         if pre_size == 0:
-            if self._header is None:
-                raise RuntimeError("Cannot persist session without a header")
-            self._needs_full_write = True
-            self._write_all()
-            self._needs_full_write = False
-            self._flushed = True
-            self._persisted_entries_count = len(self._entries)
+            self._write_all_recovering()
             return
+
+        if pre_size != self._persisted_size:
+            raise OSError(
+                f"Session file size changed: expected {self._persisted_size}, got {pre_size}"
+            )
 
         pending = self._entries[self._persisted_entries_count :]
         if not pending:
@@ -349,27 +358,57 @@ class Session:
             raise
 
         self._persisted_entries_count = len(self._entries)
+        self._persisted_size = path.stat().st_size
+
+    def _full_payload(self) -> str:
+        if self._header is None:
+            raise RuntimeError("Cannot persist session without a header")
+        return (
+            self._header.model_dump_json()
+            + "\n"
+            + "".join(entry.model_dump_json() + "\n" for entry in self._entries)
+        )
 
     def _write_all(self) -> None:
         path = self._session_file
         if path is None:
             return
-        if self._header is None:
-            raise RuntimeError("Cannot persist session without a header")
-
+        payload = self._full_payload()
         path.parent.mkdir(parents=True, exist_ok=True)
-
-        payload = (
-            self._header.model_dump_json()
-            + "\n"
-            + "".join(entry.model_dump_json() + "\n" for entry in self._entries)
-        )
         with open(path, "w", encoding="utf-8", newline="\n") as f:
             f.write(payload)
             f.flush()
 
+    def _write_all_recovering(self) -> None:
+        path = self._session_file
+        if path is None:
+            return
+        payload = self._full_payload()
+        path.parent.mkdir(parents=True, exist_ok=True)
+
+        # Open before tracking partial output: a failed open() writes nothing.
+        f = open(path, "w", encoding="utf-8", newline="\n")  # noqa: SIM115
+        try:
+            with f:
+                f.write(payload)
+                f.flush()
+        except BaseException:
+            self._needs_full_write = True
+            try:
+                self._recovery_partial_size = path.stat().st_size
+            except OSError:
+                self._recovery_partial_size = None
+            raise
+
+        self._needs_full_write = False
+        self._recovery_partial_size = None
+        self._flushed = True
+        self._persisted_entries_count = len(self._entries)
+        self._persisted_size = path.stat().st_size
+
     def ensure_persisted(self) -> None:
-        if not self._persist or not self._session_file:
+        path = self._session_file
+        if not self._persist or path is None:
             return
         if self._flushed:
             self._persist_existing()
@@ -377,6 +416,7 @@ class Session:
         self._write_all()
         self._flushed = True
         self._persisted_entries_count = len(self._entries)
+        self._persisted_size = path.stat().st_size
 
     def append_message(self, message: Message) -> str:
         entry = MessageEntry(
@@ -764,6 +804,7 @@ class Session:
             session._leaf_id = entry.target_id if isinstance(entry, LeafEntry) else entry.id
         session._flushed = True  # Already on disk
         session._persisted_entries_count = len(entries)
+        session._persisted_size = path.stat().st_size
 
         return session
 
