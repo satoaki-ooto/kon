@@ -1,6 +1,12 @@
+import asyncio
+from unittest.mock import AsyncMock, MagicMock
+
 import pytest
 
 from kon import get_config, reset_config
+from kon.core.types import StopReason, StreamDone, StreamError, TextPart
+from kon.llm.base import LLMStream
+from kon.llm.providers.mock import MockProvider
 
 
 def pytest_runtest_setup(item):
@@ -51,3 +57,44 @@ def fake_chat() -> FakeChat:
 
 def pytest_runtest_teardown(item, nextitem):
     reset_config()
+
+
+@pytest.fixture
+def stream_provider(monkeypatch):
+    def build(*events):
+        async def iterate():
+            for event in events:
+                if isinstance(event, BaseException):
+                    raise event
+                yield event
+
+        stream = MagicMock(spec=LLMStream)
+        stream.__aiter__.side_effect = iterate
+        provider = MockProvider()
+        monkeypatch.setattr(provider, "stream", AsyncMock(return_value=stream))
+        return provider, stream
+
+    return build
+
+
+@pytest.fixture(
+    params=[
+        *(
+            (TextPart(text="partial"), StreamDone(stop_reason=reason))
+            for reason in StopReason
+            if reason != StopReason.STOP
+        ),
+        (TextPart(text="partial"),),
+        (TextPart(text="partial"), StreamError(error="failed")),
+        (TextPart(text="  \n"), StreamDone(stop_reason=StopReason.STOP)),
+        (StreamDone(stop_reason=StopReason.STOP),),
+        (TextPart(text="partial"), asyncio.CancelledError()),
+    ]
+)
+def incomplete_response(request, stream_provider):
+    events = request.param
+    provider, stream = stream_provider(*events)
+    error = (
+        asyncio.CancelledError if isinstance(events[-1], asyncio.CancelledError) else RuntimeError
+    )
+    return provider, stream, error

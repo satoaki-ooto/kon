@@ -1,5 +1,6 @@
-from ..core.types import Message, TextPart, UserMessage
+from ..core.types import Message, UserMessage
 from ..llm.base import BaseProvider
+from .completion import collect_completed_text
 
 HANDOFF_PROMPT_TEMPLATE = """You are creating a handoff to a NEW focused thread.
 
@@ -43,9 +44,4 @@ async def generate_handoff_prompt(
 
     stream = await provider.stream(handoff_messages, system_prompt=system_prompt, tools=None)
 
-    text_parts: list[str] = []
-    async for part in stream:
-        if isinstance(part, TextPart):
-            text_parts.append(part.text)
-
-    return "".join(text_parts).strip()
+    return (await collect_completed_text(stream, "Handoff")).strip()
