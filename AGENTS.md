@@ -19,6 +19,10 @@
 - Run `mise run format` (or `uv run ruff format .`) after editing or creating any files.
 - If generating and running a Python script, use `uv run python` instead of `python`.
 
+## Review Lessons
+
+- Before implementing or opening a PR, read `REVIEW.md`. It lists recurring issues from past AI PR reviews by area, the review severity policy, findings already decided as won't-fix, and how to respond to bot findings.
+
 ## Testing
 
 - Use `mise run test` (or `uv run python -m pytest`) for testing in general; after edits/writes
