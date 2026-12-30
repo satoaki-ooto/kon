@@ -12,7 +12,7 @@ from .core.compaction import (
     calculate_request_budget,
     fit_output_tokens,
     generate_summary,
-    prepare_compaction_input,
+    prepare_compaction,
 )
 from .core.handoff import format_handoff_prompt, generate_handoff_prompt
 from .core.token_estimation import latest_interval_usage
@@ -569,28 +569,38 @@ class ConversationRuntime:
         if self.provider is None or self.session is None or self.agent is None:
             raise RuntimeError("Agent not initialized")
 
-        tokens_before = self.latest_assistant_usage_tokens()
-        context_window = self._resolve_context_window()
-        compaction_input = prepare_compaction_input(self.session)
-        budget = calculate_request_budget(
-            active_entries=self.session.active_entries,
-            view_messages=compaction_input.messages,
-            instruction=compaction_input.prompt,
-            context_window=context_window,
+        active_entries = self.session.active_entries
+        usage = latest_interval_usage(active_entries)
+        tokens_before = usage.total_tokens if usage else 0
+        model_info = _catalog_model(self.model, self.model_provider)
+        max_output = (
+            model_info.max_tokens
+            if model_info
+            else getattr(getattr(self.agent, "config", None), "max_output_tokens", None)
+        )
+        system_prompt = self.agent.system_prompt
+        plan = prepare_compaction(
+            active_entries,
+            context_window=self._resolve_context_window(),
+            max_output_tokens=max_output or self.provider.config.max_tokens or 0,
             provider_max_tokens=self.provider.config.max_tokens,
             buffer_tokens=kon_config.compaction.buffer_tokens,
-            system_prompt=self.agent.system_prompt,
+            keep_recent_tokens=kon_config.compaction.keep_recent_tokens,
+            system_prompt=system_prompt,
             tools=get_tool_definitions(self.tools) if self.tools else None,
         )
         summary = await generate_summary(
-            compaction_input.messages,
+            plan.retention.summary_messages,
             self.provider,
-            system_prompt=self.agent.system_prompt,
-            max_tokens=budget.max_tokens,
-            prompt=compaction_input.prompt,
+            system_prompt=system_prompt,
+            max_tokens=plan.budget.max_tokens,
+            prompt=plan.prompt,
         )
         self.session.append_compaction(
-            summary=summary, kept_from_entry_id=None, tokens_before=tokens_before
+            confirm_first=True,
+            summary=summary,
+            kept_from_entry_id=plan.retention.kept_from_entry_id,
+            tokens_before=tokens_before,
         )
         return CompactionResult(tokens_before=tokens_before)
 

@@ -63,6 +63,7 @@ from kon.session import (
     MessageEntry,
     RetentionBoundary,
     Session,
+    SessionEntry,
     build_compacted_view,
 )
 from kon.tools import get_tool_definitions, get_tools
@@ -2365,6 +2366,7 @@ async def test_iterative_compaction_requests(
     monkeypatch, fake_chat, mode, first_automatic, alternate
 ):
     monkeypatch.setattr(kon_config.compaction, "on_overflow", mode)
+    monkeypatch.setattr(kon_config.compaction, "keep_recent_tokens", 0)
     session = Session.in_memory()
     provider = MockProvider()
     requests = []
@@ -3252,3 +3254,223 @@ class TestCompactionEmitsKeepNothing:
         assert fake_chat.errors == []
         entry = next(e for e in session.entries if isinstance(e, CompactionEntry))
         assert entry.kept_from_entry_id is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["manual", "pause", "continue"])
+@pytest.mark.parametrize("keep", [0, 1, 2000])
+@pytest.mark.parametrize("update", [False, True])
+async def test_compaction_partition_and_saved_view(
+    monkeypatch, tmp_path, fake_chat, mode, keep, update
+):
+    monkeypatch.setattr(Session, "get_sessions_dir", lambda cwd: tmp_path)
+    monkeypatch.setattr(
+        kon_config.compaction, "on_overflow", "pause" if mode == "pause" else "continue"
+    )
+    monkeypatch.setattr(kon_config.compaction, "keep_recent_tokens", keep)
+    session = Session.create("/test/project")
+    if update:
+        session.append_message(UserMessage(content="discarded"))
+        session.append_compaction("prior", 123)
+    session.append_message(UserMessage(content="old" * 3000))
+    session.append_message(AssistantMessage(content=[TextContent(text="old reply")]))
+    prefix = session.messages
+    suffix = [
+        UserMessage(content="recent"),
+        AssistantMessage(
+            content=[ToolCall(id="t", name="read", arguments={})], stop_reason=StopReason.TOOL_USE
+        ),
+        ToolResultMessage(
+            tool_call_id="t", tool_name="read", content=[TextContent(text="x" * 1800)]
+        ),
+        AssistantMessage(content=[TextContent(text="answer")], usage=Usage(input_tokens=7600)),
+    ]
+    ids = [session.append_message(message) for message in suffix]
+    provider = _RecordingProvider(2048)
+    requests = []
+
+    async def record(messages, **kwargs):
+        requests.append((messages, kwargs))
+        return scripted_stream(TextPart(text="new"), StreamDone(stop_reason=StopReason.STOP))
+
+    monkeypatch.setattr(provider, "stream", record)
+    retained = suffix if keep == 2000 else []
+    selected = prefix if retained else session.messages
+    instruction = UPDATE_SUMMARIZATION_PROMPT if update else SUMMARIZATION_PROMPT
+    expected = calculate_request_budget(
+        active_entries=session.active_entries,
+        view_messages=session.messages,
+        selected_messages=selected,
+        instruction=instruction,
+        context_window=8192,
+        provider_max_tokens=2048,
+        buffer_tokens=kon_config.compaction.buffer_tokens,
+        system_prompt="test",
+    )
+    if retained:
+        assert expected.max_tokens is not None and 0 < expected.max_tokens < 2048
+    if mode == "manual":
+        app = _TestCommandsApp(session, provider, fake_chat)
+        app._runtime.context_window = 8192
+        await app._do_compact()
+        assert not fake_chat.errors and fake_chat.compaction_tokens == 7600
+    else:
+        agent = Agent(
+            provider=provider,
+            tools=[],
+            session=session,
+            system_prompt="test",
+            config=AgentConfig(context_window=8192),
+        )
+        events = [e async for e in agent._check_compaction(StopReason.STOP, "test", None)]
+        assert events[-1].type == "compaction_end" and not events[-1].aborted
+    assert len(requests) == 1
+    messages, kwargs = requests[0]
+    assert messages == [*selected, UserMessage(content=instruction)]
+    assert kwargs["max_tokens"] == expected.max_tokens
+    assert kwargs["tools"] is None
+    assert session.session_file is not None
+    loaded = Session.load(session.session_file)
+    assert loaded.compacted_view == session.compacted_view
+    view = loaded.compacted_view
+    assert not view.boundary.invalid_references
+    assert view.latest_compaction and view.latest_compaction.summary == "new"
+    assert view.latest_compaction.kept_from_entry_id == (ids[0] if retained else None)
+    tail = loaded.messages[2:]
+    if mode == "continue":
+        continuation = tail.pop()
+        assert (
+            isinstance(continuation, UserMessage)
+            and "Continue if you have next steps" in continuation.content
+        )
+    assert tail == retained
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("manual", "failure"),
+    [
+        (False, "generation"),
+        (True, "generation"),
+        (False, "save"),
+        (True, "save"),
+        (False, "continuation"),
+    ],
+)
+async def test_compaction_confirmed_state(monkeypatch, tmp_path, fake_chat, manual, failure):
+    monkeypatch.setattr(Session, "get_sessions_dir", lambda cwd: tmp_path)
+    monkeypatch.setattr(kon_config.compaction, "on_overflow", "continue")
+    monkeypatch.setattr(kon_config.agent, "turn_cooldown_seconds", 0)
+    session = Session.create("/test/project")
+    session.append_message(UserMessage(content="old" * 3000))
+    session.append_message(AssistantMessage(content=[TextContent(text="reply")]))
+    path = session.session_file
+    assert path is not None
+    provider = _RecordingProvider(2048)
+    requests = []
+    snapshot: list[SessionEntry] = []
+    end = StopReason.LENGTH if failure == "generation" else StopReason.STOP
+    stream = non_self_closing_stream(TextPart(text="generated"), StreamDone(stop_reason=end))
+
+    async def record(messages, **kwargs):
+        requests.append((messages, kwargs))
+        if not manual and len(requests) == 1:
+            turn = scripted_stream(
+                TextPart(text="answer"), StreamDone(stop_reason=StopReason.STOP)
+            )
+            turn._usage = Usage(input_tokens=7600)
+            return turn
+        snapshot.extend(session.all_entries)
+        return stream
+
+    original_open = open
+
+    def fail_append(file, mode="r", **kwargs):
+        if file == path and mode == "a" and snapshot:
+            confirmed = session.compacted_view.latest_compaction
+            if failure == "save" or (failure == "continuation" and confirmed):
+                assert session.all_entries == Session.load(path).all_entries
+                raise OSError(f"injected {failure}")
+        return original_open(file, mode, **kwargs)
+
+    monkeypatch.setattr(provider, "stream", record)
+    with monkeypatch.context() as patch:
+        patch.setattr("kon.session.open", fail_append, raising=False)
+        if manual:
+            session.append_message(UserMessage(content="recent"))
+            session.append_message(
+                AssistantMessage(
+                    content=[TextContent(text="answer")], usage=Usage(input_tokens=7600)
+                )
+            )
+            app = _TestCommandsApp(session, provider, fake_chat)
+            app._runtime.context_window = 8192
+            await app._do_compact()
+            assert fake_chat.errors and failure in fake_chat.errors[0]
+            assert fake_chat.compaction_tokens is None
+        else:
+            agent = Agent(
+                provider=provider,
+                tools=[],
+                session=session,
+                system_prompt="test",
+                config=AgentConfig(context_window=8192),
+            )
+            events = [event async for event in agent.run("recent")]
+            outcomes = [e for e in events if e.type == "compaction_end"]
+            assert len(outcomes) == 1 and outcomes[0].aborted == (failure != "continuation")
+            assert events[-1].type == "agent_end" and events[-1].total_turns == 1
+            if failure == "generation":
+                assert "generation failed" in outcomes[0].reason
+            else:
+                assert events[-1].stop_reason == StopReason.ERROR
+                assert any(e.type == "error" and f"injected {failure}" in e.error for e in events)
+    assert len(requests) == (1 if manual else 2)
+    assert stream.aclose_count == 1
+    if failure == "continuation":
+        saved = session.compacted_view.latest_compaction
+        assert (
+            saved and saved.summary == "generated" and saved.kept_from_entry_id == snapshot[-2].id
+        )
+        snapshot.append(saved)
+    assert session.all_entries == snapshot == Session.load(path).all_entries
+    assert session.compacted_view == build_compacted_view(snapshot)
+    unrelated = session.append_message(UserMessage(content="unrelated"))
+    session.ensure_persisted()
+    assert [e.id for e in Session.load(path).all_entries] == [*(e.id for e in snapshot), unrelated]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("manual", [True, False])
+async def test_invalid_retention_plan_aborts_before_stream(monkeypatch, fake_chat, manual):
+    session = Session.in_memory()
+    session.append_message(UserMessage(content="old" * 3000))
+    session.append_message(UserMessage(content="recent"))
+    session.append_message(ToolResultMessage(tool_call_id="missing", tool_name="read", content=[]))
+    session.append_message(
+        AssistantMessage(content=[TextContent(text="answer")], usage=Usage(input_tokens=7600))
+    )
+    before = session.all_entries
+    provider = _RecordingProvider(2048)
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail("invalid plan reached the provider")
+
+    monkeypatch.setattr(provider, "stream", forbidden)
+    if manual:
+        app = _TestCommandsApp(session, provider, fake_chat)
+        app._runtime.context_window = 8192
+        await app._do_compact()
+        assert "without a matching tool call" in fake_chat.errors[0]
+    else:
+        agent = Agent(
+            provider=provider,
+            tools=[],
+            session=session,
+            system_prompt="test",
+            config=AgentConfig(context_window=8192),
+        )
+        events = [e async for e in agent._check_compaction(StopReason.STOP, "test", None)]
+        assert events[-1].type == "compaction_end" and events[-1].aborted
+        assert "without a matching tool call" in events[-1].reason
+    assert session.all_entries == before

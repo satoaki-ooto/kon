@@ -441,11 +441,19 @@ class Session:
                 return entry_id
         return uuid.uuid4().hex
 
-    def _append_entry(self, entry: SessionEntry) -> None:
+    def _append_entry(self, entry: SessionEntry, *, confirm_first: bool = False) -> None:
+        # Ordinary failed writes stay pending. Compaction and its continuation
+        # must never enter the active branch or pending queue on failure.
+        if confirm_first:
+            if not self._flushed:
+                self.ensure_persisted()
+            self._persist_existing(entry)
+
         self._entries.append(entry)
         self._by_id[entry.id] = entry
         self._leaf_id = entry.target_id if isinstance(entry, LeafEntry) else entry.id
-        self._persist_entry(entry)
+        if not confirm_first:
+            self._persist_entry(entry)
 
     def _persist_entry(self, entry: SessionEntry) -> None:
         path = self._session_file
@@ -466,7 +474,7 @@ class Session:
 
         self._persist_existing()
 
-    def _persist_existing(self) -> None:
+    def _persist_existing(self, staged: SessionEntry | None = None) -> None:
         path = self._session_file
         if not self._persist or path is None:
             return
@@ -488,6 +496,8 @@ class Session:
             )
 
         pending = self._entries[self._persisted_entries_count :]
+        if staged is not None:
+            pending.append(staged)
         if not pending:
             return
 
@@ -516,7 +526,7 @@ class Session:
                 ) from exc
             raise
 
-        self._persisted_entries_count = len(self._entries)
+        self._persisted_entries_count += len(pending)
         self._persisted_size = pre_size + len(payload.encode("utf-8"))
 
     def _full_payload(self) -> str:
@@ -550,14 +560,14 @@ class Session:
         self._flushed = True
         self._persisted_entries_count = len(self._entries)
 
-    def append_message(self, message: Message) -> str:
+    def append_message(self, message: Message, *, confirm_first: bool = False) -> str:
         entry = MessageEntry(
             id=self._generate_entry_id(),
             parent_id=self._leaf_id,
             timestamp=_now_iso(),
             message=message,
         )
-        self._append_entry(entry)
+        self._append_entry(entry, confirm_first=confirm_first)
         return entry.id
 
     def append_thinking_level_change(self, thinking_level: str) -> str:
@@ -590,6 +600,8 @@ class Session:
         tokens_before: int,
         kept_from_entry_id: str | None = None,
         details: dict[str, Any] | None = None,
+        *,
+        confirm_first: bool = False,
     ) -> str:
         entry = CompactionEntry(
             id=self._generate_entry_id(),
@@ -600,7 +612,7 @@ class Session:
             tokens_before=tokens_before,
             details=details,
         )
-        self._append_entry(entry)
+        self._append_entry(entry, confirm_first=confirm_first)
         return entry.id
 
     def append_custom_message(

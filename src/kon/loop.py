@@ -19,10 +19,10 @@ from . import config as kon_config
 from .async_utils import sleep_or_cancel
 from .context import Context, formatted_agent_mds, formatted_git_context, formatted_skills
 from .core.compaction import (
-    calculate_request_budget,
+    CONTINUATION_MESSAGE_TEXT,
     generate_summary,
     is_overflow,
-    prepare_compaction_input,
+    prepare_compaction,
 )
 from .core.errors import format_error
 from .core.token_estimation import latest_interval_usage
@@ -298,7 +298,8 @@ class Agent:
         if stop_reason == StopReason.ERROR:
             return
 
-        last_usage = self._latest_assistant_usage()
+        active_entries = self.session.active_entries
+        last_usage = latest_interval_usage(active_entries)
         if last_usage is None:
             return
 
@@ -323,46 +324,51 @@ class Agent:
         yield CompactionStartEvent()
 
         try:
-            # Summarize the current compacted view so repeated compactions stay bounded.
-            # Clamp the output budget so input + output can't exceed the context window
-            # (a default-budget summary request can otherwise 400 by a single token).
-            compaction_input = prepare_compaction_input(self.session)
-            budget = calculate_request_budget(
-                active_entries=self.session.active_entries,
-                view_messages=compaction_input.messages,
-                instruction=compaction_input.prompt,
+            plan = prepare_compaction(
+                active_entries,
                 context_window=context_window,
+                max_output_tokens=max_output,
                 provider_max_tokens=self.provider.config.max_tokens,
                 buffer_tokens=buffer_tokens,
+                keep_recent_tokens=kon_config.compaction.keep_recent_tokens,
                 system_prompt=system_prompt,
                 tools=get_tool_definitions(self.tools) if self.tools else None,
             )
             summary = await generate_summary(
-                compaction_input.messages,
+                plan.retention.summary_messages,
                 self.provider,
                 system_prompt,
-                max_tokens=budget.max_tokens,
-                prompt=compaction_input.prompt,
+                max_tokens=plan.budget.max_tokens,
+                prompt=plan.prompt,
             )
-
-            self.session.append_compaction(
-                summary=summary, kept_from_entry_id=None, tokens_before=tokens_before
-            )
-
-            # In continue mode, inject synthetic continue message
-            if kon_config.compaction.on_overflow == "continue":
-                continue_msg = UserMessage(
-                    content=(
-                        "Continue if you have next steps, or stop and ask for clarification if you"
-                        " are unsure how to proceed. If there is nothing to do don't add a large"
-                        " preamble, just summarise everything so far in 2-3 lines and be done."
-                    )
-                )
-                self.session.append_message(continue_msg)
-
-            yield CompactionEndEvent(tokens_before=tokens_before)
-
         except Exception as e:
             yield CompactionEndEvent(
                 tokens_before=tokens_before, aborted=True, reason=format_error(e)
             )
+            return
+
+        try:
+            self.session.append_compaction(
+                confirm_first=True,
+                summary=summary,
+                kept_from_entry_id=plan.retention.kept_from_entry_id,
+                tokens_before=tokens_before,
+            )
+        except Exception as e:
+            yield CompactionEndEvent(
+                tokens_before=tokens_before, aborted=True, reason=format_error(e)
+            )
+            raise
+
+        try:
+            if kon_config.compaction.on_overflow == "continue":
+                self.session.append_message(
+                    UserMessage(content=CONTINUATION_MESSAGE_TEXT), confirm_first=True
+                )
+        except Exception as exc:
+            # The summary is already durable. Report it before the loop error.
+            yield CompactionEndEvent(tokens_before=tokens_before)
+            raise RuntimeError(
+                f"Compaction saved but continuation failed: {format_error(exc)}"
+            ) from exc
+        yield CompactionEndEvent(tokens_before=tokens_before)
