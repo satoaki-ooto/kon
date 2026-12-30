@@ -14,6 +14,7 @@ from kon.core.types import (
 from kon.session import (
     CompactionEntry,
     CustomMessageEntry,
+    LeafEntry,
     MessageEntry,
     ModelChangeEntry,
     Session,
@@ -962,6 +963,13 @@ def test_initial_write_without_header_raises(tmp_path, monkeypatch):
     assert session._flushed is False
     assert session._persisted_entries_count == 0
 
+    with pytest.raises(RuntimeError, match="Cannot persist session without a header"):
+        session.ensure_persisted()
+
+    assert not session.session_file.exists()
+    assert session._flushed is False
+    assert session._persisted_entries_count == 0
+
 
 @pytest.mark.parametrize("fail_at", ["write", "flush"])
 def test_failed_initial_write_keeps_session_unflushed(
@@ -983,6 +991,28 @@ def test_failed_initial_write_keeps_session_unflushed(
     assert session.session_file.exists()
     loaded = Session.load(session.session_file)
     assert len(loaded.entries) == 2
+
+
+@pytest.mark.parametrize("fail_at", ["write", "flush"])
+def test_failed_ensure_persisted_initial_write_keeps_session_unflushed(
+    tmp_path, monkeypatch, fail_at, user_message
+):
+    monkeypatch.setattr("kon.session.Session.get_sessions_dir", lambda cwd: tmp_path)
+    session = Session.create("/test/project")
+    session.append_message(user_message)
+    _fail_next_open(monkeypatch, "w", fail_at)
+
+    with pytest.raises(OSError):
+        session.ensure_persisted()
+
+    assert session.session_file is not None
+    assert session._flushed is False
+    assert session._persisted_entries_count == 0
+
+    session.ensure_persisted()
+    assert session.session_file.exists()
+    loaded = Session.load(session.session_file)
+    assert len(loaded.entries) == 1
 
 
 @pytest.mark.parametrize("fail_at", ["write", "flush"])
@@ -1048,9 +1078,58 @@ def test_failed_rollback_latches_append_blocked(v1_session_path, user_message, m
 
     corrupted = v1_session_path.read_bytes()
 
+    open_calls = []
+
+    def _forbidden_open(*args, **kwargs):
+        open_calls.append((args, kwargs))
+        raise AssertionError("session file must not be opened while append is blocked")
+
+    monkeypatch.setattr("kon.session.open", _forbidden_open, raising=False)
+
     with pytest.raises(RuntimeError, match="unknown state"):
         session.ensure_persisted()
     with pytest.raises(RuntimeError, match="unknown state"):
         session.append_message(UserMessage(content="again"))
 
+    assert open_calls == []
     assert v1_session_path.read_bytes() == corrupted
+
+
+def test_fresh_session_leaf_entry_triggers_delayed_write(tmp_path, monkeypatch, user_message):
+    monkeypatch.setattr("kon.session.Session.get_sessions_dir", lambda cwd: tmp_path)
+    session = Session.create("/test/project")
+    user_id = session.append_message(user_message)
+    session.append_model_change("openai", "gpt-4")
+    session.append_compaction(
+        summary="early compaction", first_kept_entry_id=user_id, tokens_before=100
+    )
+    assert session.session_file is not None
+    assert not session.session_file.exists()
+
+    session.move_to(user_id)
+
+    assert session.session_file.exists()
+    header = json.loads(session.session_file.read_bytes().splitlines()[0])
+    assert header["type"] == "header"
+
+    loaded = Session.load(session.session_file)
+    assert len(loaded.all_entries) == 4
+    assert isinstance(loaded.all_entries[0], MessageEntry)
+    assert isinstance(loaded.all_entries[1], ModelChangeEntry)
+    assert loaded.all_entries[1].model_id == "gpt-4"
+    assert isinstance(loaded.all_entries[2], CompactionEntry)
+    assert loaded.all_entries[2].first_kept_entry_id == user_id
+    assert isinstance(loaded.all_entries[3], LeafEntry)
+    assert loaded.all_entries[3].target_id == user_id
+    assert loaded.leaf_id == user_id
+
+
+def test_ensure_persisted_on_non_persistent_session_writes_nothing(tmp_path):
+    session = Session.create("/test/project", persist=False)
+    session.append_message(UserMessage(content="hello"))
+    session.append_message(AssistantMessage(content=[TextContent(text="hi")]))
+
+    session.ensure_persisted()
+
+    assert session.session_file is None
+    assert list(tmp_path.glob("*.jsonl")) == []
