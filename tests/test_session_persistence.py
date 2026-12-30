@@ -1,4 +1,5 @@
 import json
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -56,6 +57,7 @@ def test_round_trip_basic_messages(tmp_path, user_message, assistant_message, mo
 
     # Append messages
     msg1_id = session.append_message(user_message)
+    assert session.session_file is not None and not session.session_file.exists()
     msg2_id = session.append_message(assistant_message)
 
     assert msg1_id != msg2_id
@@ -687,3 +689,110 @@ def test_session_list_includes_parent_session_id(tmp_path, monkeypatch):
 
     assert by_id[parent_id].parent_session_id is None
     assert by_id[child.id].parent_session_id == parent_id
+
+
+@pytest.fixture
+def v1_path(tmp_path):
+    path = tmp_path / "old.jsonl"
+    path.write_bytes(
+        b'{"type":"header", "version":1, "id":"old","timestamp":"t","cwd":"/test"}\r\n'
+        b'{"type":"message", "id":"msg","parent_id":null,"timestamp":"t",'
+        b'"message":{"role":"user","content":"hello"}}\n'
+        b'{"type":"compaction", "id":"cmp","parent_id":"msg","timestamp":"t",'
+        b'"summary":"old","first_kept_entry_id":"msg","tokens_before":500,"extra":42}'
+    )
+    return path
+
+
+@pytest.mark.parametrize("handoff", [False, True])
+def test_resume_before_first_reply(v1_path, assistant_message, handoff):
+    original = v1_path.read_bytes()
+    session = Session.load(v1_path)
+    ids = ["msg", "cmp"]
+    if handoff:
+        ids.append(session.append_custom_message("handoff_forward_link", "target", display=False))
+        session.ensure_persisted()
+    else:
+        ids.append(session.append_message(UserMessage(content="more")))
+        ids.append(session.append_compaction("new", "msg", 600))
+        ids.append(session.append_message(assistant_message))
+
+    saved = v1_path.read_bytes()
+    assert saved.startswith(original + b"\n{")
+    session.ensure_persisted()
+    session.ensure_persisted()
+    assert v1_path.read_bytes() == saved
+    assert [e.id for e in Session.load(v1_path).entries] == ids
+
+
+@pytest.mark.parametrize("ending", [b"", b"\n"])
+def test_ordinary_resume_append(v1_path, ending, user_message):
+    original = (
+        v1_path.read_bytes()
+        + (
+            b'\n{"type":"message","id":"reply","parent_id":"cmp","timestamp":"t",'
+            b'"message":{"role":"assistant","content":[{"type":"text","text":"hi"}],'
+            b'"stop_reason":"stop"}}'
+        )
+        + ending
+    )
+    v1_path.write_bytes(original)
+    session = Session.load(v1_path)
+    new_id = session.append_message(user_message)
+    assert v1_path.read_bytes().startswith(original.rstrip(b"\n") + b"\n{")
+    session.ensure_persisted()
+    assert [e.id for e in Session.load(v1_path).entries] == ["msg", "cmp", "reply", new_id]
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_lost_destination_requires_restoration(v1_path, missing, user_message):
+    original = v1_path.read_bytes()
+    session = Session.load(v1_path)
+    if missing:
+        v1_path.unlink()
+    else:
+        v1_path.write_bytes(b"")
+    with pytest.raises(OSError):
+        session.ensure_persisted()
+    new_id = session.append_message(user_message)
+    with pytest.raises(OSError):
+        session.ensure_persisted()
+    assert not v1_path.exists() if missing else v1_path.read_bytes() == b""
+
+    v1_path.write_bytes(original)
+    session.ensure_persisted()
+    assert v1_path.read_bytes().startswith(original)
+    assert [e.id for e in Session.load(v1_path).entries] == ["msg", "cmp", new_id]
+
+
+@pytest.mark.parametrize("failure", ["write", "flush"])
+def test_failed_append_rolls_back_entire_batch(v1_path, failure, monkeypatch, user_message):
+    original = v1_path.read_bytes()
+    session = Session.load(v1_path)
+    first = session.append_message(user_message)
+    second = session.append_custom_message("note", "pending")
+
+    with open(v1_path, "r+b") as real, monkeypatch.context() as patch:
+        stream = MagicMock(wraps=real)
+        stream.__enter__.return_value = stream
+        stream.__exit__.side_effect = real.__exit__
+        patch.setattr("kon.session.open", lambda *args, **kwargs: stream, raising=False)
+
+        def partial_write(data):
+            if data == b"\n":
+                return real.write(data)
+            real.write(data[:5])
+            raise OSError("write failed")
+
+        if failure == "write":
+            stream.write.side_effect = partial_write
+        else:
+            stream.flush.side_effect = OSError("flush failed")
+        with pytest.raises(OSError, match=failure):
+            session.ensure_persisted()
+
+    assert v1_path.read_bytes() == original
+    session.ensure_persisted()
+    session.ensure_persisted()
+    assert v1_path.read_bytes().startswith(original + b"\n{")
+    assert [e.id for e in Session.load(v1_path).entries] == ["msg", "cmp", first, second]

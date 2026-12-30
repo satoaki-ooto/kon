@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import builtins
 import json
+import os
 import re
 import uuid
 from dataclasses import dataclass, field
@@ -223,7 +224,7 @@ class Session:
         self._initial_thinking_level = initial_thinking_level
 
         # Track disk persistence state
-        self._flushed = False
+        self._persisted_size = 0
         self._persisted_entries_count = 0
 
     @property
@@ -277,41 +278,51 @@ class Session:
         if not has_assistant:
             return
 
-        # If earlier entries were skipped (e.g., pre-assistant user/custom messages),
-        # rewrite to include the full sequence before appending incrementally again.
-        if self._persisted_entries_count < len(self._entries) - 1:
-            self._write_all()
-            self._flushed = True
-            self._persisted_entries_count = len(self._entries)
-            return
-
-        if not self._flushed:
-            self._write_all()
-            self._flushed = True
-            self._persisted_entries_count = len(self._entries)
-        else:
-            with open(self._session_file, "a", encoding="utf-8") as f:
-                f.write(entry.model_dump_json() + "\n")
-            self._persisted_entries_count += 1
-
-    def _write_all(self) -> None:
-        if not self._session_file:
-            return
-
-        self._session_file.parent.mkdir(parents=True, exist_ok=True)
-
-        with open(self._session_file, "w", encoding="utf-8") as f:
-            if self._header:
-                f.write(self._header.model_dump_json() + "\n")
-            for entry in self._entries:
-                f.write(entry.model_dump_json() + "\n")
+        self.ensure_persisted()
 
     def ensure_persisted(self) -> None:
-        if not self._persist or not self._session_file:
+        path = self._session_file
+        if not self._persist or not path:
             return
-        self._write_all()
-        self._flushed = True
-        self._persisted_entries_count = len(self._entries)
+
+        start = self._persisted_size
+        prefix = b""
+        if not start:
+            if not self._header:
+                raise ValueError("Cannot persist a session without a header")
+            prefix = (self._header.model_dump_json() + "\n").encode()
+            path.parent.mkdir(parents=True, exist_ok=True)
+        elif self._persisted_entries_count == len(self._entries):
+            if path.stat().st_size != start:
+                raise OSError(f"Session file size changed: {path}")
+            return
+
+        pending = self._entries[self._persisted_entries_count :]
+        writing = False
+        try:
+            with open(path, "r+b" if start else "a+b") as f:
+                if f.seek(0, os.SEEK_END) != start:
+                    raise OSError(f"Session file size changed: {path}")
+                if start:
+                    f.seek(-1, os.SEEK_END)
+                    if f.read(1) != b"\n":
+                        prefix = b"\n"
+
+                writing = True
+                if prefix:
+                    f.write(prefix)
+                for entry in pending:
+                    f.write((entry.model_dump_json() + "\n").encode())
+                f.flush()
+                end = f.tell()
+        except BaseException:
+            # Close may flush buffered bytes. Roll back only after it finishes.
+            if writing:
+                os.truncate(path, start)
+            raise
+
+        self._persisted_size = end
+        self._persisted_entries_count += len(pending)
 
     def append_message(self, message: Message) -> str:
         entry = MessageEntry(
@@ -697,7 +708,7 @@ class Session:
         session._leaf_id = None
         for entry in entries:
             session._leaf_id = entry.target_id if isinstance(entry, LeafEntry) else entry.id
-        session._flushed = True  # Already on disk
+        session._persisted_size = path.stat().st_size
         session._persisted_entries_count = len(entries)
 
         return session
