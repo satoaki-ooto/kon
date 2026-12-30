@@ -5,8 +5,15 @@ from types import SimpleNamespace
 import pytest
 from conftest import NonSelfClosingStream, non_self_closing_stream, scripted_stream
 
+from kon import config as kon_config
 from kon.config import Config
-from kon.core.compaction import generate_summary, is_overflow, summary_max_tokens
+from kon.core.compaction import (
+    SUMMARIZATION_PROMPT,
+    UPDATE_SUMMARIZATION_PROMPT,
+    generate_summary,
+    is_overflow,
+    summary_max_tokens,
+)
 from kon.core.types import (
     AssistantMessage,
     StopReason,
@@ -412,6 +419,113 @@ class TestCompactionFailurePreservesSession:
         assert session.entries == entries_before
         assert not any(isinstance(e, CompactionEntry) for e in session.entries)
 
+    @pytest.mark.asyncio
+    async def test_iterative_auto_compaction_aborted_without_mutating_session(self, monkeypatch):
+        session = Session.in_memory()
+        session.append_message(UserMessage(content="old question"))
+        session.append_message(
+            AssistantMessage(
+                content=[TextContent(text="old answer")],
+                usage=Usage(input_tokens=100, output_tokens=10),
+            )
+        )
+        session.append_compaction(
+            summary="Summary 1", first_kept_entry_id=session.leaf_id or "", tokens_before=110
+        )
+        session.append_message(UserMessage(content="new question"))
+        session.append_message(
+            AssistantMessage(
+                content=[TextContent(text="new answer")],
+                usage=Usage(input_tokens=3000, output_tokens=10),
+            )
+        )
+        entries_before = list(session.entries)
+
+        provider = MockProvider()
+        requests = []
+
+        async def record_then_fail(messages, **kwargs):
+            requests.append(messages)
+            return scripted_stream(TextPart(text="partial"), StreamError(error="provider blew up"))
+
+        monkeypatch.setattr(provider, "stream", record_then_fail)
+        agent = Agent(
+            provider=provider,
+            tools=[],
+            session=session,
+            system_prompt="system",
+            config=AgentConfig(context_window=2048),
+        )
+
+        events = [e async for e in agent._check_compaction(StopReason.STOP, "system", None)]
+
+        assert [e.type for e in events] == ["compaction_start", "compaction_end"]
+        end_event = events[-1]
+        assert end_event.type == "compaction_end"
+        assert end_event.aborted is True
+        assert end_event.reason
+        # The failed iterative attempt still selected the compacted view + update prompt.
+        assert requests[-1][-1] == UserMessage(content=UPDATE_SUMMARIZATION_PROMPT)
+        assert "old question" not in str(requests[-1])
+        assert session.entries == entries_before
+        compaction_entries = [e for e in session.entries if isinstance(e, CompactionEntry)]
+        assert len(compaction_entries) == 1
+        assert compaction_entries[0].summary == "Summary 1"
+        view = session.messages
+        assert view[0].content == "What did we do so far?"
+        summary_message = view[1]
+        assert isinstance(summary_message, AssistantMessage)
+        summary_part = summary_message.content[0]
+        assert isinstance(summary_part, TextContent)
+        assert summary_part.text == "Summary 1"
+        assert view[2].content == "new question"
+        last_message = view[3]
+        assert isinstance(last_message, AssistantMessage)
+        last_part = last_message.content[0]
+        assert isinstance(last_part, TextContent)
+        assert last_part.text == "new answer"
+
+    @pytest.mark.asyncio
+    async def test_iterative_manual_compaction_raises_and_preserves_session(self, monkeypatch):
+        session = Session.in_memory()
+        session.append_message(UserMessage(content="old question"))
+        session.append_message(
+            AssistantMessage(
+                content=[TextContent(text="old answer")],
+                usage=Usage(input_tokens=100, output_tokens=50),
+            )
+        )
+        session.append_compaction(
+            summary="Summary 1", first_kept_entry_id=session.leaf_id or "", tokens_before=150
+        )
+        session.append_message(UserMessage(content="new question"))
+        session.append_message(
+            AssistantMessage(
+                content=[TextContent(text="new answer")],
+                usage=Usage(input_tokens=100, output_tokens=50),
+            )
+        )
+        entries_before = list(session.entries)
+
+        provider = MockProvider()
+        requests = []
+
+        async def record_then_fail(messages, **kwargs):
+            requests.append(messages)
+            return scripted_stream(TextPart(text="partial"), StreamError(error="provider blew up"))
+
+        monkeypatch.setattr(provider, "stream", record_then_fail)
+        app = _TestCommandsApp(session=session, provider=provider, chat=None)
+
+        with pytest.raises(RuntimeError, match="provider blew up"):
+            await app._runtime.compact_now()
+
+        assert requests[-1][-1] == UserMessage(content=UPDATE_SUMMARIZATION_PROMPT)
+        assert session.entries == entries_before
+        compaction_entries = [e for e in session.entries if isinstance(e, CompactionEntry)]
+        assert len(compaction_entries) == 1
+        assert compaction_entries[0].summary == "Summary 1"
+
 
 # ---------------------------------------------------------------------------
 # session.messages compacted view tests
@@ -676,6 +790,101 @@ class _TestCommandsApp(CommandsMixin):
         self._provider = self._runtime.provider
         self._session = self._runtime.session
         self._agent = self._runtime.agent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["pause", "continue"])
+@pytest.mark.parametrize("first_automatic", [True, False])
+@pytest.mark.parametrize("alternate", [True, False])
+async def test_iterative_compaction_requests(
+    monkeypatch, fake_chat, mode, first_automatic, alternate
+):
+    monkeypatch.setattr(kon_config.compaction, "on_overflow", mode)
+    session = Session.in_memory()
+    provider = MockProvider()
+    requests = []
+
+    async def record(messages, **kwargs):
+        requests.append(messages)
+        return scripted_stream(
+            TextPart(text=f"summary {len(requests)}"), StreamDone(stop_reason=StopReason.STOP)
+        )
+
+    monkeypatch.setattr(provider, "stream", record)
+    app = _TestCommandsApp(session=session, provider=provider, chat=fake_chat)
+    agent = Agent(
+        provider=provider,
+        tools=[],
+        session=session,
+        system_prompt="test",
+        config=AgentConfig(context_window=2048),
+    )
+    history = []
+    expected = []
+    automatic = first_automatic
+    first_leaf = None
+    first_user = first_reply = None
+    for step in range(1, 4):
+        user = UserMessage(content=f"raw question {step}")
+        reply = AssistantMessage(
+            content=[TextContent(text=f"raw reply {step}")], usage=Usage(input_tokens=3000)
+        )
+        session.append_message(user)
+        session.append_message(reply)
+        history.extend([user, reply])
+        leaf = session.leaf_id
+        if step == 1:
+            first_leaf = leaf
+            first_user, first_reply = user, reply
+        if automatic:
+            events = [e async for e in agent._check_compaction(StopReason.STOP, "test", None)]
+            assert events[-1].type == "compaction_end" and not events[-1].aborted
+        else:
+            await app._do_compact()
+            assert fake_chat.errors == []
+
+        prompt = SUMMARIZATION_PROMPT if step == 1 else UPDATE_SUMMARIZATION_PROMPT
+        assert requests[-1] == [*expected, user, reply, UserMessage(content=prompt)]
+        request_repr = str(requests[-1])
+        for earlier in range(1, step):
+            assert f"raw question {earlier}" not in request_repr
+            assert f"raw reply {earlier}" not in request_repr
+        for superseded in range(1, step - 1):
+            assert f"summary {superseded}" not in request_repr
+        entry = next(e for e in reversed(session.active_entries) if isinstance(e, CompactionEntry))
+        assert entry.first_kept_entry_id == leaf
+        expected = [
+            UserMessage(content="What did we do so far?"),
+            AssistantMessage(
+                content=[TextContent(text=f"summary {step}")], stop_reason=StopReason.STOP
+            ),
+        ]
+        if automatic and mode == "continue":
+            continuation = session.messages[-1]
+            assert isinstance(continuation, UserMessage)
+            assert isinstance(continuation.content, str)
+            assert "Continue if you have next steps" in continuation.content
+            expected.append(continuation)
+            history.append(continuation)
+        assert session.messages == expected
+        assert session.all_messages == history
+        automatic = not automatic if alternate else first_automatic
+
+    # A sibling branch without compactions starts with the initial prompt again,
+    # even when a real user message repeats the synthetic summary question.
+    session.move_to(None)
+    question = UserMessage(content="What did we do so far?")
+    session.append_message(question)
+    await app._do_compact()
+    assert requests[-1] == [question, UserMessage(content=SUMMARIZATION_PROMPT)]
+
+    # Navigating back to an ancestor before the first compaction also uses the
+    # initial prompt with that branch's raw messages.
+    assert first_leaf is not None and first_user is not None and first_reply is not None
+    session.move_to(first_leaf)
+    await app._do_compact()
+    assert fake_chat.errors == []
+    assert requests[-1] == [first_user, first_reply, UserMessage(content=SUMMARIZATION_PROMPT)]
 
 
 class TestCompactionUsageBacktracking:

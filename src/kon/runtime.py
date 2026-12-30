@@ -8,7 +8,12 @@ from pathlib import Path
 
 from . import config as kon_config
 from .context import Context
-from .core.compaction import fit_output_tokens, generate_summary, summary_max_tokens
+from .core.compaction import (
+    fit_output_tokens,
+    generate_summary,
+    prepare_compaction_input,
+    summary_max_tokens,
+)
 from .core.handoff import generate_handoff_prompt
 from .core.types import AssistantMessage, TextContent, UserMessage
 from .llm import (
@@ -562,13 +567,15 @@ class ConversationRuntime:
             or self.agent.config.context_window
             or kon_config.agent.default_context_window
         )
+        compaction_input = prepare_compaction_input(self.session)
         summary = await generate_summary(
-            self.session.all_messages,
+            compaction_input.messages,
             self.provider,
             system_prompt=self.agent.system_prompt,
             max_tokens=summary_max_tokens(
                 context_window, tokens_before, self.provider.config.max_tokens
             ),
+            prompt=compaction_input.prompt,
         )
         self.session.append_compaction(
             summary=summary,
