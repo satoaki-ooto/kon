@@ -1,10 +1,25 @@
+import asyncio
+from collections.abc import AsyncIterator
 from types import SimpleNamespace
 from typing import Any, Literal, cast
 
 import pytest
+from conftest import ScriptedStream, scripted_stream
 
 from kon.core.handoff import HANDOFF_PROMPT_TEMPLATE, generate_handoff_prompt
-from kon.core.types import AssistantMessage, StopReason, TextContent, TextPart, UserMessage
+from kon.core.types import (
+    AssistantMessage,
+    StopReason,
+    StreamDone,
+    StreamError,
+    StreamPart,
+    TextContent,
+    TextPart,
+    ThinkPart,
+    ToolCallDelta,
+    ToolCallStart,
+    UserMessage,
+)
 from kon.llm.base import LLMStream
 from kon.llm.providers.mock import MockProvider
 from kon.loop import build_system_prompt
@@ -169,6 +184,7 @@ async def test_generate_handoff_prompt_uses_query_and_messages(monkeypatch):
 
         async def _iter():
             yield TextPart(text="Task: Continue")
+            yield StreamDone(stop_reason=StopReason.STOP)
 
         stream = LLMStream()
         stream.set_iterator(_iter())
@@ -187,6 +203,188 @@ async def test_generate_handoff_prompt_uses_query_and_messages(monkeypatch):
     assert captured["system_prompt"] == "sys"
     assert len(captured["messages"]) == 2
     assert captured["messages"][-1].content == HANDOFF_PROMPT_TEMPLATE.format(query="ship phase 2")
+
+
+class TestGenerateHandoffPromptStreamCompletion:
+    @pytest.mark.asyncio
+    async def test_stop_completion_strips_whitespace(self, provider_returning_stream):
+        stream = scripted_stream(
+            TextPart(text="\n  Task: Continue phase two\n\n"),
+            StreamDone(stop_reason=StopReason.STOP),
+        )
+        provider = provider_returning_stream(stream)
+
+        result = await generate_handoff_prompt(
+            [UserMessage(content="ctx")], provider, system_prompt="sys", query="ship it"
+        )
+
+        assert result == "Task: Continue phase two"
+        assert stream.aclose_count >= 1
+
+    @pytest.mark.asyncio
+    async def test_stop_completion_ignores_parts_after_done(self, provider_returning_stream):
+        stream = scripted_stream(
+            TextPart(text="done"), StreamDone(stop_reason=StopReason.STOP), TextPart(text="LATE")
+        )
+        provider = provider_returning_stream(stream)
+
+        result = await generate_handoff_prompt(
+            [UserMessage(content="ctx")], provider, system_prompt="sys", query="ship it"
+        )
+
+        assert result == "done"
+        assert stream.aclose_count >= 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "reason",
+        [
+            StopReason.LENGTH,
+            StopReason.ERROR,
+            StopReason.TOOL_USE,
+            StopReason.INTERRUPTED,
+            StopReason.STEER,
+        ],
+    )
+    async def test_non_stop_completion_rejected(
+        self, provider_returning_stream, reason: StopReason
+    ):
+        stream = scripted_stream(TextPart(text="partial prompt"), StreamDone(stop_reason=reason))
+        provider = provider_returning_stream(stream)
+
+        with pytest.raises(RuntimeError, match=reason.value):
+            await generate_handoff_prompt(
+                [UserMessage(content="ctx")], provider, system_prompt="sys", query="ship it"
+            )
+
+        assert stream.aclose_count >= 1
+
+    @pytest.mark.asyncio
+    async def test_tool_use_after_tool_parts_rejected(self, provider_returning_stream):
+        stream = scripted_stream(
+            TextPart(text="partial"),
+            ToolCallStart(id="call-1", name="read", index=0, arguments={}),
+            ToolCallDelta(index=0, arguments_delta='{"path": "f"}'),
+            StreamDone(stop_reason=StopReason.TOOL_USE),
+        )
+        provider = provider_returning_stream(stream)
+
+        with pytest.raises(RuntimeError, match="tool_use"):
+            await generate_handoff_prompt(
+                [UserMessage(content="ctx")], provider, system_prompt="sys", query="ship it"
+            )
+
+        assert stream.aclose_count >= 1
+
+    @pytest.mark.asyncio
+    async def test_missing_stream_done_rejected(self, provider_returning_stream):
+        stream = scripted_stream(TextPart(text="partial prompt"))
+        provider = provider_returning_stream(stream)
+
+        with pytest.raises(RuntimeError, match="stream ended without completion"):
+            await generate_handoff_prompt(
+                [UserMessage(content="ctx")], provider, system_prompt="sys", query="ship it"
+            )
+
+        assert stream.aclose_count >= 1
+
+    @pytest.mark.asyncio
+    async def test_stream_error_rejected(self, provider_returning_stream):
+        stream = scripted_stream(TextPart(text="partial"), StreamError(error="provider blew up"))
+        provider = provider_returning_stream(stream)
+
+        with pytest.raises(RuntimeError, match="provider blew up"):
+            await generate_handoff_prompt(
+                [UserMessage(content="ctx")], provider, system_prompt="sys", query="ship it"
+            )
+
+        assert stream.aclose_count >= 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "parts",
+        [
+            (),
+            (TextPart(text=""),),
+            (TextPart(text="  \n\t "),),
+            (ThinkPart(think="only thinking"),),
+        ],
+    )
+    async def test_blank_response_rejected(
+        self, provider_returning_stream, parts: tuple[StreamPart, ...]
+    ):
+        stream = scripted_stream(*parts, StreamDone(stop_reason=StopReason.STOP))
+        provider = provider_returning_stream(stream)
+
+        with pytest.raises(RuntimeError, match="empty response"):
+            await generate_handoff_prompt(
+                [UserMessage(content="ctx")], provider, system_prompt="sys", query="ship it"
+            )
+
+        assert stream.aclose_count >= 1
+
+    @pytest.mark.asyncio
+    async def test_cancellation_propagates_and_closes_stream(self, provider_returning_stream):
+        started = asyncio.Event()
+
+        async def _hang() -> AsyncIterator[StreamPart]:
+            yield TextPart(text="partial")
+            started.set()
+            await asyncio.sleep(3600)
+
+        stream = ScriptedStream()
+        stream.set_iterator(_hang())
+        provider = provider_returning_stream(stream)
+
+        task = asyncio.create_task(
+            generate_handoff_prompt(
+                [UserMessage(content="ctx")], provider, system_prompt="sys", query="ship it"
+            )
+        )
+        await asyncio.wait_for(started.wait(), timeout=5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert stream.aclose_count >= 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["default", "stream_error"])
+async def test_create_handoff_failure_preserves_source_session(monkeypatch, scenario):
+    session = Session.in_memory("/test/project", provider="mock", model_id="mock-model")
+    session.append_message(UserMessage(content="fix bug"))
+    session.append_message(
+        AssistantMessage(content=[TextContent(text="done")], stop_reason=StopReason.STOP)
+    )
+    entries_before = list(session.entries)
+
+    provider = MockProvider(scenario=scenario)
+    app = _TestCommandsApp(
+        session=session, provider=provider, chat=_FakeChat(), input_box=_FakeInput()
+    )
+    runtime = app._runtime
+
+    create_calls = 0
+    original_create = Session.create
+
+    def _spy_create(*args, **kwargs):
+        nonlocal create_calls
+        create_calls += 1
+        return original_create(*args, **kwargs)
+
+    monkeypatch.setattr(Session, "create", _spy_create)
+
+    with pytest.raises(RuntimeError, match="Handoff generation failed"):
+        await runtime.create_handoff("implement phase two")
+
+    assert runtime.session is session
+    assert session.entries == entries_before
+    assert create_calls == 0
+    assert not any(
+        isinstance(e, CustomMessageEntry) and e.custom_type == "handoff_forward_link"
+        for e in session.entries
+    )
 
 
 @pytest.mark.asyncio

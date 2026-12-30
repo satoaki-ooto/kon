@@ -1,6 +1,12 @@
+from collections.abc import AsyncIterator, Callable
+from typing import Any
+
 import pytest
 
 from kon import get_config, reset_config
+from kon.core.types import StreamPart
+from kon.llm.base import LLMStream
+from kon.llm.providers.mock import MockProvider
 
 
 def pytest_runtest_setup(item):
@@ -47,6 +53,48 @@ def isolate_user_config(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
 @pytest.fixture
 def fake_chat() -> FakeChat:
     return FakeChat()
+
+
+class ScriptedStream(LLMStream):
+    """LLMStream that counts aclose() calls for stream-lifecycle assertions."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.aclose_count = 0
+
+    async def aclose(self) -> None:
+        self.aclose_count += 1
+        await super().aclose()
+
+
+def scripted_stream(*parts: StreamPart) -> ScriptedStream:
+    """Return a ScriptedStream that yields ``parts`` in order, then ends."""
+
+    async def _iter() -> AsyncIterator[StreamPart]:
+        for part in parts:
+            yield part
+
+    stream = ScriptedStream()
+    stream.set_iterator(_iter())
+    return stream
+
+
+@pytest.fixture
+def provider_returning_stream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Callable[[LLMStream], MockProvider]:
+    """Factory returning a MockProvider whose stream() returns the given stream."""
+
+    def _make(stream: LLMStream) -> MockProvider:
+        provider = MockProvider()
+
+        async def _stream(*args: Any, **kwargs: Any) -> LLMStream:
+            return stream
+
+        monkeypatch.setattr(provider, "stream", _stream)
+        return provider
+
+    return _make
 
 
 def pytest_runtest_teardown(item, nextitem):
