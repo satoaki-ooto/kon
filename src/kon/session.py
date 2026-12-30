@@ -5,7 +5,7 @@ Sessions are stored as append-only JSONL files. Each line is a JSON entry
 with a type field. The first line is always the session header.
 
 Structure:
-    {"type": "header", "id": "...", "version": 1, "timestamp": "...",
+    {"type": "header", "id": "...", "version": 2, "timestamp": "...",
      "cwd": "...", "system_prompt": "...", "tools": ["read", "edit", ...]}
     {"type": "message", "id": "...", "parent_id": "...", "timestamp": "...", "message": {...}}
     {"type": "message", "id": "...", "parent_id": "...", "timestamp": "...", "message": {...}}
@@ -24,7 +24,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError, field_validator, model_validator
 
 from kon import get_config_dir
 
@@ -38,7 +38,7 @@ from .core.types import (
     UserMessage,
 )
 
-CURRENT_VERSION = 1
+CURRENT_VERSION = 2
 _SKILL_TRIGGER_HEADER_RE = re.compile(r"^\[([a-z0-9-]+)\]\s*$")
 
 
@@ -55,6 +55,13 @@ class SessionHeader(BaseModel):
     system_prompt: str | None = None
     tools: list[str] | None = None
     initial_thinking_level: str = "high"
+
+    @field_validator("version", mode="before")
+    @classmethod
+    def _validate_version(cls, value: Any) -> Any:
+        if type(value) is not int or value not in (1, 2):
+            raise ValueError(f"Unsupported session version: {value!r}")
+        return value
 
 
 class EntryBase(BaseModel):
@@ -83,9 +90,32 @@ class ModelChangeEntry(EntryBase):
 class CompactionEntry(EntryBase):
     type: Literal["compaction"] = "compaction"
     summary: str
-    first_kept_entry_id: str  # Retained for compaction metadata; messages use entry order.
+    kept_from_entry_id: str | None
     tokens_before: int
     details: dict[str, Any] | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _select_boundary_format(cls, data: Any) -> Any:
+        # The entry's own keys pick the format, not the header version: a
+        # resumed v1 file can append v2 entries. The legacy first_kept_entry_id
+        # was metadata only and never retained entries, so it decodes to
+        # keep-nothing (None).
+        if not isinstance(data, dict):
+            return data
+        if "kept_from_entry_id" in data:
+            value = data["kept_from_entry_id"]
+            if value is not None and not isinstance(value, str):
+                raise ValueError("kept_from_entry_id must be a string or null")
+            return {k: v for k, v in data.items() if k != "first_kept_entry_id"}
+        if "first_kept_entry_id" in data:
+            if not isinstance(data["first_kept_entry_id"], str):
+                raise ValueError("first_kept_entry_id must be a string")
+            return {
+                **{k: v for k, v in data.items() if k != "first_kept_entry_id"},
+                "kept_from_entry_id": None,
+            }
+        raise ValueError("CompactionEntry requires 'kept_from_entry_id' or 'first_kept_entry_id'")
 
 
 class CustomMessageEntry(EntryBase):
@@ -410,8 +440,8 @@ class Session:
     def append_compaction(
         self,
         summary: str,
-        first_kept_entry_id: str,
         tokens_before: int,
+        kept_from_entry_id: str | None = None,
         details: dict[str, Any] | None = None,
     ) -> str:
         entry = CompactionEntry(
@@ -419,7 +449,7 @@ class Session:
             parent_id=self._leaf_id,
             timestamp=_now_iso(),
             summary=summary,
-            first_kept_entry_id=first_kept_entry_id,
+            kept_from_entry_id=kept_from_entry_id,
             tokens_before=tokens_before,
             details=details,
         )
@@ -761,7 +791,10 @@ class Session:
                 entry_type = data.get("type")
 
                 if entry_type == "header":
-                    header = SessionHeader.model_validate(data)
+                    try:
+                        header = SessionHeader.model_validate(data)
+                    except ValidationError as exc:
+                        raise ValueError(f"Invalid session header in {path}: {exc}") from exc
                 elif entry_type == "message":
                     entries.append(MessageEntry.model_validate(data))
                 elif entry_type == "thinking_level_change":
