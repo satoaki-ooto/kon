@@ -1,14 +1,18 @@
 """
 Context compaction for long sessions.
 
-When token usage exceeds the usable context window, send the full conversation
-to the LLM with a summarization prompt, then store the summary as a
-CompactionEntry. The session.messages property filters to only show messages
-after the compaction point.
+When token usage exceeds the usable context window, send the current compacted
+conversation view to the LLM with a summarization prompt, then store the summary
+as a CompactionEntry. The session.messages property returns the latest summary
+and the messages after the compaction point, so repeated compactions summarize
+that compacted view iteratively instead of resending discarded raw history.
 
 Overflow formula:
     total_tokens >= context_window - min(buffer_tokens, max_output_tokens, context_window // 4)
 """
+
+from dataclasses import dataclass
+from typing import Protocol
 
 from ..core.types import Message, Usage, UserMessage
 from ..llm.base import BaseProvider
@@ -49,6 +53,64 @@ and what work is left?]
 edited, or created that pertain to the task at hand. If all the files
 in a directory are relevant, include the path to the directory.]
 ---"""
+
+
+UPDATE_SUMMARIZATION_PROMPT = """The conversation above begins with an earlier summary \
+pair — a synthetic user question and the assistant's previous summary — followed \
+by subsequent messages. Update and integrate the previous summary with the new \
+progress, discoveries, accomplished work, remaining steps, and relevant \
+files/directories, preserving still-relevant earlier context while removing \
+obsolete details.
+
+When constructing the updated summary, try to stick to this template:
+---
+## Goal
+
+[What goal(s) is the user trying to accomplish?]
+
+## Instructions
+
+- [What important instructions did the user give you that are relevant]
+- [If there is a plan or spec, include information about it
+  so next agent can continue using it]
+
+## Discoveries
+
+[What notable things were learned during this conversation that would
+be useful for the next agent to know when continuing the work]
+
+## Accomplished
+
+[What work has been completed, what work is still in progress,
+and what work is left?]
+
+## Relevant files / directories
+
+[Construct a structured list of relevant files that have been read,
+edited, or created that pertain to the task at hand. If all the files
+in a directory are relevant, include the path to the directory.]
+---"""
+
+
+@dataclass(frozen=True)
+class CompactionInput:
+    messages: list[Message]
+    prompt: str
+    is_update: bool
+
+
+class _CompactionSession(Protocol):
+    @property
+    def messages(self) -> list[Message]: ...
+
+    @property
+    def has_compaction(self) -> bool: ...
+
+
+def prepare_compaction_input(session: _CompactionSession) -> CompactionInput:
+    is_update = session.has_compaction
+    prompt = UPDATE_SUMMARIZATION_PROMPT if is_update else SUMMARIZATION_PROMPT
+    return CompactionInput(messages=session.messages, prompt=prompt, is_update=is_update)
 
 
 # Margin reserved on top of the estimated summary input to absorb the
@@ -117,9 +179,16 @@ async def generate_summary(
     provider: BaseProvider,
     system_prompt: str | None = None,
     max_tokens: int | None = None,
+    *,
+    prompt: str | None = None,
 ) -> str:
-    """Send the full conversation + summarization prompt to the LLM, return summary text."""
-    summary_messages: list[Message] = [*messages, UserMessage(content=SUMMARIZATION_PROMPT)]
+    """Send the given conversation view + summarization prompt to the LLM.
+
+    ``prompt`` selects the summarization instruction appended after ``messages``;
+    it defaults to ``SUMMARIZATION_PROMPT`` when not provided.
+    """
+    summary_prompt = prompt if prompt is not None else SUMMARIZATION_PROMPT
+    summary_messages: list[Message] = [*messages, UserMessage(content=summary_prompt)]
 
     stream = await provider.stream(
         summary_messages, system_prompt=system_prompt, tools=None, max_tokens=max_tokens

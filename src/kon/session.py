@@ -446,6 +446,11 @@ class Session:
         return self._by_id.get(entry_id)
 
     @property
+    def has_compaction(self) -> bool:
+        """Whether the active branch contains a prior compaction entry."""
+        return any(isinstance(entry, CompactionEntry) for entry in self.active_entries)
+
+    @property
     def messages(self) -> builtins.list[Message]:
         """Messages for LLM context. If compaction exists, returns compacted view."""
         last_compaction: CompactionEntry | None = None

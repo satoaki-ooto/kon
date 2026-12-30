@@ -1,8 +1,17 @@
 import pytest
+from conftest import scripted_stream
 
 from kon import config as kon_config
-from kon.core.compaction import fit_output_tokens
-from kon.core.types import AssistantMessage, StopReason, TextContent, Usage
+from kon.core.compaction import UPDATE_SUMMARIZATION_PROMPT, fit_output_tokens
+from kon.core.types import (
+    AssistantMessage,
+    StopReason,
+    StreamDone,
+    TextContent,
+    TextPart,
+    Usage,
+    UserMessage,
+)
 from kon.events import AgentEndEvent, CompactionEndEvent, TurnEndEvent
 from kon.llm.models import get_model
 from kon.runtime import ConversationRuntime
@@ -78,6 +87,23 @@ def test_fit_output_tokens_caps_when_buffer_is_small(make_runtime, monkeypatch):
     assert rt.provider.config.max_tokens == 2048
 
 
+def _seed_prior_compaction(agent):
+    leaf = agent.session.append_message(UserMessage(content="discarded"))
+    agent.session.append_compaction(
+        summary="previous", first_kept_entry_id=leaf, tokens_before=3000
+    )
+
+
+def _record_summary(requests, *, fail_first=False):
+    async def record(messages, **kwargs):
+        requests.append(messages)
+        if fail_first and len(requests) == 1:
+            raise RuntimeError("transient compaction error")
+        return scripted_stream(TextPart(text="updated"), StreamDone(stop_reason=StopReason.STOP))
+
+    return record
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("window", "input_tokens", "turns", "compactions"),
@@ -100,14 +126,20 @@ async def test_small_window_does_not_loop(
             turn=turn, assistant_message=message, tool_results=[], stop_reason=StopReason.STOP
         )
 
-    async def fake_summary(*args, **kwargs):
-        return "summary"
+    agent = _prepared(make_runtime(window))
+    _seed_prior_compaction(agent)
+    requests = []
 
     monkeypatch.setattr("kon.loop.run_single_turn", fake_turn)
-    monkeypatch.setattr("kon.loop.generate_summary", fake_summary)
+    monkeypatch.setattr(agent.provider, "stream", _record_summary(requests))
 
-    events = [e async for e in _prepared(make_runtime(window)).run("hi")]
+    events = [e async for e in agent.run("hi")]
 
+    assert len(requests) == compactions
+    if compactions:
+        # Iterative compaction: update prompt, discarded raw text excluded.
+        assert requests[0][-1] == UserMessage(content=UPDATE_SUMMARIZATION_PROMPT)
+        assert UserMessage(content="discarded") not in requests[0]
     assert sum(isinstance(e, CompactionEndEvent) for e in events) == compactions
     assert isinstance(events[-1], AgentEndEvent)
     assert events[-1].total_turns == turns
@@ -124,14 +156,18 @@ async def test_small_window_tool_use_does_not_compact_every_turn(make_runtime, m
             turn=turn, assistant_message=message, tool_results=[], stop_reason=reason
         )
 
-    async def fake_summary(*args, **kwargs):
-        return "summary"
+    agent = _prepared(make_runtime(2048))
+    _seed_prior_compaction(agent)
+    requests = []
 
     monkeypatch.setattr("kon.loop.run_single_turn", fake_turn)
-    monkeypatch.setattr("kon.loop.generate_summary", fake_summary)
+    monkeypatch.setattr(agent.provider, "stream", _record_summary(requests))
 
-    events = [e async for e in _prepared(make_runtime(2048)).run("hi")]
+    events = [e async for e in agent.run("hi")]
 
+    assert len(requests) == 1
+    assert requests[0][-1] == UserMessage(content=UPDATE_SUMMARIZATION_PROMPT)
+    assert UserMessage(content="discarded") not in requests[0]
     assert sum(isinstance(e, CompactionEndEvent) for e in events) == 1
     assert isinstance(events[-1], AgentEndEvent)
     assert events[-1].total_turns == 4
@@ -139,8 +175,6 @@ async def test_small_window_tool_use_does_not_compact_every_turn(make_runtime, m
 
 @pytest.mark.asyncio
 async def test_aborted_compaction_does_not_suppress_subsequent_retry(make_runtime, monkeypatch):
-    summary_calls = 0
-
     async def fake_turn(*, turn, **kwargs):
         message = AssistantMessage(
             content=[TextContent(text="step")], usage=Usage(input_tokens=3000, output_tokens=5)
@@ -150,19 +184,21 @@ async def test_aborted_compaction_does_not_suppress_subsequent_retry(make_runtim
             turn=turn, assistant_message=message, tool_results=[], stop_reason=reason
         )
 
-    async def flaky_summary(*args, **kwargs):
-        nonlocal summary_calls
-        summary_calls += 1
-        if summary_calls == 1:
-            raise RuntimeError("transient compaction error")
-        return "summary"
+    agent = _prepared(make_runtime(2048))
+    _seed_prior_compaction(agent)
+    requests = []
 
     monkeypatch.setattr("kon.loop.run_single_turn", fake_turn)
-    monkeypatch.setattr("kon.loop.generate_summary", flaky_summary)
+    monkeypatch.setattr(agent.provider, "stream", _record_summary(requests, fail_first=True))
 
-    events = [e async for e in _prepared(make_runtime(2048)).run("hi")]
+    events = [e async for e in agent.run("hi")]
 
     compactions = [e for e in events if isinstance(e, CompactionEndEvent)]
     assert len(compactions) == 2
     assert compactions[0].aborted is True
     assert compactions[1].aborted is False
+    # Both attempts used the iterative update prompt on the compacted view.
+    assert len(requests) == 2
+    for request in requests:
+        assert request[-1] == UserMessage(content=UPDATE_SUMMARIZATION_PROMPT)
+        assert UserMessage(content="discarded") not in request

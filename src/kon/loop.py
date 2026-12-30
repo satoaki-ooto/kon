@@ -18,7 +18,12 @@ from datetime import datetime
 from . import config as kon_config
 from .async_utils import sleep_or_cancel
 from .context import Context, formatted_agent_mds, formatted_git_context, formatted_skills
-from .core.compaction import generate_summary, is_overflow, summary_max_tokens
+from .core.compaction import (
+    generate_summary,
+    is_overflow,
+    prepare_compaction_input,
+    summary_max_tokens,
+)
 from .core.errors import format_error
 from .core.types import (
     AssistantMessage,
@@ -326,16 +331,18 @@ class Agent:
         yield CompactionStartEvent()
 
         try:
-            # Use all_messages (uncompacted) for summarization so LLM sees full history.
+            # Summarize the current compacted view so repeated compactions stay bounded.
             # Clamp the output budget so input + output can't exceed the context window
             # (a default-budget summary request can otherwise 400 by a single token).
+            compaction_input = prepare_compaction_input(self.session)
             summary = await generate_summary(
-                self.session.all_messages,
+                compaction_input.messages,
                 self.provider,
                 system_prompt,
                 max_tokens=summary_max_tokens(
                     context_window, tokens_before, self.provider.config.max_tokens
                 ),
+                prompt=compaction_input.prompt,
             )
 
             # Everything before is summarized, nothing "kept"
