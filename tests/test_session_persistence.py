@@ -1,4 +1,6 @@
 import json
+import os
+from pathlib import Path
 
 import pytest
 
@@ -14,6 +16,7 @@ from kon.core.types import (
 from kon.session import (
     CompactionEntry,
     CustomMessageEntry,
+    LeafEntry,
     MessageEntry,
     ModelChangeEntry,
     Session,
@@ -687,3 +690,641 @@ def test_session_list_includes_parent_session_id(tmp_path, monkeypatch):
 
     assert by_id[parent_id].parent_session_id is None
     assert by_id[child.id].parent_session_id == parent_id
+
+
+@pytest.fixture
+def v1_session_path(tmp_path):
+    path = tmp_path / "v1-session.jsonl"
+    path.write_bytes(
+        b'{"type":"header", "version":1, "id":"v1sess", "timestamp":"2024-01-01T00:00:00+00:00",'
+        b' "cwd":"/test/project", "system_prompt":"legacy  prompt", "tools":["read","write"],'
+        b' "initial_thinking_level":"low"}\n'
+        b'{"type":"message", "id":"msg-1", "parent_id":null,'
+        b' "timestamp":"2024-01-01T00:00:01+00:00",'
+        b' "message":{"role":"user","content":"hello   world"}}\n'
+        b'{"type":"compaction", "id":"cmp-1", "parent_id":"msg-1",'
+        b' "timestamp":"2024-01-01T00:00:02+00:00",'
+        b' "summary":"legacy summary", "first_kept_entry_id":"msg-1", "tokens_before":500,'
+        b' "extra_field":{"nested":true}}\n'
+    )
+    return path
+
+
+def _fail_next_open(monkeypatch, mode, fail_at, error=None):
+    """Fail the next ``kon.session.open`` in ``mode`` once at ``write`` or ``flush``.
+
+    ``error`` defaults to ``OSError``; pass another ``BaseException`` (e.g.
+    ``KeyboardInterrupt``) to simulate non-``OSError`` failures.
+    """
+    real_open = open
+    state = {"failed": False}
+    if error is None:
+        error = OSError(f"simulated {fail_at} failure")
+
+    class _Wrapper:
+        def __init__(self, f):
+            self._f = f
+
+        def __enter__(self):
+            self._f.__enter__()
+            return self
+
+        def __exit__(self, *exc):
+            return self._f.__exit__(*exc)
+
+        def write(self, data):
+            if not state["failed"] and fail_at == "write":
+                state["failed"] = True
+                self._f.write(data[:10])
+                raise error
+            return self._f.write(data)
+
+        def flush(self):
+            if not state["failed"] and fail_at == "flush":
+                state["failed"] = True
+                raise error
+            return self._f.flush()
+
+        def __getattr__(self, name):
+            return getattr(self._f, name)
+
+    def fake_open(file, open_mode="r", *args, **kwargs):
+        f = real_open(file, open_mode, *args, **kwargs)
+        if open_mode == mode and not state["failed"]:
+            return _Wrapper(f)
+        return f
+
+    monkeypatch.setattr("kon.session.open", fake_open, raising=False)
+    return state
+
+
+def _fail_next_open_call(monkeypatch, mode, error):
+    """Raise ``error`` once when ``kon.session.open`` is called in ``mode``."""
+    real_open = open
+    state = {"failed": False}
+
+    def fake_open(file, open_mode="r", *args, **kwargs):
+        if open_mode == mode and not state["failed"]:
+            state["failed"] = True
+            raise error
+        return real_open(file, open_mode, *args, **kwargs)
+
+    monkeypatch.setattr("kon.session.open", fake_open, raising=False)
+    return state
+
+
+def _fail_stat_after_next_write(monkeypatch, session_file):
+    """Make ``Path.stat()`` on ``session_file`` raise ``OSError`` after a write.
+
+    ``state["armed"]`` is set when a ``"w"``/``"a"`` handle for ``session_file``
+    flushes successfully, simulating a transient stat failure right after
+    write/flush. The caller clears it once the persist call returns; while
+    armed, every ``stat()`` on ``session_file`` raises. Persistence must track
+    ``_persisted_size`` from the written bytes without a post-write ``stat()``.
+    """
+    real_open = open
+    real_stat = Path.stat
+    state = {"armed": False}
+
+    class _Wrapper:
+        def __init__(self, f):
+            self._f = f
+
+        def __enter__(self):
+            self._f.__enter__()
+            return self
+
+        def __exit__(self, *exc):
+            return self._f.__exit__(*exc)
+
+        def flush(self):
+            result = self._f.flush()
+            state["armed"] = True
+            return result
+
+        def __getattr__(self, name):
+            return getattr(self._f, name)
+
+    def fake_open(file, open_mode="r", *args, **kwargs):
+        f = real_open(file, open_mode, *args, **kwargs)
+        if open_mode in ("w", "a") and Path(file) == session_file:
+            return _Wrapper(f)
+        return f
+
+    def fake_stat(self, *args, **kwargs):
+        if state["armed"] and self == session_file:
+            raise OSError("simulated transient stat failure")
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr("kon.session.open", fake_open, raising=False)
+    monkeypatch.setattr(Path, "stat", fake_stat)
+    return state
+
+
+def test_v1_fixture_append_preserves_exact_byte_prefix(v1_session_path, user_message):
+    original = v1_session_path.read_bytes()
+    session = Session.load(v1_session_path)
+
+    first_id = session.append_message(user_message)
+    second_id = session.append_custom_message("handoff_note", "details", display=False)
+    session.ensure_persisted()
+    session.ensure_persisted()
+
+    saved = v1_session_path.read_bytes()
+    assert saved.startswith(original)
+    assert len(saved.splitlines()) == 5
+
+    loaded = Session.load(v1_session_path)
+    assert [e.id for e in loaded.entries] == ["msg-1", "cmp-1", first_id, second_id]
+
+
+def test_resumed_session_ordinary_append_preserves_prefix(tmp_path, monkeypatch, user_message):
+    monkeypatch.setattr("kon.session.Session.get_sessions_dir", lambda cwd: tmp_path)
+    session = Session.create("/test/project")
+    session.append_message(user_message)
+    session.append_message(AssistantMessage(content=[TextContent(text="hi")]))
+    assert session.session_file is not None
+    # Inject non-canonical whitespace: a "w"-mode rewrite would canonicalize it
+    # away, so the byte-prefix check below proves appends never rewrite the file.
+    original = session.session_file.read_bytes().replace(b"\n", b" \n", 1)
+    session.session_file.write_bytes(original)
+    original_ids = [e.id for e in session.entries]
+
+    resumed = Session.load(session.session_file)
+    new_user = resumed.append_message(UserMessage(content="follow up"))
+    new_assistant = resumed.append_message(AssistantMessage(content=[TextContent(text="reply")]))
+    resumed.ensure_persisted()
+
+    saved = session.session_file.read_bytes()
+    assert saved.startswith(original)
+    loaded = Session.load(session.session_file)
+    assert [e.id for e in loaded.entries] == [*original_ids, new_user, new_assistant]
+
+
+def test_resumed_session_without_assistant_reply_appends_immediately(
+    v1_session_path, user_message, assistant_message
+):
+    session = Session.load(v1_session_path)
+    original = v1_session_path.read_bytes()
+
+    new_user = session.append_message(user_message)
+    assert new_user.encode() in v1_session_path.read_bytes()
+
+    assistant_id = session.append_message(assistant_message)
+
+    saved = v1_session_path.read_bytes()
+    assert saved.startswith(original)
+    loaded = Session.load(v1_session_path)
+    assert [e.id for e in loaded.entries] == ["msg-1", "cmp-1", new_user, assistant_id]
+
+
+def test_resumed_session_compaction_before_assistant_appends_immediately(v1_session_path):
+    session = Session.load(v1_session_path)
+    original = v1_session_path.read_bytes()
+
+    compaction_id = session.append_compaction(
+        summary="new compaction", first_kept_entry_id="msg-1", tokens_before=600
+    )
+    assert compaction_id.encode() in v1_session_path.read_bytes()
+
+    assistant_id = session.append_message(
+        AssistantMessage(content=[TextContent(text="after compaction")])
+    )
+
+    saved = v1_session_path.read_bytes()
+    assert saved.startswith(original)
+    loaded = Session.load(v1_session_path)
+    assert [e.id for e in loaded.entries] == ["msg-1", "cmp-1", compaction_id, assistant_id]
+
+
+def test_handoff_source_session_flush_appends_forward_link_once(v1_session_path):
+    original = v1_session_path.read_bytes()
+    session = Session.load(v1_session_path)
+
+    link_id = session.append_custom_message(
+        "handoff_forward_link",
+        "child-session",
+        display=False,
+        details={"target_session_id": "child-session", "query": "q"},
+    )
+    session.ensure_persisted()
+    saved = v1_session_path.read_bytes()
+    assert saved.startswith(original)
+
+    session.ensure_persisted()
+    session.ensure_persisted()
+    assert v1_session_path.read_bytes() == saved
+
+    loaded = Session.load(v1_session_path)
+    assert [e.id for e in loaded.entries] == ["msg-1", "cmp-1", link_id]
+    custom = [e for e in loaded.entries if isinstance(e, CustomMessageEntry)]
+    assert len(custom) == 1
+    assert custom[0].custom_type == "handoff_forward_link"
+
+
+def test_fresh_session_delayed_write_then_incremental_appends(tmp_path, monkeypatch, user_message):
+    monkeypatch.setattr("kon.session.Session.get_sessions_dir", lambda cwd: tmp_path)
+    session = Session.create("/test/project")
+    session.append_custom_message("note", "early", display=False)
+    session.append_message(user_message)
+    assert session.session_file is not None
+    assert not session.session_file.exists()
+
+    session.append_message(AssistantMessage(content=[TextContent(text="hi")]))
+    assert session.session_file.exists()
+    first_write = session.session_file.read_bytes()
+    assert json.loads(first_write.splitlines()[0])["type"] == "header"
+    # Inject non-canonical whitespace: a "w"-mode rewrite would canonicalize it
+    # away, so the byte-prefix check below proves appends never rewrite the file.
+    first_write = first_write.replace(b"\n", b" \n", 1)
+    session.session_file.write_bytes(first_write)
+    # The injection changed the file size; sync the confirmed persisted size.
+    session._persisted_size = len(first_write)
+
+    new_id = session.append_message(UserMessage(content="next"))
+    saved = session.session_file.read_bytes()
+    assert saved.startswith(first_write)
+    appended = saved[len(first_write) :]
+    assert appended.count(b"\n") == 1
+    assert json.loads(appended)["id"] == new_id
+    loaded = Session.load(session.session_file)
+    assert len(loaded.entries) == 4
+    assert loaded.entries[-1].id == new_id
+
+
+def test_append_inserts_newline_separator_when_trailing_newline_missing(tmp_path, user_message):
+    path = tmp_path / "no-trailing-newline.jsonl"
+    path.write_bytes(
+        b'{"type":"header","version":1,"id":"s1","timestamp":"2024-01-01T00:00:00+00:00",'
+        b'"cwd":"/test/project"}\n'
+        b'{"type":"message","id":"u1","parent_id":null,"timestamp":"2024-01-01T00:00:01+00:00",'
+        b'"message":{"role":"user","content":"hi"}}'
+    )
+    original = path.read_bytes()
+    session = Session.load(path)
+
+    new_id = session.append_message(user_message)
+
+    saved = path.read_bytes()
+    assert saved.startswith(original)
+    assert saved[len(original) :].startswith(b"\n{")
+    loaded = Session.load(path)
+    assert [e.id for e in loaded.entries] == ["u1", new_id]
+
+
+def test_missing_destination_fails_fast_without_creating_file(v1_session_path, user_message):
+    original = v1_session_path.read_bytes()
+    session = Session.load(v1_session_path)
+    persisted_size = session._persisted_size
+    v1_session_path.unlink()
+
+    with pytest.raises(OSError):
+        session.append_message(user_message)
+    assert not v1_session_path.exists()
+    assert session._persisted_entries_count == 2
+    assert session._persisted_size == persisted_size
+
+    with pytest.raises(OSError):
+        session.ensure_persisted()
+    assert not v1_session_path.exists()
+    assert session._persisted_entries_count == 2
+    assert session._persisted_size == persisted_size
+
+    pending_ids = [e.id for e in session.all_entries[session._persisted_entries_count :]]
+    v1_session_path.write_bytes(original)
+    session.ensure_persisted()
+    session.ensure_persisted()
+
+    saved = v1_session_path.read_bytes()
+    assert saved.startswith(original)
+    loaded = Session.load(v1_session_path)
+    assert [e.id for e in loaded.entries] == ["msg-1", "cmp-1", *pending_ids]
+
+
+def test_empty_destination_fails_fast_without_writing(v1_session_path, user_message):
+    original = v1_session_path.read_bytes()
+    session = Session.load(v1_session_path)
+    persisted_size = session._persisted_size
+    v1_session_path.write_bytes(b"")
+
+    with pytest.raises(OSError):
+        session.append_message(user_message)
+    assert v1_session_path.read_bytes() == b""
+    assert session._persisted_entries_count == 2
+    assert session._persisted_size == persisted_size
+
+    with pytest.raises(OSError):
+        session.ensure_persisted()
+    assert v1_session_path.read_bytes() == b""
+    assert session._persisted_entries_count == 2
+    assert session._persisted_size == persisted_size
+
+    pending_ids = [e.id for e in session.all_entries[session._persisted_entries_count :]]
+    v1_session_path.write_bytes(original)
+    session.ensure_persisted()
+
+    saved = v1_session_path.read_bytes()
+    assert saved.startswith(original)
+    loaded = Session.load(v1_session_path)
+    assert [e.id for e in loaded.entries] == ["msg-1", "cmp-1", *pending_ids]
+
+
+def test_initial_write_without_header_raises(tmp_path, monkeypatch):
+    monkeypatch.setattr("kon.session.Session.get_sessions_dir", lambda cwd: tmp_path)
+    session = Session.create("/test/project")
+    # Session.create always populates _header; clearing it directly is intentional
+    # private-state setup since no public construction path yields a headerless session.
+    session._header = None
+
+    with pytest.raises(RuntimeError, match="Cannot persist session without a header"):
+        session.append_message(AssistantMessage(content=[TextContent(text="hi")]))
+
+    assert session.session_file is not None
+    assert not session.session_file.exists()
+    assert session._flushed is False
+    assert session._persisted_entries_count == 0
+
+    with pytest.raises(RuntimeError, match="Cannot persist session without a header"):
+        session.ensure_persisted()
+
+    assert not session.session_file.exists()
+    assert session._flushed is False
+    assert session._persisted_entries_count == 0
+
+
+@pytest.mark.parametrize("fail_at", ["write", "flush"])
+def test_failed_initial_write_keeps_session_unflushed(
+    tmp_path, monkeypatch, fail_at, user_message
+):
+    monkeypatch.setattr("kon.session.Session.get_sessions_dir", lambda cwd: tmp_path)
+    session = Session.create("/test/project")
+    session.append_message(user_message)
+    _fail_next_open(monkeypatch, "w", fail_at)
+
+    with pytest.raises(OSError):
+        session.append_message(AssistantMessage(content=[TextContent(text="hi")]))
+
+    assert session.session_file is not None
+    assert session._flushed is False
+    assert session._persisted_entries_count == 0
+
+    session.ensure_persisted()
+    assert session.session_file.exists()
+    loaded = Session.load(session.session_file)
+    assert len(loaded.entries) == 2
+
+
+@pytest.mark.parametrize("fail_at", ["write", "flush"])
+def test_failed_ensure_persisted_initial_write_keeps_session_unflushed(
+    tmp_path, monkeypatch, fail_at, user_message
+):
+    monkeypatch.setattr("kon.session.Session.get_sessions_dir", lambda cwd: tmp_path)
+    session = Session.create("/test/project")
+    session.append_message(user_message)
+    _fail_next_open(monkeypatch, "w", fail_at)
+
+    with pytest.raises(OSError):
+        session.ensure_persisted()
+
+    assert session.session_file is not None
+    assert session._flushed is False
+    assert session._persisted_entries_count == 0
+
+    session.ensure_persisted()
+    assert session.session_file.exists()
+    loaded = Session.load(session.session_file)
+    assert len(loaded.entries) == 1
+
+
+@pytest.mark.parametrize("fail_at", ["write", "flush"])
+def test_failed_append_rolls_back_partial_write(
+    v1_session_path, user_message, monkeypatch, fail_at
+):
+    original = v1_session_path.read_bytes()
+    session = Session.load(v1_session_path)
+    _fail_next_open(monkeypatch, "a", fail_at)
+
+    with pytest.raises(OSError):
+        session.append_message(user_message)
+
+    assert v1_session_path.read_bytes() == original
+    assert session._persisted_entries_count == 2
+    pending_id = session.all_entries[-1].id
+
+    session.ensure_persisted()
+    session.ensure_persisted()
+
+    saved = v1_session_path.read_bytes()
+    assert saved.startswith(original)
+    loaded = Session.load(v1_session_path)
+    assert [e.id for e in loaded.entries] == ["msg-1", "cmp-1", pending_id]
+
+
+def test_failed_append_open_error_skips_rollback(v1_session_path, user_message, monkeypatch):
+    original = v1_session_path.read_bytes()
+    session = Session.load(v1_session_path)
+    truncate_calls = []
+    monkeypatch.setattr("os.truncate", lambda *args: truncate_calls.append(args))
+    _fail_next_open_call(monkeypatch, "a", PermissionError("simulated open failure"))
+
+    with pytest.raises(PermissionError, match="simulated open failure"):
+        session.append_message(user_message)
+
+    assert truncate_calls == []
+    assert session._append_blocked is False
+    assert session._persisted_entries_count == 2
+    assert v1_session_path.read_bytes() == original
+
+    pending_id = session.all_entries[-1].id
+    session.ensure_persisted()
+    session.ensure_persisted()
+
+    saved = v1_session_path.read_bytes()
+    assert saved.startswith(original)
+    loaded = Session.load(v1_session_path)
+    assert [e.id for e in loaded.entries] == ["msg-1", "cmp-1", pending_id]
+
+
+@pytest.mark.parametrize("fail_at", ["write", "flush"])
+def test_failed_append_base_exception_rolls_back(
+    v1_session_path, user_message, monkeypatch, fail_at
+):
+    original = v1_session_path.read_bytes()
+    session = Session.load(v1_session_path)
+    truncate_sizes = []
+    real_truncate = os.truncate
+
+    def _record_truncate(path, size):
+        truncate_sizes.append(size)
+        return real_truncate(path, size)
+
+    monkeypatch.setattr("os.truncate", _record_truncate)
+    _fail_next_open(monkeypatch, "a", fail_at, KeyboardInterrupt())
+
+    with pytest.raises(KeyboardInterrupt):
+        session.append_message(user_message)
+
+    assert truncate_sizes == [len(original)]
+    assert v1_session_path.read_bytes() == original
+    assert session._persisted_entries_count == 2
+    pending_id = session.all_entries[-1].id
+
+    session.ensure_persisted()
+    session.ensure_persisted()
+
+    saved = v1_session_path.read_bytes()
+    assert saved.startswith(original)
+    loaded = Session.load(v1_session_path)
+    assert [e.id for e in loaded.entries] == ["msg-1", "cmp-1", pending_id]
+
+
+def test_failed_rollback_latches_append_blocked(v1_session_path, user_message, monkeypatch):
+    session = Session.load(v1_session_path)
+    _fail_next_open(monkeypatch, "a", "write")
+
+    def _fail_truncate(*args, **kwargs):
+        raise OSError("simulated truncate failure")
+
+    monkeypatch.setattr("os.truncate", _fail_truncate)
+
+    with pytest.raises(RuntimeError, match="unknown state") as exc_info:
+        session.append_message(user_message)
+    assert isinstance(exc_info.value.__cause__, OSError)
+    assert str(exc_info.value.__cause__) == "simulated write failure"
+    assert session._append_blocked is True
+
+    corrupted = v1_session_path.read_bytes()
+
+    open_calls = []
+
+    def _forbidden_open(*args, **kwargs):
+        open_calls.append((args, kwargs))
+        raise AssertionError("session file must not be opened while append is blocked")
+
+    monkeypatch.setattr("kon.session.open", _forbidden_open, raising=False)
+
+    with pytest.raises(RuntimeError, match="unknown state"):
+        session.ensure_persisted()
+    with pytest.raises(RuntimeError, match="unknown state"):
+        session.append_message(UserMessage(content="again"))
+
+    assert open_calls == []
+    assert v1_session_path.read_bytes() == corrupted
+
+
+def test_persist_rejects_size_mismatch_after_external_restore(v1_session_path, user_message):
+    original = v1_session_path.read_bytes()
+    session = Session.load(v1_session_path)
+    session.append_message(user_message)
+    session.ensure_persisted()
+
+    v1_session_path.write_bytes(original)
+
+    with pytest.raises(OSError, match="size changed"):
+        session.ensure_persisted()
+    assert v1_session_path.read_bytes() == original
+
+    with pytest.raises(OSError, match="size changed"):
+        session.append_message(AssistantMessage(content=[TextContent(text="hi")]))
+    assert v1_session_path.read_bytes() == original
+
+    with pytest.raises(OSError, match="size changed"):
+        session.ensure_persisted()
+    assert v1_session_path.read_bytes() == original
+
+    loaded = Session.load(v1_session_path)
+    assert [e.id for e in loaded.entries] == ["msg-1", "cmp-1"]
+
+
+def test_fresh_session_leaf_entry_triggers_delayed_write(tmp_path, monkeypatch, user_message):
+    monkeypatch.setattr("kon.session.Session.get_sessions_dir", lambda cwd: tmp_path)
+    session = Session.create("/test/project")
+    user_id = session.append_message(user_message)
+    session.append_model_change("openai", "gpt-4")
+    session.append_compaction(
+        summary="early compaction", first_kept_entry_id=user_id, tokens_before=100
+    )
+    assert session.session_file is not None
+    assert not session.session_file.exists()
+
+    session.move_to(user_id)
+
+    assert session.session_file.exists()
+    header = json.loads(session.session_file.read_bytes().splitlines()[0])
+    assert header["type"] == "header"
+
+    loaded = Session.load(session.session_file)
+    assert len(loaded.all_entries) == 4
+    assert isinstance(loaded.all_entries[0], MessageEntry)
+    assert isinstance(loaded.all_entries[1], ModelChangeEntry)
+    assert loaded.all_entries[1].model_id == "gpt-4"
+    assert isinstance(loaded.all_entries[2], CompactionEntry)
+    assert loaded.all_entries[2].first_kept_entry_id == user_id
+    assert isinstance(loaded.all_entries[3], LeafEntry)
+    assert loaded.all_entries[3].target_id == user_id
+    assert loaded.leaf_id == user_id
+
+
+def test_ensure_persisted_on_non_persistent_session_writes_nothing(tmp_path):
+    session_file = tmp_path / "non_persistent.jsonl"
+    session = Session(
+        session_id="non-persistent", cwd="/test/project", session_file=session_file, persist=False
+    )
+    session.append_message(UserMessage(content="hello"))
+    session.append_message(AssistantMessage(content=[TextContent(text="hi")]))
+
+    assert session.session_file is session_file
+
+    session.ensure_persisted()
+
+    assert not session_file.exists()
+    assert list(tmp_path.glob("*.jsonl")) == []
+
+
+def test_persisted_size_tracks_written_bytes_without_post_write_stat(tmp_path, monkeypatch):
+    """_persisted_size comes from the written UTF-8 bytes, so a transient
+    stat() failure right after write/flush cannot break persistence or cause
+    duplicate/missing entries on reload."""
+    monkeypatch.setattr("kon.session.Session.get_sessions_dir", lambda cwd: tmp_path)
+    session = Session.create("/test/project")
+    session_file = session.session_file
+    assert session_file is not None
+    stat_state = _fail_stat_after_next_write(monkeypatch, session_file)
+
+    session.append_message(UserMessage(content="ユーザーの入力"))
+    # First assistant message triggers the delayed full write (_write_all).
+    session.append_message(AssistantMessage(content=[TextContent(text="返答です 😀")]))
+    stat_state["armed"] = False
+    assert session._persisted_size == session_file.stat().st_size
+
+    # Append path with a multi-byte UTF-8 payload.
+    session.append_message(UserMessage(content="追記のメッセージ 🚀"))
+    stat_state["armed"] = False
+    assert session._persisted_size == session_file.stat().st_size
+
+    session.append_message(AssistantMessage(content=[TextContent(text="完了")]))
+    stat_state["armed"] = False
+
+    # A correct _persisted_size lets the next persist validate the file size.
+    session.ensure_persisted()
+    loaded = Session.load(session_file)
+    assert [e.id for e in loaded.entries] == [e.id for e in session.entries]
+    assert len(loaded.messages) == 4
+
+
+def test_ensure_persisted_full_write_without_post_write_stat(tmp_path, monkeypatch):
+    monkeypatch.setattr("kon.session.Session.get_sessions_dir", lambda cwd: tmp_path)
+    session = Session.create("/test/project")
+    session_file = session.session_file
+    assert session_file is not None
+    session.append_custom_message("handoff_backlink", "リンク 🌸", display=False)
+    stat_state = _fail_stat_after_next_write(monkeypatch, session_file)
+
+    session.ensure_persisted()
+    stat_state["armed"] = False
+
+    assert session._persisted_size == session_file.stat().st_size
+    loaded = Session.load(session_file)
+    assert len(loaded.entries) == 1
+    assert isinstance(loaded.entries[0], CustomMessageEntry)
+    assert loaded.entries[0].content == "リンク 🌸"

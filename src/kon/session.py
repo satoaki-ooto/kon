@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import builtins
 import json
+import os
 import re
 import uuid
 from dataclasses import dataclass, field
@@ -225,6 +226,8 @@ class Session:
         # Track disk persistence state
         self._flushed = False
         self._persisted_entries_count = 0
+        self._append_blocked = False
+        self._persisted_size: int = 0
 
     @property
     def id(self) -> str:
@@ -268,48 +271,105 @@ class Session:
         self._persist_entry(entry)
 
     def _persist_entry(self, entry: SessionEntry) -> None:
-        if not self._persist or not self._session_file:
-            return
-
-        has_assistant = any(
-            isinstance(e, MessageEntry) and e.message.role == "assistant" for e in self._entries
-        ) or isinstance(entry, LeafEntry)
-        if not has_assistant:
-            return
-
-        # If earlier entries were skipped (e.g., pre-assistant user/custom messages),
-        # rewrite to include the full sequence before appending incrementally again.
-        if self._persisted_entries_count < len(self._entries) - 1:
-            self._write_all()
-            self._flushed = True
-            self._persisted_entries_count = len(self._entries)
+        path = self._session_file
+        if not self._persist or path is None:
             return
 
         if not self._flushed:
-            self._write_all()
+            has_assistant = any(
+                isinstance(e, MessageEntry) and e.message.role == "assistant"
+                for e in self._entries
+            ) or isinstance(entry, LeafEntry)
+            if not has_assistant:
+                return
+            self._persisted_size = self._write_all()
             self._flushed = True
             self._persisted_entries_count = len(self._entries)
-        else:
-            with open(self._session_file, "a", encoding="utf-8") as f:
-                f.write(entry.model_dump_json() + "\n")
-            self._persisted_entries_count += 1
-
-    def _write_all(self) -> None:
-        if not self._session_file:
             return
 
-        self._session_file.parent.mkdir(parents=True, exist_ok=True)
+        self._persist_existing()
 
-        with open(self._session_file, "w", encoding="utf-8") as f:
-            if self._header:
-                f.write(self._header.model_dump_json() + "\n")
-            for entry in self._entries:
-                f.write(entry.model_dump_json() + "\n")
+    def _persist_existing(self) -> None:
+        path = self._session_file
+        if not self._persist or path is None:
+            return
+
+        if self._append_blocked:
+            raise RuntimeError("Session file left in unknown state after failed append")
+
+        try:
+            pre_size = path.stat().st_size
+        except FileNotFoundError:
+            pre_size = 0
+
+        if pre_size == 0:
+            raise OSError(f"Session file missing or empty: {self._session_file}")
+
+        if pre_size != self._persisted_size:
+            raise OSError(
+                f"Session file size changed: expected {self._persisted_size}, got {pre_size}"
+            )
+
+        pending = self._entries[self._persisted_entries_count :]
+        if not pending:
+            return
+
+        with open(path, "rb") as f:
+            f.seek(-1, os.SEEK_END)
+            needs_newline = f.read(1) != b"\n"
+
+        payload = ("\n" if needs_newline else "") + "".join(
+            entry.model_dump_json() + "\n" for entry in pending
+        )
+
+        # Open before the rollback handler: a failed open() must not trigger
+        # os.truncate() or latch _append_blocked.
+        f = open(path, "a", encoding="utf-8", newline="\n")  # noqa: SIM115
+        try:
+            with f:
+                f.write(payload)
+                f.flush()
+        except BaseException as exc:
+            try:
+                os.truncate(path, pre_size)
+            except OSError:
+                self._append_blocked = True
+                raise RuntimeError(
+                    "Session file left in unknown state after failed append"
+                ) from exc
+            raise
+
+        self._persisted_entries_count = len(self._entries)
+        self._persisted_size = pre_size + len(payload.encode("utf-8"))
+
+    def _full_payload(self) -> str:
+        if self._header is None:
+            raise RuntimeError("Cannot persist session without a header")
+        return (
+            self._header.model_dump_json()
+            + "\n"
+            + "".join(entry.model_dump_json() + "\n" for entry in self._entries)
+        )
+
+    def _write_all(self) -> int:
+        path = self._session_file
+        if path is None:
+            return 0
+        payload = self._full_payload()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(payload)
+            f.flush()
+        return len(payload.encode("utf-8"))
 
     def ensure_persisted(self) -> None:
-        if not self._persist or not self._session_file:
+        path = self._session_file
+        if not self._persist or path is None:
             return
-        self._write_all()
+        if self._flushed:
+            self._persist_existing()
+            return
+        self._persisted_size = self._write_all()
         self._flushed = True
         self._persisted_entries_count = len(self._entries)
 
@@ -703,6 +763,7 @@ class Session:
             session._leaf_id = entry.target_id if isinstance(entry, LeafEntry) else entry.id
         session._flushed = True  # Already on disk
         session._persisted_entries_count = len(entries)
+        session._persisted_size = path.stat().st_size
 
         return session
 
