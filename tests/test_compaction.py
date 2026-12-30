@@ -1058,9 +1058,9 @@ async def test_summary_request_budget_uses_calibrated_input(
 ):
     session = Session.in_memory()
     if update:
-        leaf = session.append_message(UserMessage(content="discarded"))
+        session.append_message(UserMessage(content="discarded"))
         session.append_compaction(
-            summary="previous summary", first_kept_entry_id=leaf, tokens_before=50
+            summary="previous summary", kept_from_entry_id=None, tokens_before=50
         )
     session.append_message(UserMessage(content="question"))
     reply = AssistantMessage(content=[TextContent(text="reply")])
