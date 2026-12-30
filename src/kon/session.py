@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import builtins
 import json
+import logging
 import os
 import re
 import uuid
@@ -41,6 +42,9 @@ from .core.types import (
 
 CURRENT_VERSION = 2
 _SKILL_TRIGGER_HEADER_RE = re.compile(r"^\[([a-z0-9-]+)\]\s*$")
+_SUMMARY_PAIR_USER_PROMPT = "What did we do so far?"
+
+logger = logging.getLogger(__name__)
 
 
 def _now_iso() -> str:
@@ -292,6 +296,49 @@ def resolve_retention_boundary(active_entries: Sequence[SessionEntry]) -> Retent
         latest_compaction_index=latest_compaction_index,
         effective_start_index=effective_start,
         invalid_references=tuple(invalid_refs),
+    )
+
+
+@dataclass(frozen=True)
+class CompactedView:
+    summary_messages: tuple[Message, ...]
+    message_entries: tuple[MessageEntry, ...]
+    boundary: RetentionBoundary
+
+    @property
+    def latest_compaction(self) -> CompactionEntry | None:
+        return self.boundary.latest_compaction
+
+    @property
+    def messages(self) -> builtins.list[Message]:
+        return [*self.summary_messages, *(entry.message for entry in self.message_entries)]
+
+
+def build_compacted_view(active_entries: Sequence[SessionEntry]) -> CompactedView:
+    """Build the compacted LLM view for ordered active-branch entries.
+
+    Pure: derives everything from ``resolve_retention_boundary``. The latest
+    synthetic summary pair is exposed separately from the real retained and
+    newer ``MessageEntry`` items so callers can address entries by ID.
+    """
+    boundary = resolve_retention_boundary(active_entries)
+    latest = boundary.latest_compaction
+    if latest is None:
+        summary_messages: tuple[Message, ...] = ()
+    else:
+        summary_messages = (
+            UserMessage(content=_SUMMARY_PAIR_USER_PROMPT),
+            AssistantMessage(
+                content=[TextContent(text=latest.summary)], stop_reason=StopReason.STOP
+            ),
+        )
+    message_entries = tuple(
+        entry
+        for entry in active_entries[boundary.effective_start_index :]
+        if isinstance(entry, MessageEntry)
+    )
+    return CompactedView(
+        summary_messages=summary_messages, message_entries=message_entries, boundary=boundary
     )
 
 
@@ -672,38 +719,13 @@ class Session:
         return any(isinstance(entry, CompactionEntry) for entry in self.active_entries)
 
     @property
+    def compacted_view(self) -> CompactedView:
+        return build_compacted_view(self.active_entries)
+
+    @property
     def messages(self) -> builtins.list[Message]:
         """Messages for LLM context. If compaction exists, returns compacted view."""
-        last_compaction: CompactionEntry | None = None
-        for entry in reversed(self.active_entries):
-            if isinstance(entry, CompactionEntry):
-                last_compaction = entry
-                break
-
-        if last_compaction is None:
-            return [e.message for e in self.active_entries if isinstance(e, MessageEntry)]
-
-        # Build compacted message list:
-        # 1. Synthetic user message asking "what did we do so far?"
-        # 2. Assistant message with the compaction summary
-        # 3. All MessageEntry entries after the compaction entry
-        result: list[Message] = [
-            UserMessage(content="What did we do so far?"),
-            AssistantMessage(
-                content=[TextContent(text=last_compaction.summary)], stop_reason=StopReason.STOP
-            ),
-        ]
-
-        # Find the compaction entry's position and include messages after it
-        past_compaction = False
-        for entry in self.active_entries:
-            if isinstance(entry, CompactionEntry) and entry.id == last_compaction.id:
-                past_compaction = True
-                continue
-            if past_compaction and isinstance(entry, MessageEntry):
-                result.append(entry.message)
-
-        return result
+        return self.compacted_view.messages
 
     @property
     def all_messages(self) -> builtins.list[Message]:
@@ -929,6 +951,17 @@ class Session:
         session._flushed = True  # Already on disk
         session._persisted_entries_count = len(entries)
         session._persisted_size = path.stat().st_size
+
+        for ref in resolve_retention_boundary(session.active_entries).invalid_references:
+            logger.warning(
+                "Invalid compaction retention boundary in %s "
+                "(compaction %s, kept_from_entry_id=%r, reason=%s); "
+                "falling back to keep-nothing",
+                path,
+                ref.compaction_entry_id,
+                ref.kept_from_entry_id,
+                ref.reason,
+            )
 
         return session
 
