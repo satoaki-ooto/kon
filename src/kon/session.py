@@ -226,10 +226,8 @@ class Session:
         # Track disk persistence state
         self._flushed = False
         self._persisted_entries_count = 0
-        self._needs_full_write = False
         self._append_blocked = False
         self._persisted_size: int = 0
-        self._recovery_partial_size: int | None = None
 
     @property
     def id(self) -> str:
@@ -299,28 +297,13 @@ class Session:
         if self._append_blocked:
             raise RuntimeError("Session file left in unknown state after failed append")
 
-        if self._needs_full_write:
-            try:
-                current_size = path.stat().st_size
-            except FileNotFoundError:
-                current_size = 0
-            own_partial = (
-                self._recovery_partial_size is not None
-                and current_size == self._recovery_partial_size
-            )
-            if current_size != 0 and not own_partial:
-                raise OSError(f"Session file changed during recovery: {self._session_file}")
-            self._write_all_recovering()
-            return
-
         try:
             pre_size = path.stat().st_size
         except FileNotFoundError:
             pre_size = 0
 
         if pre_size == 0:
-            self._write_all_recovering()
-            return
+            raise OSError(f"Session file missing or empty: {self._session_file}")
 
         if pre_size != self._persisted_size:
             raise OSError(
@@ -378,33 +361,6 @@ class Session:
             f.write(payload)
             f.flush()
         return len(payload.encode("utf-8"))
-
-    def _write_all_recovering(self) -> None:
-        path = self._session_file
-        if path is None:
-            return
-        payload = self._full_payload()
-        path.parent.mkdir(parents=True, exist_ok=True)
-
-        # Open before tracking partial output: a failed open() writes nothing.
-        f = open(path, "w", encoding="utf-8", newline="\n")  # noqa: SIM115
-        try:
-            with f:
-                f.write(payload)
-                f.flush()
-        except BaseException:
-            self._needs_full_write = True
-            try:
-                self._recovery_partial_size = path.stat().st_size
-            except OSError:
-                self._recovery_partial_size = None
-            raise
-
-        self._needs_full_write = False
-        self._recovery_partial_size = None
-        self._flushed = True
-        self._persisted_entries_count = len(self._entries)
-        self._persisted_size = len(payload.encode("utf-8"))
 
     def ensure_persisted(self) -> None:
         path = self._session_file

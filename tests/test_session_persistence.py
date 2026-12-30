@@ -972,63 +972,61 @@ def test_append_inserts_newline_separator_when_trailing_newline_missing(tmp_path
     assert [e.id for e in loaded.entries] == ["u1", new_id]
 
 
-def test_missing_destination_recovers_via_full_write_on_append(v1_session_path, user_message):
+def test_missing_destination_fails_fast_without_creating_file(v1_session_path, user_message):
+    original = v1_session_path.read_bytes()
     session = Session.load(v1_session_path)
+    persisted_size = session._persisted_size
     v1_session_path.unlink()
 
-    new_id = session.append_message(user_message)
-
-    assert v1_session_path.exists()
-    loaded = Session.load(v1_session_path)
-    assert [e.id for e in loaded.entries] == ["msg-1", "cmp-1", new_id]
-    header = json.loads(v1_session_path.read_bytes().splitlines()[0])
-    assert header["type"] == "header"
-    assert header["id"] == "v1sess"
-
-
-def test_missing_destination_recovers_via_full_write_on_ensure_persisted(v1_session_path):
-    session = Session.load(v1_session_path)
-    v1_session_path.unlink()
-
-    session.ensure_persisted()
-    session.ensure_persisted()
-
-    loaded = Session.load(v1_session_path)
-    assert [e.id for e in loaded.entries] == ["msg-1", "cmp-1"]
-
-
-def test_empty_destination_recovers_via_full_write(v1_session_path, user_message):
-    session = Session.load(v1_session_path)
-    v1_session_path.write_bytes(b"")
-
-    new_id = session.append_message(user_message)
-
-    loaded = Session.load(v1_session_path)
-    assert [e.id for e in loaded.entries] == ["msg-1", "cmp-1", new_id]
-    header = json.loads(v1_session_path.read_bytes().splitlines()[0])
-    assert header["type"] == "header"
-
-
-def test_missing_header_blocks_recovery_without_headerless_log(v1_session_path, user_message):
-    session = Session.load(v1_session_path)
-    # No public API produces a headerless session; clearing _header directly is
-    # intentional private-state setup for this edge case.
-    session._header = None
-    v1_session_path.unlink()
-
-    with pytest.raises(RuntimeError, match="Cannot persist session without a header"):
-        session.ensure_persisted()
-    assert not v1_session_path.exists()
-
-    with pytest.raises(RuntimeError, match="Cannot persist session without a header"):
+    with pytest.raises(OSError):
         session.append_message(user_message)
     assert not v1_session_path.exists()
     assert session._persisted_entries_count == 2
+    assert session._persisted_size == persisted_size
 
+    with pytest.raises(OSError):
+        session.ensure_persisted()
+    assert not v1_session_path.exists()
+    assert session._persisted_entries_count == 2
+    assert session._persisted_size == persisted_size
+
+    pending_ids = [e.id for e in session.all_entries[session._persisted_entries_count :]]
+    v1_session_path.write_bytes(original)
+    session.ensure_persisted()
+    session.ensure_persisted()
+
+    saved = v1_session_path.read_bytes()
+    assert saved.startswith(original)
+    loaded = Session.load(v1_session_path)
+    assert [e.id for e in loaded.entries] == ["msg-1", "cmp-1", *pending_ids]
+
+
+def test_empty_destination_fails_fast_without_writing(v1_session_path, user_message):
+    original = v1_session_path.read_bytes()
+    session = Session.load(v1_session_path)
+    persisted_size = session._persisted_size
     v1_session_path.write_bytes(b"")
-    with pytest.raises(RuntimeError, match="Cannot persist session without a header"):
+
+    with pytest.raises(OSError):
+        session.append_message(user_message)
+    assert v1_session_path.read_bytes() == b""
+    assert session._persisted_entries_count == 2
+    assert session._persisted_size == persisted_size
+
+    with pytest.raises(OSError):
         session.ensure_persisted()
     assert v1_session_path.read_bytes() == b""
+    assert session._persisted_entries_count == 2
+    assert session._persisted_size == persisted_size
+
+    pending_ids = [e.id for e in session.all_entries[session._persisted_entries_count :]]
+    v1_session_path.write_bytes(original)
+    session.ensure_persisted()
+
+    saved = v1_session_path.read_bytes()
+    assert saved.startswith(original)
+    loaded = Session.load(v1_session_path)
+    assert [e.id for e in loaded.entries] == ["msg-1", "cmp-1", *pending_ids]
 
 
 def test_initial_write_without_header_raises(tmp_path, monkeypatch):
@@ -1096,29 +1094,6 @@ def test_failed_ensure_persisted_initial_write_keeps_session_unflushed(
     assert session.session_file.exists()
     loaded = Session.load(session.session_file)
     assert len(loaded.entries) == 1
-
-
-@pytest.mark.parametrize("fail_at", ["write", "flush"])
-def test_failed_recovery_write_retries_as_full_write(
-    v1_session_path, user_message, monkeypatch, fail_at
-):
-    session = Session.load(v1_session_path)
-    new_id = session.append_message(user_message)
-    v1_session_path.unlink()
-    _fail_next_open(monkeypatch, "w", fail_at)
-
-    with pytest.raises(OSError):
-        session.ensure_persisted()
-    assert session._needs_full_write is True
-
-    session.ensure_persisted()
-    assert session._needs_full_write is False
-
-    loaded = Session.load(v1_session_path)
-    assert [e.id for e in loaded.entries] == ["msg-1", "cmp-1", new_id]
-    header = json.loads(v1_session_path.read_bytes().splitlines()[0])
-    assert header["type"] == "header"
-    assert header["id"] == "v1sess"
 
 
 @pytest.mark.parametrize("fail_at", ["write", "flush"])
@@ -1261,54 +1236,6 @@ def test_persist_rejects_size_mismatch_after_external_restore(v1_session_path, u
     assert [e.id for e in loaded.entries] == ["msg-1", "cmp-1"]
 
 
-def test_failed_recovery_open_preserves_restored_bytes(v1_session_path, user_message, monkeypatch):
-    original = v1_session_path.read_bytes()
-    session = Session.load(v1_session_path)
-    v1_session_path.unlink()
-    _fail_next_open_call(monkeypatch, "w", PermissionError("simulated open failure"))
-
-    with pytest.raises(PermissionError):
-        session.ensure_persisted()
-    assert session._needs_full_write is False
-    assert session._recovery_partial_size is None
-
-    v1_session_path.write_bytes(original)
-    new_id = session.append_message(user_message)
-    session.ensure_persisted()
-
-    saved = v1_session_path.read_bytes()
-    assert saved.startswith(original)
-    loaded = Session.load(v1_session_path)
-    assert [e.id for e in loaded.entries] == ["msg-1", "cmp-1", new_id]
-
-
-def test_recovery_retry_refuses_unrelated_non_empty_file(
-    v1_session_path, user_message, monkeypatch
-):
-    original = v1_session_path.read_bytes()
-    session = Session.load(v1_session_path)
-    session.append_message(user_message)
-    v1_session_path.unlink()
-    _fail_next_open(monkeypatch, "w", "write")
-
-    with pytest.raises(OSError):
-        session.ensure_persisted()
-    assert session._needs_full_write is True
-    assert session._recovery_partial_size is not None
-
-    v1_session_path.write_bytes(original)
-    with pytest.raises(OSError, match="changed during recovery"):
-        session.append_message(UserMessage(content="blocked"))
-    assert v1_session_path.read_bytes() == original
-
-    with pytest.raises(OSError, match="changed during recovery"):
-        session.ensure_persisted()
-    assert v1_session_path.read_bytes() == original
-    assert session._needs_full_write is True
-    assert session._persisted_entries_count == 3
-    assert len(session.all_entries) == 4
-
-
 def test_fresh_session_leaf_entry_triggers_delayed_write(tmp_path, monkeypatch, user_message):
     monkeypatch.setattr("kon.session.Session.get_sessions_dir", lambda cwd: tmp_path)
     session = Session.create("/test/project")
@@ -1401,17 +1328,3 @@ def test_ensure_persisted_full_write_without_post_write_stat(tmp_path, monkeypat
     assert len(loaded.entries) == 1
     assert isinstance(loaded.entries[0], CustomMessageEntry)
     assert loaded.entries[0].content == "リンク 🌸"
-
-
-def test_recovery_full_write_without_post_write_stat(v1_session_path, monkeypatch):
-    session = Session.load(v1_session_path)
-    v1_session_path.unlink()
-    stat_state = _fail_stat_after_next_write(monkeypatch, v1_session_path)
-
-    new_id = session.append_message(UserMessage(content="復旧後の追記 🌱"))
-    stat_state["armed"] = False
-
-    assert session._persisted_size == v1_session_path.stat().st_size
-    session.ensure_persisted()
-    loaded = Session.load(v1_session_path)
-    assert [e.id for e in loaded.entries] == ["msg-1", "cmp-1", new_id]
