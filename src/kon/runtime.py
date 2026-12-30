@@ -563,7 +563,7 @@ class ConversationRuntime:
             or kon_config.agent.default_context_window
         )
         summary = await generate_summary(
-            self.session.all_messages,
+            self.session,
             self.provider,
             system_prompt=self.agent.system_prompt,
             max_tokens=summary_max_tokens(

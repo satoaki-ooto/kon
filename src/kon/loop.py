@@ -326,11 +326,10 @@ class Agent:
         yield CompactionStartEvent()
 
         try:
-            # Use all_messages (uncompacted) for summarization so LLM sees full history.
             # Clamp the output budget so input + output can't exceed the context window
             # (a default-budget summary request can otherwise 400 by a single token).
             summary = await generate_summary(
-                self.session.all_messages,
+                self.session,
                 self.provider,
                 system_prompt,
                 max_tokens=summary_max_tokens(

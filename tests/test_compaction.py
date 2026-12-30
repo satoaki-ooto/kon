@@ -5,8 +5,15 @@ from types import SimpleNamespace
 import pytest
 from conftest import NonSelfClosingStream, non_self_closing_stream, scripted_stream
 
+from kon import config as kon_config
 from kon.config import Config
-from kon.core.compaction import generate_summary, is_overflow, summary_max_tokens
+from kon.core.compaction import (
+    SUMMARIZATION_PROMPT,
+    UPDATE_SUMMARIZATION_PROMPT,
+    generate_summary,
+    is_overflow,
+    summary_max_tokens,
+)
 from kon.core.types import (
     AssistantMessage,
     StopReason,
@@ -28,6 +35,12 @@ from kon.loop import Agent, AgentConfig
 from kon.runtime import ConversationRuntime
 from kon.session import CompactionEntry, Session
 from kon.ui.commands import CommandsMixin
+
+
+def _session_with_message() -> Session:
+    session = Session.in_memory()
+    session.append_message(UserMessage(content="hi"))
+    return session
 
 
 class _RecordingProvider(MockProvider):
@@ -126,7 +139,7 @@ async def test_generate_summary_raises_on_stream_error():
     provider = MockProvider(scenario="stream_error")
 
     with pytest.raises(RuntimeError, match="Something went wrong"):
-        await generate_summary([UserMessage(content="Summarize this")], provider)
+        await generate_summary(_session_with_message(), provider)
 
 
 class TestSummaryMaxTokens:
@@ -166,7 +179,7 @@ class TestGenerateSummaryStreamCompletion:
         )
         provider = provider_returning_stream(stream)
 
-        result = await generate_summary([UserMessage(content="hi")], provider)
+        result = await generate_summary(_session_with_message(), provider)
 
         assert result == "Summary text"
         assert stream.aclose_count == 1
@@ -178,7 +191,7 @@ class TestGenerateSummaryStreamCompletion:
         )
         provider = provider_returning_stream(stream)
 
-        result = await generate_summary([UserMessage(content="hi")], provider)
+        result = await generate_summary(_session_with_message(), provider)
 
         assert result == "done"
         assert stream.aclose_count == 1
@@ -201,7 +214,7 @@ class TestGenerateSummaryStreamCompletion:
         provider = provider_returning_stream(stream)
 
         with pytest.raises(RuntimeError, match=reason.value):
-            await generate_summary([UserMessage(content="hi")], provider)
+            await generate_summary(_session_with_message(), provider)
 
         assert stream.aclose_count == 1
 
@@ -216,7 +229,7 @@ class TestGenerateSummaryStreamCompletion:
         provider = provider_returning_stream(stream)
 
         with pytest.raises(RuntimeError, match="tool_use"):
-            await generate_summary([UserMessage(content="hi")], provider)
+            await generate_summary(_session_with_message(), provider)
 
         assert stream.aclose_count == 1
 
@@ -226,7 +239,7 @@ class TestGenerateSummaryStreamCompletion:
         provider = provider_returning_stream(stream)
 
         with pytest.raises(RuntimeError, match="stream ended without completion"):
-            await generate_summary([UserMessage(content="hi")], provider)
+            await generate_summary(_session_with_message(), provider)
 
         assert stream.aclose_count == 1
 
@@ -236,7 +249,7 @@ class TestGenerateSummaryStreamCompletion:
         provider = provider_returning_stream(stream)
 
         with pytest.raises(RuntimeError, match="provider blew up"):
-            await generate_summary([UserMessage(content="hi")], provider)
+            await generate_summary(_session_with_message(), provider)
 
         assert stream.aclose_count == 1
 
@@ -257,7 +270,7 @@ class TestGenerateSummaryStreamCompletion:
         provider = provider_returning_stream(stream)
 
         with pytest.raises(RuntimeError, match="empty response"):
-            await generate_summary([UserMessage(content="hi")], provider)
+            await generate_summary(_session_with_message(), provider)
 
         assert stream.aclose_count == 1
 
@@ -274,7 +287,7 @@ class TestGenerateSummaryStreamCompletion:
         stream.set_iterator(_hang())
         provider = provider_returning_stream(stream)
 
-        task = asyncio.create_task(generate_summary([UserMessage(content="hi")], provider))
+        task = asyncio.create_task(generate_summary(_session_with_message(), provider))
         await asyncio.wait_for(started.wait(), timeout=5)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -312,7 +325,7 @@ class TestAcloseFailureMasking:
         provider = provider_returning_stream(stream)
 
         with pytest.raises(RuntimeError, match=match):
-            await generate_summary([UserMessage(content="hi")], provider)
+            await generate_summary(_session_with_message(), provider)
 
         assert stream.aclose_count == 1
 
@@ -330,7 +343,7 @@ class TestAcloseFailureMasking:
         stream.set_close_callback(_raise_close_error)
         provider = provider_returning_stream(stream)
 
-        task = asyncio.create_task(generate_summary([UserMessage(content="hi")], provider))
+        task = asyncio.create_task(generate_summary(_session_with_message(), provider))
         await asyncio.wait_for(started.wait(), timeout=5)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -347,7 +360,7 @@ class TestAcloseFailureMasking:
         provider = provider_returning_stream(stream)
 
         with pytest.raises(RuntimeError, match="aclose failed"):
-            await generate_summary([UserMessage(content="hi")], provider)
+            await generate_summary(_session_with_message(), provider)
 
         assert stream.aclose_count == 1
 
@@ -676,6 +689,76 @@ class _TestCommandsApp(CommandsMixin):
         self._provider = self._runtime.provider
         self._session = self._runtime.session
         self._agent = self._runtime.agent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["pause", "continue"])
+@pytest.mark.parametrize("automatic", [True, False])
+async def test_iterative_compaction_requests(monkeypatch, fake_chat, mode, automatic):
+    monkeypatch.setattr(kon_config.compaction, "on_overflow", mode)
+    session = Session.in_memory()
+    provider = MockProvider()
+    requests = []
+
+    async def record(messages, **kwargs):
+        requests.append(messages)
+        return scripted_stream(
+            TextPart(text=f"summary {len(requests)}"), StreamDone(stop_reason=StopReason.STOP)
+        )
+
+    monkeypatch.setattr(provider, "stream", record)
+    app = _TestCommandsApp(session=session, provider=provider, chat=fake_chat)
+    agent = Agent(
+        provider=provider,
+        tools=[],
+        session=session,
+        system_prompt="test",
+        config=AgentConfig(context_window=2048),
+    )
+    history = []
+    expected = []
+    for step in range(1, 4):
+        user = UserMessage(content=f"raw question {step}")
+        reply = AssistantMessage(
+            content=[TextContent(text=f"raw reply {step}")], usage=Usage(input_tokens=3000)
+        )
+        session.append_message(user)
+        session.append_message(reply)
+        history.extend([user, reply])
+        leaf = session.leaf_id
+        if automatic:
+            events = [e async for e in agent._check_compaction(StopReason.STOP, "test", None)]
+            assert events[-1].type == "compaction_end" and not events[-1].aborted
+        else:
+            await app._do_compact()
+            assert fake_chat.errors == []
+
+        prompt = SUMMARIZATION_PROMPT if step == 1 else UPDATE_SUMMARIZATION_PROMPT
+        assert requests[-1] == [*expected, user, reply, UserMessage(content=prompt)]
+        entry = next(e for e in reversed(session.active_entries) if isinstance(e, CompactionEntry))
+        assert entry.first_kept_entry_id == leaf
+        expected = [
+            UserMessage(content="What did we do so far?"),
+            AssistantMessage(
+                content=[TextContent(text=f"summary {step}")], stop_reason=StopReason.STOP
+            ),
+        ]
+        if automatic and mode == "continue":
+            continuation = session.messages[-1]
+            assert isinstance(continuation, UserMessage)
+            assert "Continue if you have next steps" in continuation.content
+            expected.append(continuation)
+            history.append(continuation)
+        assert session.messages == expected
+        assert session.all_messages == history
+        automatic = not automatic
+
+    # A sibling branch without compactions starts with the initial prompt again.
+    session.move_to(None)
+    question = UserMessage(content="What did we do so far?")
+    session.append_message(question)
+    await app._do_compact()
+    assert requests[-1] == [question, UserMessage(content=SUMMARIZATION_PROMPT)]
 
 
 class TestCompactionUsageBacktracking:

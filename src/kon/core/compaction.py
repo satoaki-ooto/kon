@@ -1,17 +1,18 @@
 """
 Context compaction for long sessions.
 
-When token usage exceeds the usable context window, send the full conversation
+When token usage exceeds the usable context window, send the current conversation view
 to the LLM with a summarization prompt, then store the summary as a
-CompactionEntry. The session.messages property filters to only show messages
-after the compaction point.
+CompactionEntry. The session.messages property returns the latest summary
+and messages after the compaction point.
 
 Overflow formula:
     total_tokens >= context_window - min(buffer_tokens, max_output_tokens, context_window // 4)
 """
 
-from ..core.types import Message, Usage, UserMessage
+from ..core.types import Usage, UserMessage
 from ..llm.base import BaseProvider
+from ..session import CompactionEntry, Session
 from .completion import collect_completed_text
 
 SUMMARIZATION_PROMPT = """Provide a detailed prompt for continuing our \
@@ -49,6 +50,13 @@ and what work is left?]
 edited, or created that pertain to the task at hand. If all the files
 in a directory are relevant, include the path to the directory.]
 ---"""
+
+
+UPDATE_SUMMARIZATION_PROMPT = """Update the previous summary in the first assistant \
+message with the conversation that follows it. Preserve relevant instructions, \
+decisions, and unfinished work. Correct outdated details and incorporate new \
+progress. Return one self-contained summary in the same format for the next \
+agent to continue the work."""
 
 
 # Margin reserved on top of the estimated summary input to absorb the
@@ -113,13 +121,14 @@ def _calculate_context_tokens(usage: Usage) -> int:
 
 
 async def generate_summary(
-    messages: list[Message],
+    session: Session,
     provider: BaseProvider,
     system_prompt: str | None = None,
     max_tokens: int | None = None,
 ) -> str:
-    """Send the full conversation + summarization prompt to the LLM, return summary text."""
-    summary_messages: list[Message] = [*messages, UserMessage(content=SUMMARIZATION_PROMPT)]
+    has_summary = any(isinstance(entry, CompactionEntry) for entry in session.active_entries)
+    prompt = UPDATE_SUMMARIZATION_PROMPT if has_summary else SUMMARIZATION_PROMPT
+    summary_messages = [*session.messages, UserMessage(content=prompt)]
 
     stream = await provider.stream(
         summary_messages, system_prompt=system_prompt, tools=None, max_tokens=max_tokens

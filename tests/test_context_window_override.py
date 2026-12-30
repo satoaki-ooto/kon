@@ -1,8 +1,17 @@
 import pytest
+from conftest import scripted_stream
 
 from kon import config as kon_config
-from kon.core.compaction import fit_output_tokens
-from kon.core.types import AssistantMessage, StopReason, TextContent, Usage
+from kon.core.compaction import UPDATE_SUMMARIZATION_PROMPT, fit_output_tokens
+from kon.core.types import (
+    AssistantMessage,
+    StopReason,
+    StreamDone,
+    TextContent,
+    TextPart,
+    Usage,
+    UserMessage,
+)
 from kon.events import AgentEndEvent, CompactionEndEvent, TurnEndEvent
 from kon.llm.models import get_model
 from kon.runtime import ConversationRuntime
@@ -100,14 +109,24 @@ async def test_small_window_does_not_loop(
             turn=turn, assistant_message=message, tool_results=[], stop_reason=StopReason.STOP
         )
 
-    async def fake_summary(*args, **kwargs):
-        return "summary"
+    agent = _prepared(make_runtime(window))
+    leaf = agent.session.append_message(UserMessage(content="discarded"))
+    agent.session.append_compaction("previous", first_kept_entry_id=leaf, tokens_before=3000)
+    requests = []
+
+    async def record(messages, **kwargs):
+        requests.append(messages)
+        return scripted_stream(TextPart(text="updated"), StreamDone(stop_reason=StopReason.STOP))
 
     monkeypatch.setattr("kon.loop.run_single_turn", fake_turn)
-    monkeypatch.setattr("kon.loop.generate_summary", fake_summary)
+    monkeypatch.setattr(agent.provider, "stream", record)
 
-    events = [e async for e in _prepared(make_runtime(window)).run("hi")]
+    events = [e async for e in agent.run("hi")]
 
+    assert len(requests) == compactions
+    if compactions:
+        assert requests[0][-1] == UserMessage(content=UPDATE_SUMMARIZATION_PROMPT)
+        assert UserMessage(content="discarded") not in requests[0]
     assert sum(isinstance(e, CompactionEndEvent) for e in events) == compactions
     assert isinstance(events[-1], AgentEndEvent)
     assert events[-1].total_turns == turns
