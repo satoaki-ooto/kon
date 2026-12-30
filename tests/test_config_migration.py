@@ -224,3 +224,107 @@ system_prompt = "legacy prompt"
 
     warnings = consume_config_warnings()
     assert any("Migrated config" in warning for warning in warnings)
+
+
+def test_current_version_config_inherits_keep_recent_tokens_default(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    config_dir = home / ".config" / "kon"
+    config_dir.mkdir(parents=True)
+    config_file = config_dir / "config.toml"
+    original_text = (
+        "[meta]\n"
+        f"config_version = {CURRENT_CONFIG_VERSION}\n\n"
+        "[compaction]\n"
+        'on_overflow = "pause"\n'
+        "buffer_tokens = 12345\n"
+    )
+    config_file.write_text(original_text, encoding="utf-8")
+
+    monkeypatch.setattr(Path, "home", lambda: home)
+
+    reset_config()
+    cfg = get_config()
+
+    assert cfg.compaction.keep_recent_tokens == 20_000
+    assert cfg.compaction.buffer_tokens == 12_345
+    assert cfg.compaction.on_overflow == "pause"
+    assert config_file.read_text(encoding="utf-8") == original_text
+    assert list(config_dir.glob("config.toml.bak.*")) == []
+
+    warnings = consume_config_warnings()
+    assert all("Migrated config" not in warning for warning in warnings)
+    assert all("Invalid config" not in warning for warning in warnings)
+
+
+def test_migrated_config_inherits_keep_recent_tokens_default(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    config_dir = home / ".config" / "kon"
+    config_dir.mkdir(parents=True)
+    config_file = config_dir / "config.toml"
+    config_file.write_text(
+        """
+[meta]
+config_version = 2
+
+[compaction]
+on_overflow = "pause"
+buffer_tokens = 12345
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(Path, "home", lambda: home)
+
+    reset_config()
+    cfg = get_config()
+
+    assert cfg.compaction.keep_recent_tokens == 20_000
+    assert cfg.compaction.buffer_tokens == 12_345
+    assert cfg.compaction.on_overflow == "pause"
+
+    updated = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    assert updated["meta"]["config_version"] == CURRENT_CONFIG_VERSION
+    assert updated["compaction"]["on_overflow"] == "pause"
+    assert updated["compaction"]["buffer_tokens"] == 12345
+    assert "keep_recent_tokens" not in updated["compaction"]
+    assert list(config_dir.glob("config.toml.bak.*"))
+
+    warnings = consume_config_warnings()
+    assert any("Migrated config" in warning for warning in warnings)
+
+
+def test_negative_keep_recent_tokens_falls_back_to_defaults(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    config_dir = home / ".config" / "kon"
+    config_dir.mkdir(parents=True)
+    config_file = config_dir / "config.toml"
+    config_file.write_text(
+        f"""
+[meta]
+config_version = {CURRENT_CONFIG_VERSION}
+
+[llm]
+default_model = "custom-model"
+
+[compaction]
+keep_recent_tokens = -1
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(Path, "home", lambda: home)
+
+    reset_config()
+    cfg = get_config()
+
+    assert cfg.compaction.keep_recent_tokens == 20_000
+    assert cfg.llm.default_model == "gpt-5.6-sol"
+
+    updated = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    assert updated["compaction"]["keep_recent_tokens"] == -1
+
+    warnings = consume_config_warnings()
+    assert any("Invalid config values" in warning for warning in warnings)
+    assert any("Falling back to built-in defaults" in warning for warning in warnings)

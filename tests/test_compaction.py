@@ -1,12 +1,15 @@
 import asyncio
+import tomllib
 from collections.abc import AsyncIterator
+from importlib import resources
 from types import SimpleNamespace
 
 import pytest
 from conftest import NonSelfClosingStream, non_self_closing_stream, scripted_stream
+from pydantic import ValidationError
 
 from kon import config as kon_config
-from kon.config import Config
+from kon.config import CompactionConfig, Config
 from kon.core.compaction import (
     SUMMARIZATION_PROMPT,
     UPDATE_SUMMARIZATION_PROMPT,
@@ -1147,13 +1150,55 @@ class TestCompactionConfig:
         cfg = Config({})
         assert cfg.compaction.on_overflow == "continue"
         assert cfg.compaction.buffer_tokens == 20_000
+        assert cfg.compaction.keep_recent_tokens == 20_000
         assert cfg.agent.default_context_window == 200_000
+
+    def test_compaction_config_default(self):
+        assert CompactionConfig().keep_recent_tokens == 20_000
 
     def test_config_override(self):
         cfg = Config({"compaction": {"on_overflow": "pause", "buffer_tokens": 10_000}})
         assert cfg.compaction.on_overflow == "pause"
         assert cfg.compaction.buffer_tokens == 10_000
+        assert cfg.compaction.keep_recent_tokens == 20_000
         assert cfg.agent.default_context_window == 200_000
+
+    @pytest.mark.parametrize("tokens", [0, 1, 10_000, 50_000])
+    def test_keep_recent_tokens_override(self, tokens):
+        assert CompactionConfig(keep_recent_tokens=tokens).keep_recent_tokens == tokens
+        cfg = Config({"compaction": {"keep_recent_tokens": tokens}})
+        assert cfg.compaction.keep_recent_tokens == tokens
+
+    @pytest.mark.parametrize("tokens", [-1, 1.5, True, "100"])
+    def test_invalid_keep_recent_tokens(self, tokens):
+        with pytest.raises(ValidationError, match=r"keep_recent_tokens"):
+            CompactionConfig(keep_recent_tokens=tokens)
+        with pytest.raises(ValidationError, match=r"compaction\.keep_recent_tokens"):
+            Config({"compaction": {"keep_recent_tokens": tokens}})
+
+    def test_packaged_default_config_documents_keep_recent_tokens(self):
+        config_toml = (
+            resources.files("kon.defaults").joinpath("config.toml").read_text(encoding="utf-8")
+        )
+        defaults = tomllib.loads(config_toml)
+        assert defaults["compaction"]["keep_recent_tokens"] == 20_000
+
+        lines = config_toml.splitlines()
+        key_index = next(
+            index for index, line in enumerate(lines) if line.startswith("keep_recent_tokens")
+        )
+        comment_lines = []
+        for line in reversed(lines[:key_index]):
+            stripped = line.strip()
+            if not stripped.startswith("#"):
+                break
+            comment_lines.append(stripped.removeprefix("#").strip())
+        doc_text = " ".join(reversed(comment_lines)).lower()
+        assert "target" in doc_text
+        assert "30%" in doc_text
+        assert "set to 0" in doc_text
+        assert "disable" in doc_text
+        assert "full" in doc_text
 
     def test_badge_colors_default(self):
         cfg = Config({})
