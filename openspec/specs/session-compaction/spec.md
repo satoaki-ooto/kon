@@ -59,7 +59,7 @@ Compaction SHALL emit `kept_from_entry_id=None` for a no-retention plan and SHAL
 - **THEN** the system confirms the compaction entry with the planned boundary without a synthetic continuation user message and stops the agent loop after compaction
 
 ### Requirement: Compaction failure leaves session unmodified across repeated compactions
-When planning, summary generation or completion validation fails during either an initial or iterative compaction, the system SHALL leave the session history and prior compaction state unchanged.
+When planning, summary generation or completion validation fails during either an initial or iterative compaction (after at most one permitted tool-free retry), the system SHALL leave the session history and prior compaction state unchanged.
 
 #### Scenario: Iterative automatic compaction failure aborts cleanly
 - **WHEN** a second or subsequent automatic compaction fails during summary generation
@@ -74,8 +74,8 @@ When planning, summary generation or completion validation fails during either a
 - **THEN** no summary request or append occurs, automatic compaction reports an aborted end with the reason and manual compaction raises the error
 
 #### Scenario: Rejection or cancellation after opening a stream
-- **WHEN** either path receives partial text with a non-STOP reason, blank STOP, a stream error or no terminal signal
-- **THEN** the stream closes, the previous view and log remain unchanged, automatic compaction reports aborted and manual compaction raises an error without another request
+- **WHEN** either path receives a non-retryable failure (a non-`STOP` reason other than `TOOL_USE`, a stream error, or no terminal signal), or a retryable outcome (`TOOL_USE`, tool events followed by `STOP`, or blank `STOP`) whose single permitted tool-free retry also fails
+- **THEN** every opened stream closes, the previous view and log remain unchanged, automatic compaction reports aborted and manual compaction raises an error without further requests
 - **WHEN** generation is cancelled
 - **THEN** cleanup runs and cancellation propagates without either append even if cleanup also fails
 
@@ -121,7 +121,7 @@ Both automatic and manual compaction SHALL clamp the summary request's `max_toke
 
 #### Scenario: Summary requests keep tools disabled while budgeting active tools
 - **WHEN** the active agent or runtime has tools configured and compaction runs
-- **THEN** the request input estimate accounts for the active tool definitions in calibration while the summary provider call still passes `tools=None`
+- **THEN** the request input estimate accounts for the active tool definitions in calibration and the first summary provider call passes those same tool definitions without a tool-choice override, disabling tools only for the single permitted tool-free retry
 
 ### Requirement: Reporting tokens_before remains separate from request input estimate
 Compaction SHALL keep `tokens_before` reported in `CompactionEntry`, `CompactionEndEvent`, and `CompactionResult` separate from the calibrated request `input_estimate` used to clamp `max_tokens`.
@@ -273,7 +273,7 @@ Both paths SHALL use one active view and one whole-turn plan from the configured
 
 #### Scenario: Recording provider distinguishes calibration from request size
 - **WHEN** each path runs initial and update cases with a calibration ratio above one, active tools, and a fitting recent turn whose inclusion would change the clamp
-- **THEN** the recorded request contains exactly the pre-cut messages and matching instruction with tools disabled
+- **THEN** the recorded request contains exactly the pre-cut messages and matching instruction with the active tool definitions on the first attempt
 - **AND** the cap uses the full-view calibration applied to prefix and overhead once plus the exact instruction estimate, fitted output reserve and separate 256-token margin
 - **AND** the reported tokens before compaction remain the current interval usage total
 
