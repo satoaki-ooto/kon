@@ -115,8 +115,10 @@ class Agent:
         self.config = config or AgentConfig()
         self._cwd = cwd or os.getcwd()
         self._context = context or Context.load(self._cwd)
-        self._system_prompt = system_prompt or build_system_prompt(
-            self._cwd, self._context, tools=tools
+        self._system_prompt = (
+            system_prompt
+            if system_prompt is not None
+            else build_system_prompt(self._cwd, self._context, tools=tools)
         )
         self._run_usage = Usage()
 
@@ -127,6 +129,11 @@ class Agent:
     @property
     def system_prompt(self) -> str:
         return self._system_prompt
+
+    def reset_session(self, session: Session, context: Context, system_prompt: str) -> None:
+        self.session = session
+        self._context = context
+        self._system_prompt = system_prompt
 
     def reload_context(self) -> None:
         self._context = Context.load(self._cwd)

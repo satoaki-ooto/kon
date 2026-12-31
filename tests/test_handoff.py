@@ -1,7 +1,6 @@
 import asyncio
 from collections.abc import AsyncIterator
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, Literal, cast
 
 import pytest
@@ -25,7 +24,7 @@ from kon.core.types import (
 )
 from kon.llm.base import LLMStream
 from kon.llm.providers.mock import MockProvider
-from kon.loop import build_system_prompt
+from kon.loop import Agent, build_system_prompt
 from kon.runtime import ConversationRuntime
 from kon.session import CustomMessageEntry, Session
 from kon.tools import ReadTool, get_tool_definitions
@@ -99,12 +98,8 @@ class _TestCommandsApp(CommandsMixin):
         self._api_key = None
         self._provider = provider
         self._session = session
-        self._agent = SimpleNamespace(
-            tools=[],
-            system_prompt="system",
-            session=session,
-            context=SimpleNamespace(agents_files=[], skills=[]),
-            reload_context=lambda: None,
+        self._agent = Agent(
+            provider=provider, session=session, tools=[], cwd=self._cwd, system_prompt="system"
         )
         self._is_running = False
         self._tools = []
@@ -119,7 +114,7 @@ class _TestCommandsApp(CommandsMixin):
         )
         self._runtime.provider = self._provider
         self._runtime.session = self._session
-        self._runtime.agent = self._agent  # ty: ignore[invalid-assignment]
+        self._runtime.agent = self._agent
         self._chat = chat
         self._input_box = input_box
         self._info_bar = info_bar or _FakeInfoBar()

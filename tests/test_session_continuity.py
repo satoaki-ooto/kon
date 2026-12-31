@@ -678,3 +678,54 @@ async def test_session_continuity_across_compaction_resume_and_handoff(
         c for c in chat.mock_calls[mark:] if c[0] == "add_info_message" and c.kwargs.get("error")
     ]
     assert errors == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["new", "clear", "handoff"])
+async def test_reset_builds_once_and_resume_restores_saved_prompt(command, tmp_path, monkeypatch):
+    monkeypatch.setenv("KON_CONFIG_DIR", str(tmp_path / "cfg"))
+    rules = tmp_path / "AGENTS.md"
+    rules.write_text("original rules")
+    provider = _RecordingProvider([_reply("next goal")])
+    runtime = ConversationRuntime(
+        cwd=str(tmp_path),
+        model="mock-model",
+        model_provider="mock",
+        api_key=None,
+        base_url=None,
+        thinking_level="low",
+        tools=[ReadTool()],
+    )
+    runtime.provider = provider
+    source = runtime.new_session()
+    source.append_message_persisted(UserMessage(content="question"))
+    chat = Mock()
+    chat.remove_all_children = AsyncMock()
+    app = _ContinuityApp(runtime, chat, Mock(), Mock(), Mock())
+    rules.write_text("updated rules")
+    git_snapshot = Mock(side_effect=["changed git status"])
+    monkeypatch.setattr(kon_config.llm.system_prompt, "git_context", True)
+    monkeypatch.setattr("kon.loop.formatted_git_context", git_snapshot)
+    if command == "clear":
+        app._clear_conversation()
+    else:
+        if command == "new":
+            app._new_conversation()
+        else:
+            app._handle_handoff_command("continue")
+        assert app.worker is not None
+        await app.worker
+    target = runtime.session
+    assert target is not None and target is not source
+    assert runtime.agent is not None and runtime.agent.session is target
+    assert runtime.agent.context is runtime.context
+    target.ensure_persisted()
+    assert target.session_file
+    saved = json.loads(target.session_file.read_bytes().splitlines()[0])["system_prompt"]
+    assert "updated rules" in saved and "changed git status" in saved
+    assert runtime.agent.system_prompt == target.system_prompt == saved
+    rules.write_text("unrelated later change")
+    await app._load_session(target.session_file)
+    assert runtime.session is not target
+    assert runtime.agent.system_prompt == saved
+    git_snapshot.assert_called_once_with(str(tmp_path))

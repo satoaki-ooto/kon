@@ -147,9 +147,9 @@ class ConversationRuntime:
     def resolve_system_prompt(
         self, session: Session | None = None, context: Context | None = None
     ) -> str:
-        return (session.system_prompt if session else None) or build_system_prompt(
-            self.cwd, context=context, tools=self.tools
-        )
+        if session is not None and session.system_prompt is not None:
+            return session.system_prompt
+        return build_system_prompt(self.cwd, context=context, tools=self.tools)
 
     def _resolve_provider(self, model: str, provider: str | None) -> str | None:
         model_info = _catalog_model(model, provider)
@@ -336,7 +336,7 @@ class ConversationRuntime:
             or (target_model is not None and current.config.model != target_model)
         )
 
-    def create_session(self) -> Session:
+    def create_session(self, *, context: Context | None = None) -> Session:
         selected_model = _catalog_model(self.model, self.model_provider)
         model_provider = self._resolve_provider(self.model, self.model_provider) or (
             self.provider.name if self.provider else "openai"
@@ -352,23 +352,29 @@ class ConversationRuntime:
             provider=model_provider,
             model_id=self.model,
             thinking_level=self.thinking_level,
-            system_prompt=self.resolve_system_prompt(),
+            system_prompt=self.resolve_system_prompt(context=context),
             tools=[t.name for t in self.tools],
         )
         session.append_model_change(model_provider, self.model, model_base_url)
         return session
 
-    def new_session(self, *, reload_context: bool = False) -> Session:
-        session = self.create_session()
+    def _activate_new_session(self, session: Session, context: Context) -> None:
+        self.context = context
         self.session = session
-        self.model_provider = session.model[0] if session.model else self.model_provider
         self._sync_provider_session_id()
         if self.agent is not None:
-            self.agent.session = session
-            if reload_context:
-                self.agent.reload_context()
+            self.agent.reset_session(
+                session, context, self.resolve_system_prompt(session, context)
+            )
         elif self.provider is not None:
-            self.agent = self._new_agent(self.provider, session)
+            self.agent = self._new_agent(self.provider, session, context)
+
+    def new_session(self, *, reload_context: bool = True) -> Session:
+        # Keep the legacy keyword for callers. Every reset now refreshes context.
+        context = Context.load(self.cwd)
+        session = self.create_session(context=context)
+        self.model_provider = session.model[0] if session.model else self.model_provider
+        self._activate_new_session(session, context)
         return session
 
     def switch_model(self, model: Model) -> None:
@@ -480,8 +486,12 @@ class ConversationRuntime:
         if self.provider:
             self.provider.set_thinking_level(thinking_level)
             self.agent = self._new_agent(self.provider, session)
+            self.context = self.agent.context
         elif self.agent is not None:
-            self.agent.session = session
+            self.context = Context.load(self.cwd)
+            self.agent.reset_session(
+                session, self.context, self.resolve_system_prompt(session, self.context)
+            )
 
         return session
 
@@ -634,7 +644,8 @@ class ConversationRuntime:
         )
 
         source_session_id = source_session.id
-        new_session = self.create_session()
+        context = Context.load(self.cwd)
+        new_session = self.create_session(context=context)
         new_session.append_custom_message(
             "handoff_backlink",
             f"Handoff from {source_session_id[:8]}",
@@ -650,9 +661,6 @@ class ConversationRuntime:
             details={"target_session_id": new_session.id, "query": query},
         )
 
-        self.session = new_session
-        self._sync_provider_session_id()
-        if self.agent is not None:
-            self.agent.session = new_session
+        self._activate_new_session(new_session, context)
 
         return HandoffResult(prompt=prompt, source_session=source_session, new_session=new_session)
