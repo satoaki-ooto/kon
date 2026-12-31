@@ -651,22 +651,38 @@ class TestRetiredProviderSkipsRetry:
 class _FakeResponseStream:
     """Async-iterable fake for ``client.responses.create`` results."""
 
-    def __init__(self, events: list[Any], log: list[tuple[str, Any]], label: str) -> None:
+    def __init__(
+        self,
+        events: list[Any],
+        log: list[tuple[str, Any]],
+        label: str,
+        *,
+        gate: asyncio.Event | None = None,
+        close_error: Exception | None = None,
+    ) -> None:
         self._events = list(events)
         self._log = log
         self._label = label
+        self._gate = gate
+        self.close_error = close_error
         self.close_calls = 0
+        self.started = asyncio.Event()
 
     def __aiter__(self) -> AsyncIterator[Any]:
         return self._iterate()
 
     async def _iterate(self) -> AsyncIterator[Any]:
+        self.started.set()
+        if self._gate is not None:
+            await self._gate.wait()
         for event in self._events:
             yield event
 
     async def close(self) -> None:
         self.close_calls += 1
         self._log.append(("close", self._label))
+        if self.close_error is not None:
+            raise self.close_error
 
 
 class _FakeResponsesEndpoint:
@@ -750,3 +766,59 @@ class TestResponsesProviderClosesSdkStream:
         assert events == [("create", 0), ("close", "first"), ("create", 1), ("close", "retry")]
         assert first.close_calls == 1
         assert retry.close_calls == 1
+
+    @pytest.mark.asyncio
+    async def test_tool_use_retry_blocked_when_sdk_close_fails(self, monkeypatch):
+        events: list[tuple[str, Any]] = []
+        first = _sdk_tool_use_stream(events, "first")
+        first.close_error = OSError("sdk close failed")
+        retry = _sdk_text_stream(events, "retry")
+        client = _FakeResponsesClient([first, retry], events)
+
+        provider = OpenAIResponsesProvider(
+            ProviderConfig(api_key="test", model="gpt-5", provider="openai-responses")
+        )
+        monkeypatch.setattr(provider, "_get_client", lambda: client)
+
+        with pytest.raises(RuntimeError) as exc_info:
+            await generate_summary(
+                [UserMessage(content="ctx")], provider, system_prompt="sys", tools=_tools()
+            )
+
+        # The failed SDK close propagates through aclose as a non-retryable
+        # error, so the tool-free retry is never issued.
+        assert not isinstance(exc_info.value, RetryableCompletionError)
+        assert "tool_use" in str(exc_info.value)
+        assert isinstance(exc_info.value.__cause__, OSError)
+        assert str(exc_info.value.__cause__) == "sdk close failed"
+        assert client.created == 1
+        assert events == [("create", 0), ("close", "first")]
+        assert first.close_calls == 1
+
+    @pytest.mark.asyncio
+    async def test_cancellation_with_failing_sdk_close_still_cancels(self, monkeypatch):
+        events: list[tuple[str, Any]] = []
+        gate = asyncio.Event()
+        stream = _FakeResponseStream([], events, "blocked", gate=gate)
+        stream.close_error = OSError("sdk close failed")
+        client = _FakeResponsesClient([stream], events)
+
+        provider = OpenAIResponsesProvider(
+            ProviderConfig(api_key="test", model="gpt-5", provider="openai-responses")
+        )
+        monkeypatch.setattr(provider, "_get_client", lambda: client)
+
+        task = asyncio.create_task(
+            generate_summary(
+                [UserMessage(content="ctx")], provider, system_prompt="sys", tools=_tools()
+            )
+        )
+        await asyncio.wait_for(stream.started.wait(), timeout=1)
+        task.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        # The close failure must not mask the cancellation.
+        assert stream.close_calls == 1
+        assert client.created == 1

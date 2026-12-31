@@ -132,6 +132,7 @@ class OpenAIResponsesProvider(BaseProvider):
         call_key_by_item_id: dict[str, str] = {}
         current_tool_call_key: str | None = None
         tool_call_index = 0
+        pending: BaseException | None = None
 
         try:
             async for event in response_stream:
@@ -306,11 +307,21 @@ class OpenAIResponsesProvider(BaseProvider):
 
         except Exception as e:
             yield StreamError(error=format_error(e))
+        except BaseException as exc:
+            pending = exc
+            raise
         finally:
             # The SDK stream is not drained to its end on early return, error,
             # or consumer close; release the HTTP response explicitly so a
-            # retry never overlaps an open stream.
-            await response_stream.close()
+            # retry never overlaps an open stream. A close failure must not
+            # mask an in-flight exception such as CancelledError, but a
+            # normal aclose (GeneratorExit) still surfaces it so callers can
+            # refuse a retry on an unconfirmed close.
+            try:
+                await response_stream.close()
+            except Exception:
+                if pending is None or isinstance(pending, GeneratorExit):
+                    raise
 
     def _build_params(
         self,
