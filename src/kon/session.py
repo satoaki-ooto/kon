@@ -405,7 +405,7 @@ class Session:
         self._persisted_entries_count = 0
         self._append_blocked = False
         self._persisted_size: int = 0
-        self._confirmed_write_unlink = False
+        self._confirmed_initial_write = False
 
     @property
     def id(self) -> str:
@@ -463,9 +463,9 @@ class Session:
         self._entries.append(entry)
         self._by_id[entry.id] = entry
         self._leaf_id = entry.target_id if isinstance(entry, LeafEntry) else entry.id
-        # Only a confirmed append may drop a newly-created file on a failed
-        # initial write, so its rolled-back tail cannot survive on disk.
-        self._confirmed_write_unlink = not self._flushed
+        # Only a confirmed append publishes the initial write atomically, so
+        # its rolled-back tail cannot land on the session file.
+        self._confirmed_initial_write = not self._flushed
         try:
             self.ensure_persisted()
         except BaseException:
@@ -475,7 +475,7 @@ class Session:
                 self._leaf_id = prev_leaf_id
             raise
         finally:
-            self._confirmed_write_unlink = False
+            self._confirmed_initial_write = False
         return entry.id
 
     def _persist_entry(self, entry: SessionEntry) -> None:
@@ -559,32 +559,35 @@ class Session:
             + "".join(entry.model_dump_json() + "\n" for entry in self._entries)
         )
 
-    def _write_all(self, *, unlink_on_failure: bool = False) -> int:
+    def _write_all(self, *, confirmed_initial: bool = False) -> int:
         path = self._session_file
         if path is None:
             return 0
         payload = self._full_payload()
         path.parent.mkdir(parents=True, exist_ok=True)
-        existed_before = path.exists()
-        try:
+        if confirmed_initial:
+            # Publish through a sibling temp file so a failed write never
+            # touches an existing session file: os.replace() swaps the payload
+            # in atomically, and the ".tmp" suffix keeps a leftover invisible
+            # to *.jsonl session discovery.
+            tmp_path = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+            try:
+                with open(tmp_path, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(payload)
+                    f.flush()
+                os.replace(tmp_path, path)
+            except BaseException:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    logger.warning(
+                        "Failed to remove incomplete session temp file %s", tmp_path, exc_info=True
+                    )
+                raise
+        else:
             with open(path, "w", encoding="utf-8", newline="\n") as f:
                 f.write(payload)
                 f.flush()
-        except BaseException:
-            # f.close() retries a failed flush, so the buffer can still reach
-            # disk. Confirmed writes may drop a file this call created so a
-            # rolled-back tail cannot survive on it; ordinary writes keep
-            # every entry pending, so the partial file stays a prefix
-            # Session.load() can recover. A pre-existing file is truncated
-            # by "w" either way.
-            if unlink_on_failure and not existed_before:
-                try:
-                    path.unlink(missing_ok=True)
-                except OSError:
-                    logger.warning(
-                        "Failed to remove incomplete session file %s", path, exc_info=True
-                    )
-            raise
         return len(payload.encode("utf-8"))
 
     def ensure_persisted(self) -> None:
@@ -594,7 +597,7 @@ class Session:
         if self._flushed:
             self._persist_existing()
             return
-        self._persisted_size = self._write_all(unlink_on_failure=self._confirmed_write_unlink)
+        self._persisted_size = self._write_all(confirmed_initial=self._confirmed_initial_write)
         self._flushed = True
         self._persisted_entries_count = len(self._entries)
 

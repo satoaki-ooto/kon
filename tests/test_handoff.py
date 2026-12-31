@@ -1,5 +1,6 @@
 import asyncio
 from collections.abc import AsyncIterator
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal, cast
 
@@ -945,7 +946,15 @@ async def test_do_handoff_source_link_failure_unflushed_rolls_back(session_dir, 
     real_open = open
 
     def _fail_source_write(file, mode="r", *args, **kwargs):
-        if mode == "w" and str(file) == str(source_path):
+        # Confirmed initial writes publish via a sibling ".tmp" file renamed
+        # onto source_path, so the temp write must fail too.
+        path = Path(file)
+        is_source_tmp = (
+            path.parent == source_path.parent
+            and path.name.startswith(f".{source_path.name}.")
+            and path.name.endswith(".tmp")
+        )
+        if mode == "w" and (path == source_path or is_source_tmp):
             raise OSError("injected write failure")
         return real_open(file, mode, *args, **kwargs)
 

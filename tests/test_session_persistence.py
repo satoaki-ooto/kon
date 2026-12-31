@@ -2126,8 +2126,8 @@ def test_confirmed_compaction_initial_write_failure_leaves_no_file(
     assert not session.session_file.exists()
 
     # The injected failure leaves bytes buffered in the file object, so
-    # close() would drain the unconfirmed compaction to disk if _write_all
-    # did not remove the new file.
+    # close() would drain the unconfirmed compaction into the temp file if
+    # _write_all did not unlink it before re-raising.
     _fail_next_open(monkeypatch, "w", fail_at)
     with pytest.raises(OSError):
         session.append_compaction_persisted(
@@ -2144,6 +2144,106 @@ def test_confirmed_compaction_initial_write_failure_leaves_no_file(
     assistant_id = session.append_message(AssistantMessage(content=[TextContent(text="hi")]))
     loaded = Session.load(session.session_file)
     assert [e.id for e in loaded.entries] == [user_id, assistant_id]
+
+
+@pytest.mark.parametrize("fail_at", ["write", "flush"])
+def test_confirmed_initial_write_preserves_partial_first_reply(
+    tmp_path, monkeypatch, fail_at, user_message
+):
+    """A failed confirmed initial write must not clobber a partial first reply.
+
+    The ordinary first reply leaves a recoverable prefix on disk; the
+    confirmed compaction write publishes atomically, so its failure leaves
+    that file byte-for-byte intact, and a later retry still lands cleanly.
+    """
+    monkeypatch.setattr("kon.session.Session.get_sessions_dir", lambda cwd: tmp_path)
+    session = Session.create("/test/project")
+    user_id = session.append_message(user_message)
+
+    # Simulate a disk-full during the ordinary first reply: the header and
+    # user entry land intact, the assistant entry is truncated, write() raises.
+    real_open = open
+    state = {"failed": False}
+
+    class _TruncatingWriter:
+        def __init__(self, f):
+            self._f = f
+
+        def __enter__(self):
+            self._f.__enter__()
+            return self
+
+        def __exit__(self, *exc):
+            return self._f.__exit__(*exc)
+
+        def write(self, data):
+            if state["failed"]:
+                return self._f.write(data)
+            state["failed"] = True
+            second_newline = data.index("\n", data.index("\n") + 1)
+            self._f.write(data[: second_newline + 1 + 48])
+            raise OSError("simulated disk full")
+
+        def __getattr__(self, name):
+            return getattr(self._f, name)
+
+    def fake_open(file, open_mode="r", *args, **kwargs):
+        f = real_open(file, open_mode, *args, **kwargs)
+        if open_mode == "w" and not state["failed"]:
+            return _TruncatingWriter(f)
+        return f
+
+    monkeypatch.setattr("kon.session.open", fake_open, raising=False)
+
+    with pytest.raises(OSError, match="simulated disk full"):
+        session.append_message(AssistantMessage(content=[TextContent(text="hi")]))
+
+    assert session.session_file is not None
+    assert session._flushed is False
+    assert session.session_file.exists()
+    partial_bytes = session.session_file.read_bytes()
+    assistant_id = session.all_entries[-1].id
+
+    _fail_next_open(monkeypatch, "w", fail_at)
+    with pytest.raises(OSError):
+        session.append_compaction_persisted(
+            summary="lost summary", tokens_before=1, kept_from_entry_id=user_id
+        )
+
+    # Memory rollback removed only the unconfirmed compaction; the pending
+    # ordinary entries stay.
+    assert [e.id for e in session.all_entries] == [user_id, assistant_id]
+    assert session.leaf_id == assistant_id
+    assert session._flushed is False
+    assert session._persisted_entries_count == 0
+    assert session._persisted_size == 0
+    assert session._append_blocked is False
+
+    # The partial first reply is byte-for-byte intact and no temp file is left.
+    assert session.session_file.read_bytes() == partial_bytes
+    assert list(session.session_file.parent.glob("*.tmp")) == []
+
+    loaded = Session.load(session.session_file)
+    assert [e.id for e in loaded.entries] == [user_id]
+    assert loaded.messages == [user_message]
+    assert not loaded.has_compaction
+
+    # Control: a retried confirmed write publishes header + pending entries +
+    # compaction atomically over the partial file.
+    compaction_id = session.append_compaction_persisted(
+        summary="confirmed summary", tokens_before=1, kept_from_entry_id=user_id
+    )
+
+    assert session._flushed is True
+    assert [e.id for e in session.all_entries] == [user_id, assistant_id, compaction_id]
+
+    loaded = Session.load(session.session_file)
+    assert [e.id for e in loaded.entries] == [user_id, assistant_id, compaction_id]
+    compaction = loaded.get_entry(compaction_id)
+    assert isinstance(compaction, CompactionEntry)
+    assert compaction.summary == "confirmed summary"
+    assert compaction.kept_from_entry_id == user_id
+    assert list(session.session_file.parent.glob("*.tmp")) == []
 
 
 def test_confirmed_append_indexes_entry_before_persisting(tmp_path, monkeypatch, user_message):
