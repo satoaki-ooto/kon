@@ -572,6 +572,68 @@ description: Uses directory fallback
         assert result.skills[0].name == "fallback-name"
         assert result.warnings == []
 
+    @staticmethod
+    def _write_skill(skill_dir: Path, name: str, description: str) -> None:
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(
+            f"---\nname: {name}\ndescription: {description}\n---\n"
+        )
+
+    @staticmethod
+    def _reverse_iterdir(monkeypatch) -> None:
+        real_iterdir = Path.iterdir
+
+        def reversed_iterdir(self: Path):
+            return iter(sorted(real_iterdir(self), key=lambda p: p.name, reverse=True))
+
+        monkeypatch.setattr(Path, "iterdir", reversed_iterdir)
+
+    def test_skills_returned_sorted_by_name(self, tmp_path, monkeypatch):
+        repo = tmp_path / "repo"
+        skills_dir = repo / ".agents" / "skills"
+        for name in ("zebra-skill", "alpha-skill", "mid-skill"):
+            self._write_skill(skills_dir / name, name, name)
+
+        global_dir = tmp_path / "global"
+        monkeypatch.setattr("kon.context.skills.get_config_dir", lambda: global_dir)
+
+        result = load_skills(str(repo))
+
+        assert [s.name for s in result.skills] == ["alpha-skill", "mid-skill", "zebra-skill"]
+
+    def test_skill_order_independent_of_directory_iterdir_order(self, tmp_path, monkeypatch):
+        repo = tmp_path / "repo"
+        skills_dir = repo / ".agents" / "skills"
+        for name in ("zebra-skill", "alpha-skill", "mid-skill"):
+            self._write_skill(skills_dir / name, name, name)
+
+        global_dir = tmp_path / "global"
+        monkeypatch.setattr("kon.context.skills.get_config_dir", lambda: global_dir)
+        self._reverse_iterdir(monkeypatch)
+
+        result = load_skills(str(repo))
+
+        assert [s.name for s in result.skills] == ["alpha-skill", "mid-skill", "zebra-skill"]
+
+    def test_same_name_collision_resolved_by_sorted_traversal(self, tmp_path, monkeypatch):
+        repo = tmp_path / "repo"
+        skills_dir = repo / ".agents" / "skills"
+        # Both directories declare the same skill name; sorted traversal makes
+        # "aaa-dir" win over "zzz-dir" regardless of filesystem order.
+        self._write_skill(skills_dir / "zzz-dir", "shared-skill", "from zzz")
+        self._write_skill(skills_dir / "aaa-dir", "shared-skill", "from aaa")
+
+        global_dir = tmp_path / "global"
+        monkeypatch.setattr("kon.context.skills.get_config_dir", lambda: global_dir)
+        self._reverse_iterdir(monkeypatch)
+
+        result = load_skills(str(repo))
+
+        assert len(result.skills) == 1
+        assert result.skills[0].name == "shared-skill"
+        assert result.skills[0].description == "from aaa"
+        assert any("name collision" in w.message for w in result.warnings)
+
 
 class TestBuiltinCommandSkills:
     def test_loads_builtin_init_skill(self):

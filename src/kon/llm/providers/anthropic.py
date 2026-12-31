@@ -20,9 +20,11 @@ from anthropic.types import (
 )
 
 from ...core.errors import format_error
+from ...core.system_prompt import split_system_prompt
 from ...core.types import (
     AssistantMessage,
     ImageContent,
+    InstructionMessage,
     Message,
     StopReason,
     StreamDone,
@@ -132,14 +134,7 @@ class AnthropicProvider(BaseProvider):
         }
 
         if system_prompt:
-            # Use text block with cache_control for prompt caching
-            create_kwargs["system"] = [
-                {
-                    "type": "text",
-                    "text": sanitize_surrogates(system_prompt),
-                    "cache_control": {"type": "ephemeral"},
-                }
-            ]
+            create_kwargs["system"] = self._system_blocks(system_prompt)
 
         # Add temperature if specified and not using thinking
         temp = temperature if temperature is not None else self.config.temperature
@@ -283,8 +278,25 @@ class AnthropicProvider(BaseProvider):
         except Exception as e:
             yield StreamError(error=format_error(e))
 
+    @staticmethod
+    def _system_blocks(system_prompt: str) -> list[TextBlockParam]:
+        static_text, dynamic_text = split_system_prompt(system_prompt)
+        blocks: list[TextBlockParam] = []
+        if static_text:
+            blocks.append(
+                {
+                    "type": "text",
+                    "text": sanitize_surrogates(static_text),
+                    "cache_control": {"type": "ephemeral"},
+                }
+            )
+        if dynamic_text:
+            blocks.append({"type": "text", "text": sanitize_surrogates(dynamic_text)})
+        return blocks
+
     def _convert_messages(self, messages: Sequence[Message]) -> list[MessageParam]:
         result: list[MessageParam] = []
+        ends_with_instruction = bool(messages) and isinstance(messages[-1], InstructionMessage)
 
         for msg in messages:
             if isinstance(msg, UserMessage):
@@ -300,24 +312,19 @@ class AnthropicProvider(BaseProvider):
                 # Anthropic requires tool results as user messages
                 result.append(self._convert_tool_result(msg))
 
-        # Add cache_control to the last user message to cache conversation history
-        self._add_cache_control_to_last_user_message(result)
+        self._add_cache_control(result, mark_previous_tail=ends_with_instruction)
 
         return result
 
     @staticmethod
-    def _add_cache_control_to_last_user_message(messages: list[MessageParam]) -> None:
-        if not messages:
+    def _mark_cache_control(message: MessageParam) -> None:
+        if message["role"] != "user":
             return
 
-        last_message = messages[-1]
-        if last_message["role"] != "user":
-            return
-
-        content = last_message["content"]
+        content = message["content"]
         if isinstance(content, str):
             # Convert string to text block with cache_control
-            last_message["content"] = [
+            message["content"] = [
                 {"type": "text", "text": content, "cache_control": {"type": "ephemeral"}}
             ]
         elif isinstance(content, list) and content:
@@ -327,6 +334,25 @@ class AnthropicProvider(BaseProvider):
                 last_block_dict = cast(dict[str, Any], last_block)
                 if last_block_dict.get("type") in ("text", "image", "tool_result"):
                     last_block_dict["cache_control"] = {"type": "ephemeral"}  # type: ignore[typeddict-unknown-key]
+
+    @classmethod
+    def _add_cache_control(
+        cls, messages: list[MessageParam], *, mark_previous_tail: bool = False
+    ) -> None:
+        if not messages:
+            return
+
+        cls._mark_cache_control(messages[-1])
+        if not mark_previous_tail:
+            return
+
+        # An InstructionMessage request must reproduce the previous request's
+        # serialized history through its tail, so the nearest preceding
+        # user-role entry gets the same final-entry cache rendering.
+        for entry in reversed(messages[:-1]):
+            if entry["role"] == "user":
+                cls._mark_cache_control(entry)
+                return
 
     def _convert_user_message(self, msg: UserMessage) -> MessageParam:
         if isinstance(msg.content, str):
