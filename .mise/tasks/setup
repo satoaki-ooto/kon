@@ -12,5 +12,14 @@ uv sync --group dev
 hk install --mise
 
 if command -v gh >/dev/null 2>&1; then
-  gh repo set-default origin || echo "Warning: failed to set gh default repository" >&2
+  origin_url="$(git remote get-url origin 2>/dev/null || true)"
+  case "$origin_url" in
+    git@github.com:*) origin_slug="${origin_url#git@github.com:}" ;;
+    https://github.com/*) origin_slug="${origin_url#https://github.com/}" ;;
+    *) origin_slug="" ;;
+  esac
+  origin_slug="${origin_slug%.git}"
+  if [ -n "$origin_slug" ]; then
+    gh repo set-default "$origin_slug" || echo "Warning: failed to set gh default repository" >&2
+  fi
 fi
