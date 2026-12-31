@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from enum import StrEnum
 from typing import Any, Literal
 
@@ -138,6 +139,14 @@ class ToolResultMessage(BaseModel):
 
 
 Message = UserMessage | AssistantMessage | ToolResultMessage
+
+
+class HistoryWithInstruction(list[Message]):
+    """Request-only history plus a final instruction outside the original cache prefix."""
+
+    def __init__(self, history: Sequence[Message], instruction: str):
+        super().__init__(history)
+        self.append(UserMessage(content=instruction))
 
 
 # =================================================================================================

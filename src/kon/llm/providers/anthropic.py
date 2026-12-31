@@ -20,8 +20,10 @@ from anthropic.types import (
 )
 
 from ...core.errors import format_error
+from ...core.system_prompt import split_system_prompt
 from ...core.types import (
     AssistantMessage,
+    HistoryWithInstruction,
     ImageContent,
     Message,
     StopReason,
@@ -132,16 +134,8 @@ class AnthropicProvider(BaseProvider):
         }
 
         if system_prompt:
-            # Use text block with cache_control for prompt caching
-            create_kwargs["system"] = [
-                {
-                    "type": "text",
-                    "text": sanitize_surrogates(system_prompt),
-                    "cache_control": {"type": "ephemeral"},
-                }
-            ]
+            create_kwargs["system"] = self._system_blocks(system_prompt)
 
-        # Add temperature if specified and not using thinking
         temp = temperature if temperature is not None else self.config.temperature
         thinking_level = self.config.thinking_level
         caps = lookup_capabilities(self.config.model)
@@ -283,6 +277,22 @@ class AnthropicProvider(BaseProvider):
         except Exception as e:
             yield StreamError(error=format_error(e))
 
+    @staticmethod
+    def _system_blocks(prompt: str) -> list[TextBlockParam]:
+        static, dynamic = split_system_prompt(prompt)
+        blocks: list[TextBlockParam] = []
+        if static:
+            blocks.append(
+                {
+                    "type": "text",
+                    "text": sanitize_surrogates(static),
+                    "cache_control": {"type": "ephemeral"},
+                }
+            )
+        if dynamic:
+            blocks.append({"type": "text", "text": sanitize_surrogates(dynamic)})
+        return blocks
+
     def _convert_messages(self, messages: Sequence[Message]) -> list[MessageParam]:
         result: list[MessageParam] = []
 
@@ -300,17 +310,20 @@ class AnthropicProvider(BaseProvider):
                 # Anthropic requires tool results as user messages
                 result.append(self._convert_tool_result(msg))
 
-        # Add cache_control to the last user message to cache conversation history
-        self._add_cache_control_to_last_user_message(result)
+        # Preserve the last turn's serialized user/tool-result block even
+        # when a summary or handoff instruction follows the assistant reply.
+        if isinstance(messages, HistoryWithInstruction):
+            for index in range(len(result) - 2, -1, -1):
+                if result[index]["role"] == "user":
+                    self._cache_user_message(result[index])
+                    break
+        if result:
+            self._cache_user_message(result[-1])
 
         return result
 
     @staticmethod
-    def _add_cache_control_to_last_user_message(messages: list[MessageParam]) -> None:
-        if not messages:
-            return
-
-        last_message = messages[-1]
+    def _cache_user_message(last_message: MessageParam) -> None:
         if last_message["role"] != "user":
             return
 

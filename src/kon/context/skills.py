@@ -226,7 +226,7 @@ def _load_skills_from_dir(
         warnings.append(SkillWarning(str(directory), legacy_warning))
 
     try:
-        for entry in directory.iterdir():
+        for entry in sorted(directory.iterdir()):
             if entry.name.startswith("."):
                 continue
             if not entry.is_dir():
@@ -305,7 +305,9 @@ def load_skills(cwd: str | None = None) -> LoadSkillsResult:
     if user_skills_dir not in project_skills_dirs:
         add_skills(_load_skills_from_dir(user_skills_dir))
 
-    return LoadSkillsResult(skills=list(skill_map.values()), warnings=all_warnings)
+    return LoadSkillsResult(
+        skills=sorted(skill_map.values(), key=lambda skill: skill.name), warnings=all_warnings
+    )
 
 
 def load_builtin_cmd_skills() -> LoadSkillsResult:
@@ -401,7 +403,7 @@ def formatted_skills(skills: list[Skill]) -> str:
         "<available_skills>",
     ]
 
-    for skill in skills:
+    for skill in sorted(skills, key=lambda skill: skill.name):
         lines.append("<skill>")
         lines.append(f"<name>{escape_xml(skill.name)}</name>")
         lines.append(f"<description>{escape_xml(skill.description)}</description>")

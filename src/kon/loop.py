@@ -25,6 +25,7 @@ from .core.compaction import (
     prepare_compaction,
 )
 from .core.errors import format_error
+from .core.system_prompt import join_system_prompt
 from .core.token_estimation import latest_interval_usage
 from .core.types import (
     ImageContent,
@@ -55,9 +56,6 @@ from .turn import run_single_turn
 def build_system_prompt(
     cwd: str, context: Context | None = None, tools: Sequence[BaseTool] | None = None
 ) -> str:
-    now = datetime.now()
-    date_time = now.strftime("%A, %B %d, %Y at %I:%M %p %Z").strip()
-
     if context is None:
         context = Context.load(cwd)
 
@@ -81,15 +79,15 @@ def build_system_prompt(
     if context.skills:
         prompt += "\n\n" + formatted_skills(context.skills)
 
+    dynamic = []
     if kon_config.llm.system_prompt.git_context:
         git_context = formatted_git_context(cwd)
         if git_context:
-            prompt += "\n\n" + git_context
+            dynamic.append(git_context)
 
-    prompt += f"\n\n# Env\n\nCurrent date and time: {date_time}"
-    prompt += f"\nCurrent working directory: {cwd}"
-
-    return prompt
+    date = datetime.now().strftime("%A, %Y-%m-%d")
+    dynamic.append(f"# Env\n\nCurrent date: {date}\nCurrent working directory: {cwd}")
+    return join_system_prompt(prompt, "\n\n".join(dynamic))
 
 
 @dataclass

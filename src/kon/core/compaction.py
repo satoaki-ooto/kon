@@ -16,6 +16,7 @@ from dataclasses import dataclass
 
 from ..core.types import (
     AssistantMessage,
+    HistoryWithInstruction,
     Message,
     ToolCall,
     ToolDefinition,
@@ -459,7 +460,7 @@ async def generate_summary(
     it defaults to ``SUMMARIZATION_PROMPT`` when not provided.
     """
     summary_prompt = prompt if prompt is not None else SUMMARIZATION_PROMPT
-    summary_messages: list[Message] = [*messages, UserMessage(content=summary_prompt)]
+    summary_messages = HistoryWithInstruction(messages, summary_prompt)
 
     return await generate_completed_text(
         provider,
