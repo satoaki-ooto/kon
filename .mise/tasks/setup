@@ -13,13 +13,11 @@ hk install --mise
 
 if command -v gh >/dev/null 2>&1; then
   origin_url="$(git remote get-url origin 2>/dev/null || true)"
-  case "$origin_url" in
-    git@github.com:*) origin_slug="${origin_url#git@github.com:}" ;;
-    https://github.com/*) origin_slug="${origin_url#https://github.com/}" ;;
-    *) origin_slug="" ;;
-  esac
-  origin_slug="${origin_slug%.git}"
-  if [ -n "$origin_slug" ]; then
-    gh repo set-default "$origin_slug" || echo "Warning: failed to set gh default repository" >&2
+  origin_slug=""
+  if printf '%s' "$origin_url" | grep -q 'github\.com'; then
+    origin_slug="$(printf '%s' "$origin_url" | sed -E 's#^.*github\.com(:[0-9]+)?[/:]##; s#\.git/?$##; s#/$##')"
   fi
+  case "$origin_slug" in
+    */*) gh repo set-default "$origin_slug" || echo "Warning: failed to set gh default repository" >&2 ;;
+  esac
 fi
