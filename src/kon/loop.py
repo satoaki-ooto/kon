@@ -264,6 +264,14 @@ class Agent:
                             and not compaction_event.aborted
                         ):
                             did_compact = True
+                    # The turn already ended STOP, so without this check an Esc
+                    # during the compaction retry would end the run STOP and the
+                    # UI would take the next queued prompt.
+                    if cancel_event and cancel_event.is_set():
+                        was_interrupted = True
+                        stop_reason = StopReason.INTERRUPTED
+                        yield InterruptedEvent(message="Interrupted by user")
+                        break
                     if did_compact:
                         if kon_config.compaction.on_overflow == "pause":
                             break

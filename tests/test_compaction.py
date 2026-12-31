@@ -54,7 +54,7 @@ from kon.core.types import (
     Usage,
     UserMessage,
 )
-from kon.events import TurnEndEvent
+from kon.events import InterruptedEvent, TurnEndEvent
 from kon.llm.base import BaseProvider
 from kon.llm.models import get_model
 from kon.llm.providers.mock import MockProvider
@@ -1205,6 +1205,76 @@ class TestCompactionRetryGuards:
         assert len(calls) == 1
         assert all(stream.aclose_count == 1 for stream in streams)
         assert session.entries == entries_before
+        assert not any(isinstance(e, CompactionEntry) for e in session.entries)
+
+
+class TestCompactionInterruptEndsRun:
+    """Esc during the compaction retry ends the full agent run as interrupted."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("set_before_retry", "expected_calls"), [(False, 3), (True, 2)])
+    async def test_interrupt_during_compaction_retry_ends_run_interrupted(
+        self, monkeypatch, set_before_retry, expected_calls
+    ):
+        monkeypatch.setattr(kon_config.agent, "turn_cooldown_seconds", 0)
+        session = Session.in_memory()
+        cancel_event = asyncio.Event()
+        calls: list[list[Message]] = []
+        streams: list[NonSelfClosingStream] = []
+
+        async def _stream(messages, **kwargs):
+            calls.append(messages)
+            call_index = len(calls)
+            if call_index == 1:
+                # Regular turn ends STOP with usage past the overflow threshold.
+                # A self-closing scripted stream matches production turn reads.
+                turn = scripted_stream(
+                    TextPart(text="answer"), StreamDone(stop_reason=StopReason.STOP)
+                )
+                turn._usage = Usage(input_tokens=180_225, output_tokens=10)
+                return turn
+
+            stream = NonSelfClosingStream()
+            streams.append(stream)
+
+            async def _parts():
+                if call_index == 2:
+                    if set_before_retry:
+                        cancel_event.set()
+                    yield StreamDone(stop_reason=StopReason.TOOL_USE)
+                else:
+                    yield TextPart(text="summary text")
+                    cancel_event.set()
+                    yield StreamDone(stop_reason=StopReason.STOP)
+
+            stream.set_iterator(_parts())
+            return stream
+
+        provider = MockProvider()
+        monkeypatch.setattr(provider, "stream", _stream)
+        agent = Agent(
+            provider=provider,
+            tools=get_tools(["read"]),
+            session=session,
+            system_prompt="system",
+            config=AgentConfig(context_window=196_608, max_output_tokens=16_384),
+        )
+
+        events = [event async for event in agent.run("hi", cancel_event=cancel_event)]
+
+        interrupted = [e for e in events if isinstance(e, InterruptedEvent)]
+        assert len(interrupted) == 1
+        end = events[-1]
+        assert end.type == "agent_end"
+        assert end.stop_reason == StopReason.INTERRUPTED
+        outcomes = [e for e in events if e.type == "compaction_end"]
+        assert len(outcomes) == 1
+        assert outcomes[0].aborted is True
+        assert len(calls) == expected_calls
+        assert all(stream.aclose_count == 1 for stream in streams)
+        # Only the initial user message and the turn's assistant message were
+        # appended: no compaction entry and no synthetic continuation message.
+        assert len(session.entries) == 2
         assert not any(isinstance(e, CompactionEntry) for e in session.entries)
 
 

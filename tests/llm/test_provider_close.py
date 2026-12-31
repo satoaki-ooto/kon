@@ -216,9 +216,12 @@ async def test_stream_setup_failure_releases_retirement_reference():
 
 
 class _FakeResponseStream:
-    def __init__(self, events: list[Any] | None = None) -> None:
+    def __init__(
+        self, events: list[Any] | None = None, *, close_error: Exception | None = None
+    ) -> None:
         self._events = list(events or [])
         self.close_calls = 0
+        self.close_error = close_error
 
     def __aiter__(self):
         return self._iterate()
@@ -232,6 +235,8 @@ class _FakeResponseStream:
 
     async def close(self) -> None:
         self.close_calls += 1
+        if self.close_error is not None:
+            raise self.close_error
 
 
 class _FakeResponses:
@@ -396,4 +401,35 @@ async def test_responses_stream_closes_sdk_stream_before_iteration(monkeypatch):
 
     # The async generator's finally cannot run before its first iteration, so
     # closing the SDK stream directly is the only way to release the response.
+    assert stream.close_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_responses_close_error_after_normal_exhaustion_does_not_lose_reply(monkeypatch):
+    stream = _FakeResponseStream([_completed_event()], close_error=RuntimeError("close failed"))
+    provider = _responses_provider(stream, monkeypatch)
+
+    llm_stream = await provider.stream([UserMessage(content="hi")])
+    parts = [part async for part in llm_stream]
+
+    # A normal finish means every event was delivered; the close failure is
+    # cleanup-only and must not discard the complete reply.
+    assert isinstance(parts[-1], StreamDone)
+    assert parts[-1].stop_reason == StopReason.STOP
+    assert stream.close_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_responses_close_error_on_early_aclose_surfaces(monkeypatch):
+    stream = _FakeResponseStream([_completed_event()], close_error=RuntimeError("close failed"))
+    provider = _responses_provider(stream, monkeypatch)
+
+    llm_stream = await provider.stream([UserMessage(content="hi")])
+    done = await llm_stream.__anext__()
+    assert isinstance(done, StreamDone)
+
+    # The consumer closed the stream early (GeneratorExit), so the close
+    # failure surfaces to let callers refuse a retry on an unconfirmed close.
+    with pytest.raises(RuntimeError, match="close failed"):
+        await llm_stream.aclose()
     assert stream.close_calls == 1

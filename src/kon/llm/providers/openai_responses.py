@@ -314,13 +314,16 @@ class OpenAIResponsesProvider(BaseProvider):
             # The SDK stream is not drained to its end on early return, error,
             # or consumer close; release the HTTP response explicitly so a
             # retry never overlaps an open stream. A close failure must not
-            # mask an in-flight exception such as CancelledError, but a
-            # normal aclose (GeneratorExit) still surfaces it so callers can
-            # refuse a retry on an unconfirmed close.
+            # mask an in-flight exception such as CancelledError, and a
+            # consumer-initiated close (GeneratorExit) still surfaces it so
+            # callers can refuse a retry on an unconfirmed close.
+            # deliberate: after a normal finish (pending is None), releasing
+            # the response is cleanup only; failing the turn would throw away
+            # a complete reply.
             try:
                 await response_stream.close()
             except Exception:
-                if pending is None or isinstance(pending, GeneratorExit):
+                if isinstance(pending, GeneratorExit):
                     raise
 
     def _build_params(

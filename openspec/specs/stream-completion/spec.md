@@ -104,4 +104,4 @@ When a summary or handoff generation request sends active tool definitions and i
 
 #### Scenario: Interrupt or provider retirement suppresses or discards the retry
 - **WHEN** automatic compaction's user interrupt is set before or during the permitted retry, or the provider was retired before the retry is issued
-- **THEN** every opened stream is closed, no further request is issued, the retried text is not returned, compaction reports aborted or handoff raises `RuntimeError`, and history and links are unchanged
+- **THEN** every opened stream is closed, no further request is issued, the retried text is not returned, compaction reports aborted or handoff raises `RuntimeError`, history and links are unchanged, and the agent run ends with `StopReason.INTERRUPTED`
