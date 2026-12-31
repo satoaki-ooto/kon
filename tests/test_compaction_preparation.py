@@ -501,8 +501,10 @@ class TestRequestBudget:
         if compacted:
             session.append_message(_user("old"))
             session.append_compaction(summary="s", kept_from_entry_id=None, tokens_before=1)
-        session.append_message(_user("question"))
-        session.append_message(_assistant("answer"))
+        # A large history keeps summary_output_cap above 1_000 so the budget
+        # limb (window - input_estimate - 256) is the binding minimum below.
+        session.append_message(_user("q" * 16_000))
+        session.append_message(_assistant("a" * 16_000))
 
         view, calibration = _view_and_calibration(session)
         plan = _prepare(session, keep_recent_tokens=0)
@@ -518,6 +520,7 @@ class TestRequestBudget:
         window = plan.budget.input_estimate + 256 + 1_000
         tight = _prepare(session, keep_recent_tokens=0, context_window=window)
         cap = summary_output_cap(window, 16_384, 20_000)
+        assert cap > 1_000
         assert tight.budget.max_tokens == min(cap, 1_000)
 
     def test_suffix_exclusion_changes_recorded_cap(self):

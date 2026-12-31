@@ -559,9 +559,23 @@ class Session:
             return 0
         payload = self._full_payload()
         path.parent.mkdir(parents=True, exist_ok=True)
-        with open(path, "w", encoding="utf-8", newline="\n") as f:
-            f.write(payload)
-            f.flush()
+        existed_before = path.exists()
+        try:
+            with open(path, "w", encoding="utf-8", newline="\n") as f:
+                f.write(payload)
+                f.flush()
+        except BaseException:
+            # f.close() retries a failed flush, so the buffer can still reach
+            # disk; drop a file this call created to keep unconfirmed entries
+            # off it. A pre-existing file is already truncated by "w".
+            if not existed_before:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    logger.warning(
+                        "Failed to remove incomplete session file %s", path, exc_info=True
+                    )
+            raise
         return len(payload.encode("utf-8"))
 
     def ensure_persisted(self) -> None:

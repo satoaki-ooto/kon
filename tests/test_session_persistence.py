@@ -2046,6 +2046,37 @@ def test_confirmed_compaction_initial_write_failure_keeps_session_unflushed(
     assert [e.id for e in loaded.entries] == [user_id, assistant_id]
 
 
+@pytest.mark.parametrize("fail_at", ["write", "flush"])
+def test_confirmed_compaction_initial_write_failure_leaves_no_file(
+    tmp_path, monkeypatch, fail_at, user_message
+):
+    monkeypatch.setattr("kon.session.Session.get_sessions_dir", lambda cwd: tmp_path)
+    session = Session.create("/test/project")
+    user_id = session.append_message(user_message)
+    assert session.session_file is not None
+    assert not session.session_file.exists()
+
+    # The injected failure leaves bytes buffered in the file object, so
+    # close() would drain the unconfirmed compaction to disk if _write_all
+    # did not remove the new file.
+    _fail_next_open(monkeypatch, "w", fail_at)
+    with pytest.raises(OSError):
+        session.append_compaction_persisted(
+            summary="lost", tokens_before=1, kept_from_entry_id=user_id
+        )
+
+    # Memory rollback and disk cleanup agree before any subsequent save.
+    assert [e.id for e in session.all_entries] == [user_id]
+    assert session.leaf_id == user_id
+    assert session._flushed is False
+    assert session._persisted_entries_count == 0
+    assert not session.session_file.exists()
+
+    assistant_id = session.append_message(AssistantMessage(content=[TextContent(text="hi")]))
+    loaded = Session.load(session.session_file)
+    assert [e.id for e in loaded.entries] == [user_id, assistant_id]
+
+
 def test_confirmed_append_indexes_entry_before_persisting(tmp_path, monkeypatch, user_message):
     monkeypatch.setattr("kon.session.Session.get_sessions_dir", lambda cwd: tmp_path)
     session = Session.create("/test/project")

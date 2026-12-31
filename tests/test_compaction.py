@@ -21,6 +21,7 @@ from kon.core.compaction import (
     fit_output_tokens,
     generate_summary,
     is_overflow,
+    prepare_compaction,
     retained_turn_budget,
     select_recent_context,
     summary_max_tokens,
@@ -3465,6 +3466,7 @@ async def test_compaction_save_failure_during_tool_use_terminates_run(monkeypatc
     path = session.session_file
     assert path is not None
     provider = _RecordingProvider(2048)
+    requests = []
     snapshot: list[SessionEntry] = []
     turn_calls = 0
 
@@ -3479,6 +3481,7 @@ async def test_compaction_save_failure_during_tool_use_terminates_run(monkeypatc
         )
 
     async def record(messages, **kwargs):
+        requests.append((messages, kwargs))
         snapshot.extend(session.all_entries)
         return scripted_stream(TextPart(text="generated"), StreamDone(stop_reason=StopReason.STOP))
 
@@ -3513,6 +3516,27 @@ async def test_compaction_save_failure_during_tool_use_terminates_run(monkeypatc
     assert session.all_entries == snapshot == Session.load(path).all_entries
     assert not any(isinstance(e, CompactionEntry) for e in session.active_entries)
 
+    # The single summary request carried the planned view and clamped budget.
+    assert len(requests) == 1
+    request_messages, kwargs = requests[0]
+    expected = prepare_compaction(
+        snapshot,
+        context_window=8192,
+        max_output_tokens=provider.config.max_tokens,
+        provider_max_tokens=provider.config.max_tokens,
+        buffer_tokens=kon_config.compaction.buffer_tokens,
+        keep_recent_tokens=kon_config.compaction.keep_recent_tokens,
+        system_prompt="test",
+        tools=None,
+    )
+    assert request_messages == [
+        *expected.retention.summary_messages,
+        UserMessage(content=expected.prompt),
+    ]
+    assert kwargs["system_prompt"] == "test"
+    assert kwargs["tools"] is None
+    assert kwargs["max_tokens"] == expected.budget.max_tokens
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("automatic", [True, False])
@@ -3538,11 +3562,12 @@ async def test_compaction_fallbacks_save_null_boundary(
             AssistantMessage(content=[TextContent(text="ok")], usage=Usage(input_tokens=7600))
         )
     view_before = session.messages
+    entries_before = list(session.active_entries)
     provider = _RecordingProvider(2048)
     requests = []
 
     async def record(messages, **kwargs):
-        requests.append(messages)
+        requests.append((messages, kwargs))
         return scripted_stream(TextPart(text="sum"), StreamDone(stop_reason=StopReason.STOP))
 
     monkeypatch.setattr(provider, "stream", record)
@@ -3562,8 +3587,22 @@ async def test_compaction_fallbacks_save_null_boundary(
         await app._do_compact()
         assert not fake_chat.errors
     assert len(requests) == 1
-    assert requests[0][:-1] == view_before
-    assert requests[0][-1] == UserMessage(content=SUMMARIZATION_PROMPT)
+    messages, kwargs = requests[0]
+    assert messages[:-1] == view_before
+    assert messages[-1] == UserMessage(content=SUMMARIZATION_PROMPT)
+    expected = calculate_request_budget(
+        active_entries=entries_before,
+        view_messages=view_before,
+        instruction=SUMMARIZATION_PROMPT,
+        context_window=8192,
+        provider_max_tokens=provider.config.max_tokens,
+        buffer_tokens=kon_config.compaction.buffer_tokens,
+        system_prompt="test",
+        tools=None,
+    )
+    assert kwargs["system_prompt"] == "test"
+    assert kwargs["tools"] is None
+    assert kwargs["max_tokens"] == expected.max_tokens
     entry = next(e for e in reversed(session.active_entries) if isinstance(e, CompactionEntry))
     assert entry.kept_from_entry_id is None
     assert not session.compacted_view.boundary.invalid_references
