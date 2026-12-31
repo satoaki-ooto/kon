@@ -1,8 +1,11 @@
 import asyncio
+from unittest.mock import AsyncMock
 
 import pytest
 from conftest import non_self_closing_stream
 
+from kon.core.compaction import generate_summary
+from kon.core.handoff import generate_handoff_prompt
 from kon.core.types import (
     AssistantMessage,
     StopReason,
@@ -133,3 +136,22 @@ async def test_tool_enabled_completion(tmp_path, monkeypatch, operation, first, 
     elif operation != "handoff":
         latest = source.compacted_view.latest_compaction
         assert latest and latest.summary == "final"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", [StopReason.TOOL_USE, StopReason.STOP])
+@pytest.mark.parametrize("operation", ["summary", "handoff"])
+async def test_no_tools_means_no_identical_retry(monkeypatch, operation, reason):
+    provider = MockProvider()
+    stream = non_self_closing_stream(TextPart(text="  "), StreamDone(stop_reason=reason))
+    record = AsyncMock(return_value=stream)
+    monkeypatch.setattr(provider, "stream", record)
+    with pytest.raises(RuntimeError):
+        if operation == "summary":
+            await generate_summary([], provider, tools=[])
+        else:
+            await generate_handoff_prompt([], provider, "system", "goal", tools=[])
+    record.assert_awaited_once()
+    assert record.await_args is not None
+    assert record.await_args.kwargs["tools"] is None
+    assert stream.aclose_count == 1

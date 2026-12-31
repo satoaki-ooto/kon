@@ -22,15 +22,15 @@ Session handoff SHALL prepare the LLM request from the source session's entire c
 - **THEN** handoff sends the entire compacted view in order without dropping or truncating any retained suffix
 
 ### Requirement: Handoff clamps output max_tokens against the calibrated request input
-Session handoff SHALL compute `max_tokens` using the shared calibrated request-budget calculation against the source session's active entries, compacted view, system prompt, active tool budget, and the exact rendered `HANDOFF_PROMPT_TEMPLATE` including the user's query, with the 256-token margin reserved separately, while preserving `max_tokens=None` for unknown or exhausted budgets and keeping `tools=None` on the Phase 1 stream call.
+Session handoff SHALL compute `max_tokens` using the shared calibrated request-budget calculation against the source session's active entries, compacted view, system prompt, active tool budget, and the exact rendered `HANDOFF_PROMPT_TEMPLATE` including the user's query, with the 256-token margin reserved separately, while preserving `max_tokens=None` for unknown or exhausted budgets and sending the active tool definitions on the initial stream call.
 
 #### Scenario: Long query with a constrained context window tightens max_tokens
 - **WHEN** handoff runs with a long query on a constrained context window that leaves positive remaining room
 - **THEN** the provider stream call receives `max_tokens` tightened for the exact rendered `HANDOFF_PROMPT_TEMPLATE` including the query so `input_estimate + max_tokens + 256 <= context_window`
 
-#### Scenario: Active tools are budgeted while Phase 1 handoff stream keeps tools disabled
+#### Scenario: Handoff budgets and sends the same active tools
 - **WHEN** the runtime has active tools configured and runs handoff
-- **THEN** the request-budget calculation accounts for the active tool definitions while the provider stream call still passes `tools=None`
+- **THEN** the request-budget calculation accounts for the active tool definitions and the initial provider request sends those same definitions
 
 #### Scenario: Unknown or exhausted context window preserves None max_tokens
 - **WHEN** handoff runs with an unknown context window (`None`) or an exhausted window where `input_estimate + 256 >= context_window`

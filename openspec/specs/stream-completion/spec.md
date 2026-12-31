@@ -7,7 +7,7 @@ Enforces strict terminal completion validation and guaranteed stream cleanup for
 ## Requirements
 
 ### Requirement: Strict terminal completion validation
-The system SHALL accept a compaction summary or handoff prompt stream only when it ends with `StreamDone(stop_reason=StopReason.STOP)` and produces non-whitespace text, and SHALL raise `RuntimeError` for any other outcome.
+The system SHALL accept a compaction summary or handoff prompt stream only when it ends with `StreamDone(stop_reason=StopReason.STOP)` and produces non-whitespace text, and SHALL raise `RuntimeError` for any other final outcome.
 
 #### Scenario: Successful summary completion
 - **WHEN** compaction summary generation receives one or more `TextPart` events followed by `StreamDone(stop_reason=StopReason.STOP)` with non-whitespace text
@@ -17,8 +17,14 @@ The system SHALL accept a compaction summary or handoff prompt stream only when 
 - **WHEN** handoff prompt generation receives one or more `TextPart` events followed by `StreamDone(stop_reason=StopReason.STOP)` with non-whitespace text
 - **THEN** the generator returns the concatenated text with leading and trailing whitespace stripped
 
+#### Scenario: One fallback after a tool-enabled request
+- **WHEN** the first request includes active tools and returns `TOOL_USE` (with or without a preamble) or whitespace-only `STOP`
+- **THEN** discard all output, await stream closure, and retry once with identical messages, system prompt, and output cap with `tools=None`
+- **AND** neither attempt forces tool choice or executes tools, and the instruction requests plain text only and prohibits tool use
+- **AND** no other result or tool-free request permits a retry
+
 #### Scenario: Non-STOP terminal stop reason rejected
-- **WHEN** compaction summary or handoff prompt generation receives `StreamDone` with a non-`STOP` reason (`LENGTH`, `ERROR`, `TOOL_USE`, `INTERRUPTED`, or `STEER`), even after emitting `TextPart` text
+- **WHEN** compaction summary or handoff prompt generation receives a final `StreamDone` with a non-`STOP` reason (`LENGTH`, `ERROR`, `TOOL_USE`, `INTERRUPTED`, or `STEER`), even after emitting `TextPart` text
 - **THEN** the generator raises `RuntimeError`
 
 #### Scenario: Missing terminal completion event rejected
@@ -30,7 +36,7 @@ The system SHALL accept a compaction summary or handoff prompt stream only when 
 - **THEN** the generator raises `RuntimeError` containing the stream error details
 
 #### Scenario: Blank or whitespace-only response rejected
-- **WHEN** compaction summary or handoff prompt generation receives `StreamDone(stop_reason=StopReason.STOP)` with no text or only whitespace text
+- **WHEN** compaction summary or handoff prompt generation receives a final `StreamDone(stop_reason=StopReason.STOP)` with no text or only whitespace text
 - **THEN** the generator raises `RuntimeError`
 
 ### Requirement: Guaranteed stream cleanup and cancellation propagation

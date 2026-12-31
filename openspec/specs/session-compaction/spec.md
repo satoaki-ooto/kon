@@ -74,7 +74,7 @@ When planning, summary generation or completion validation fails during either a
 - **THEN** no summary request or append occurs, automatic compaction reports an aborted end with the reason and manual compaction raises the error
 
 #### Scenario: Rejection or cancellation after opening a stream
-- **WHEN** either path receives partial text with a non-STOP reason, blank STOP, a stream error or no terminal signal
+- **WHEN** either path receives a final rejection from partial text with a non-STOP reason, blank STOP, a stream error or no terminal signal
 - **THEN** the stream closes, the previous view and log remain unchanged, automatic compaction reports aborted and manual compaction raises an error without another request
 - **WHEN** generation is cancelled
 - **THEN** cleanup runs and cancellation propagates without either append even if cleanup also fails
@@ -119,9 +119,9 @@ Both automatic and manual compaction SHALL clamp the summary request's `max_toke
 - **WHEN** the provider output cap is unset (`None` or non-positive)
 - **THEN** `R` falls back to `buffer_tokens` before clamping `max_tokens`
 
-#### Scenario: Summary requests keep tools disabled while budgeting active tools
+#### Scenario: Summary requests budget and send the same active tools
 - **WHEN** the active agent or runtime has tools configured and compaction runs
-- **THEN** the request input estimate accounts for the active tool definitions in calibration while the summary provider call still passes `tools=None`
+- **THEN** the request input estimate accounts for the active tool definitions in calibration and the initial summary request sends those same definitions
 
 ### Requirement: Reporting tokens_before remains separate from request input estimate
 Compaction SHALL keep `tokens_before` reported in `CompactionEntry`, `CompactionEndEvent`, and `CompactionResult` separate from the calibrated request `input_estimate` used to clamp `max_tokens`.
@@ -273,7 +273,7 @@ Both paths SHALL use one active view and one whole-turn plan from the configured
 
 #### Scenario: Recording provider distinguishes calibration from request size
 - **WHEN** each path runs initial and update cases with a calibration ratio above one, active tools, and a fitting recent turn whose inclusion would change the clamp
-- **THEN** the recorded request contains exactly the pre-cut messages and matching instruction with tools disabled
+- **THEN** the recorded request contains exactly the pre-cut messages and matching instruction with the active tool definitions
 - **AND** the cap uses the full-view calibration applied to prefix and overhead once plus the exact instruction estimate, fitted output reserve and separate 256-token margin
 - **AND** the reported tokens before compaction remain the current interval usage total
 
