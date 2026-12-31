@@ -25,6 +25,7 @@ from .core.compaction import (
     prepare_compaction,
 )
 from .core.errors import format_error
+from .core.system_prompt import ENV_HEADING, join_system_prompt
 from .core.token_estimation import latest_interval_usage
 from .core.types import (
     ImageContent,
@@ -81,14 +82,14 @@ def build_system_prompt(
     if context.skills:
         static += "\n\n" + formatted_skills(context.skills)
 
-    dynamic = f"# Env\n\nCurrent date: {date}\nCurrent working directory: {cwd}"
+    dynamic = f"{ENV_HEADING}\n\nCurrent date: {date}\nCurrent working directory: {cwd}"
 
     if kon_config.llm.system_prompt.git_context:
         git_context = formatted_git_context(cwd)
         if git_context:
             dynamic += "\n\n" + git_context
 
-    return "\n\n".join(part for part in (static, dynamic) if part)
+    return join_system_prompt(static, dynamic)
 
 
 @dataclass
@@ -327,6 +328,7 @@ class Agent:
             # compactions stay bounded; retained recent turns keep their real IDs.
             # Clamp the output budget so input + output can't exceed the context
             # window (a default-budget summary request can otherwise 400 by a token).
+            tool_defs = get_tool_definitions(self.tools) if self.tools else None
             plan = prepare_compaction(
                 active_entries,
                 context_window=context_window,
@@ -335,7 +337,7 @@ class Agent:
                 buffer_tokens=buffer_tokens,
                 keep_recent_tokens=kon_config.compaction.keep_recent_tokens,
                 system_prompt=system_prompt,
-                tools=get_tool_definitions(self.tools) if self.tools else None,
+                tools=tool_defs,
             )
             summary = await generate_summary(
                 plan.retention.summary_messages,
@@ -343,6 +345,7 @@ class Agent:
                 system_prompt,
                 max_tokens=plan.budget.max_tokens,
                 prompt=plan.prompt,
+                tools=tool_defs,
             )
         except Exception as e:
             yield CompactionEndEvent(

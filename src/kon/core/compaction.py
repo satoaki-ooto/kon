@@ -16,6 +16,7 @@ from dataclasses import dataclass
 
 from ..core.types import (
     AssistantMessage,
+    InstructionMessage,
     Message,
     ToolCall,
     ToolDefinition,
@@ -463,7 +464,7 @@ async def generate_summary(
     outcome earns one retry without them.
     """
     summary_prompt = prompt if prompt is not None else SUMMARIZATION_PROMPT
-    summary_messages: list[Message] = [*messages, UserMessage(content=summary_prompt)]
+    summary_messages: list[Message] = [*messages, InstructionMessage(content=summary_prompt)]
 
     return await generate_completed_text(
         provider,

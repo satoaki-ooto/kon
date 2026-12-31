@@ -36,6 +36,7 @@ from kon.core.token_estimation import (
 )
 from kon.core.types import (
     AssistantMessage,
+    InstructionMessage,
     Message,
     StopReason,
     StreamDone,
@@ -997,7 +998,7 @@ class TestCompactionFailurePreservesSession:
         assert end_event.aborted is True
         assert end_event.reason
         # The failed iterative attempt still selected the compacted view + update prompt.
-        assert requests[-1][-1] == UserMessage(content=UPDATE_SUMMARIZATION_PROMPT)
+        assert requests[-1][-1] == InstructionMessage(content=UPDATE_SUMMARIZATION_PROMPT)
         assert "old question" not in str(requests[-1])
         assert session.entries == entries_before
         compaction_entries = [e for e in session.entries if isinstance(e, CompactionEntry)]
@@ -1050,7 +1051,7 @@ class TestCompactionFailurePreservesSession:
         with pytest.raises(RuntimeError, match="provider blew up"):
             await app._runtime.compact_now()
 
-        assert requests[-1][-1] == UserMessage(content=UPDATE_SUMMARIZATION_PROMPT)
+        assert requests[-1][-1] == InstructionMessage(content=UPDATE_SUMMARIZATION_PROMPT)
         assert session.entries == entries_before
         compaction_entries = [e for e in session.entries if isinstance(e, CompactionEntry)]
         assert len(compaction_entries) == 1
@@ -2413,7 +2414,7 @@ async def test_iterative_compaction_requests(
             assert fake_chat.errors == []
 
         prompt = SUMMARIZATION_PROMPT if step == 1 else UPDATE_SUMMARIZATION_PROMPT
-        assert requests[-1] == [*expected, user, reply, UserMessage(content=prompt)]
+        assert requests[-1] == [*expected, user, reply, InstructionMessage(content=prompt)]
         request_repr = str(requests[-1])
         for earlier in range(1, step):
             assert f"raw question {earlier}" not in request_repr
@@ -2445,7 +2446,7 @@ async def test_iterative_compaction_requests(
     question = UserMessage(content="What did we do so far?")
     session.append_message(question)
     await app._do_compact()
-    assert requests[-1] == [question, UserMessage(content=SUMMARIZATION_PROMPT)]
+    assert requests[-1] == [question, InstructionMessage(content=SUMMARIZATION_PROMPT)]
 
     # Navigating back to an ancestor before the first compaction also uses the
     # initial prompt with that branch's raw messages.
@@ -2453,7 +2454,11 @@ async def test_iterative_compaction_requests(
     session.move_to(first_leaf)
     await app._do_compact()
     assert fake_chat.errors == []
-    assert requests[-1] == [first_user, first_reply, UserMessage(content=SUMMARIZATION_PROMPT)]
+    assert requests[-1] == [
+        first_user,
+        first_reply,
+        InstructionMessage(content=SUMMARIZATION_PROMPT),
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -2529,10 +2534,11 @@ async def test_summary_request_budget_uses_calibrated_input(
         tools=tool_defs,
     )
     assert expected.max_tokens == remaining
-    # Active tools are budgeted into the calibration denominator/overhead even
-    # though the summary request itself sends tools=None. Dropping them would
-    # inflate the calibration scale on the unmeasured tail and tighten
-    # max_tokens, so the recorded value discriminates the wiring.
+    # Active tools are budgeted into the calibration denominator/overhead and
+    # sent on the first summary request; only the permitted tool-free retry
+    # drops them. Omitting them from budgeting would inflate the calibration
+    # scale on the unmeasured tail and tighten max_tokens, so the recorded
+    # value discriminates the wiring.
     no_tools = calculate_request_budget(
         active_entries=entries,
         view_messages=view,
@@ -2573,9 +2579,9 @@ async def test_summary_request_budget_uses_calibrated_input(
     assert len(requests) == 1
     messages, kwargs = requests[0]
     assert messages[:-1] == view
-    assert messages[-1] == UserMessage(content=prompt)
+    assert messages[-1] == InstructionMessage(content=prompt)
     assert kwargs["system_prompt"] == system
-    assert kwargs["tools"] is None
+    assert kwargs["tools"] == tool_defs
     assert kwargs["max_tokens"] == expected.max_tokens == remaining
     # tokens_before reports observed usage; max_tokens uses input_estimate.
     assert observed != expected.input_estimate
@@ -2771,7 +2777,7 @@ async def test_immediate_second_manual_compaction_reports_zero_but_still_clamps(
         system_prompt=app._agent.system_prompt,
         tools=None,
     )
-    assert requests[1][0][-1] == UserMessage(content=UPDATE_SUMMARIZATION_PROMPT)
+    assert requests[1][0][-1] == InstructionMessage(content=UPDATE_SUMMARIZATION_PROMPT)
     assert requests[1][1]["max_tokens"] == expected.max_tokens
     assert expected.max_tokens is not None
     # The larger update instruction tightens the second budget even though the
@@ -3334,7 +3340,7 @@ async def test_compaction_partition_and_saved_view(
         assert events[-1].type == "compaction_end" and not events[-1].aborted
     assert len(requests) == 1
     messages, kwargs = requests[0]
-    assert messages == [*selected, UserMessage(content=instruction)]
+    assert messages == [*selected, InstructionMessage(content=instruction)]
     assert kwargs["max_tokens"] == expected.max_tokens
     assert kwargs["tools"] is None
     assert session.session_file is not None
@@ -3531,7 +3537,7 @@ async def test_compaction_save_failure_during_tool_use_terminates_run(monkeypatc
     )
     assert request_messages == [
         *expected.retention.summary_messages,
-        UserMessage(content=expected.prompt),
+        InstructionMessage(content=expected.prompt),
     ]
     assert kwargs["system_prompt"] == "test"
     assert kwargs["tools"] is None
@@ -3589,7 +3595,7 @@ async def test_compaction_fallbacks_save_null_boundary(
     assert len(requests) == 1
     messages, kwargs = requests[0]
     assert messages[:-1] == view_before
-    assert messages[-1] == UserMessage(content=SUMMARIZATION_PROMPT)
+    assert messages[-1] == InstructionMessage(content=SUMMARIZATION_PROMPT)
     expected = calculate_request_budget(
         active_entries=entries_before,
         view_messages=view_before,

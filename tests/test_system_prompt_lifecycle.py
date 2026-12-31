@@ -348,7 +348,9 @@ async def test_handoff_builds_destination_prompt_once(tmp_path, prompt_counters,
 
     captured: dict[str, str | None] = {}
 
-    async def _fake_generate(messages, provider, system_prompt, query, max_tokens=None):
+    async def _fake_generate(
+        messages, provider, system_prompt, query, max_tokens=None, tools=None
+    ):
         captured["system_prompt"] = system_prompt
         return "Task: continue"
 
@@ -389,7 +391,9 @@ async def test_do_handoff_applies_destination_prompt_through_ui(
     loads.clear()
     builds.clear()
 
-    async def _fake_generate(messages, provider, system_prompt, query, max_tokens=None):
+    async def _fake_generate(
+        messages, provider, system_prompt, query, max_tokens=None, tools=None
+    ):
         return "Task: continue"
 
     monkeypatch.setattr(runtime_module, "generate_handoff_prompt", _fake_generate)
@@ -461,7 +465,9 @@ async def test_handoff_destination_save_failure_keeps_source(
     loads.clear()
     builds.clear()
 
-    async def _fake_generate(messages, provider, system_prompt, query, max_tokens=None):
+    async def _fake_generate(
+        messages, provider, system_prompt, query, max_tokens=None, tools=None
+    ):
         return "Task: continue"
 
     monkeypatch.setattr(runtime_module, "generate_handoff_prompt", _fake_generate)
@@ -505,7 +511,9 @@ async def test_handoff_source_link_failure_keeps_source(
     loads.clear()
     builds.clear()
 
-    async def _fake_generate(messages, provider, system_prompt, query, max_tokens=None):
+    async def _fake_generate(
+        messages, provider, system_prompt, query, max_tokens=None, tools=None
+    ):
         return "Task: continue"
 
     monkeypatch.setattr(runtime_module, "generate_handoff_prompt", _fake_generate)

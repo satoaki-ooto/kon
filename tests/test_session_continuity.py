@@ -22,6 +22,7 @@ from kon.core.handoff import HANDOFF_PROMPT_TEMPLATE
 from kon.core.token_estimation import ContextCalibration, calibrate_context, estimate_text_tokens
 from kon.core.types import (
     AssistantMessage,
+    InstructionMessage,
     StopReason,
     StreamDone,
     TextContent,
@@ -107,9 +108,11 @@ def _assert_turn_request(request: dict, messages: list, *, agent, tool_defs) -> 
     assert request["temperature"] is None
 
 
-def _assert_prompt_request(request: dict, messages: list, *, system_prompt: str, provider) -> None:
-    """Exact tools-less prompt request (summary or handoff) with bounded output."""
-    _assert_request(request, messages, tools=None, system_prompt=system_prompt)
+def _assert_prompt_request(
+    request: dict, messages: list, *, tools, system_prompt: str, provider
+) -> None:
+    """Exact prompt request (summary or handoff) with bounded output."""
+    _assert_request(request, messages, tools=tools, system_prompt=system_prompt)
     _assert_bounded_max_tokens(request, provider)
     assert request["temperature"] is None
 
@@ -180,9 +183,8 @@ def _assert_checkpoint(
 def _is_summary_request(request: dict) -> bool:
     messages = request["messages"]
     return (
-        request["tools"] is None
-        and bool(messages)
-        and isinstance(messages[-1], UserMessage)
+        bool(messages)
+        and isinstance(messages[-1], InstructionMessage)
         and messages[-1].content in (SUMMARIZATION_PROMPT, UPDATE_SUMMARIZATION_PROMPT)
     )
 
@@ -450,7 +452,8 @@ async def test_session_continuity_across_compaction_resume_and_handoff(
     instruction = UPDATE_SUMMARIZATION_PROMPT if prior_view else SUMMARIZATION_PROMPT
     _assert_prompt_request(
         summary_request,
-        [*prior_view, *old_pair, UserMessage(content=instruction)],
+        [*prior_view, *old_pair, InstructionMessage(content=instruction)],
+        tools=tool_defs,
         system_prompt=agent.system_prompt,
         provider=provider,
     )
@@ -509,7 +512,13 @@ async def test_session_continuity_across_compaction_resume_and_handoff(
     manual_request = provider.requests[6]
     _assert_prompt_request(
         manual_request,
-        [*auto_view, large_user, large_answer, UserMessage(content=UPDATE_SUMMARIZATION_PROMPT)],
+        [
+            *auto_view,
+            large_user,
+            large_answer,
+            InstructionMessage(content=UPDATE_SUMMARIZATION_PROMPT),
+        ],
+        tools=tool_defs,
         system_prompt=agent.system_prompt,
         provider=provider,
     )
@@ -608,16 +617,16 @@ async def test_session_continuity_across_compaction_resume_and_handoff(
     handoff_prompt = HANDOFF_PROMPT_TEMPLATE.format(query=HANDOFF_GOAL)
     _assert_prompt_request(
         handoff_request,
-        [*final_view, UserMessage(content=handoff_prompt)],
+        [*final_view, InstructionMessage(content=handoff_prompt)],
+        tools=tool_defs,
         system_prompt=pre_handoff_prompt,
         provider=provider,
     )
     assert sum(_is_summary_request(r) for r in provider.requests) == 2
     assert (
         sum(
-            r["tools"] is None
-            and r["messages"]
-            and isinstance(r["messages"][-1], UserMessage)
+            r["messages"]
+            and isinstance(r["messages"][-1], InstructionMessage)
             and r["messages"][-1].content == handoff_prompt
             for r in provider.requests
         )

@@ -1,4 +1,4 @@
-from ..core.types import Message, ToolDefinition, UserMessage
+from ..core.types import InstructionMessage, Message, ToolDefinition
 from ..llm.base import BaseProvider
 from .completion import generate_completed_text
 
@@ -50,7 +50,7 @@ async def generate_handoff_prompt(
     tools: list[ToolDefinition] | None = None,
 ) -> str:
     handoff_prompt = format_handoff_prompt(query)
-    handoff_messages: list[Message] = [*messages, UserMessage(content=handoff_prompt)]
+    handoff_messages: list[Message] = [*messages, InstructionMessage(content=handoff_prompt)]
 
     text = await generate_completed_text(
         provider,
