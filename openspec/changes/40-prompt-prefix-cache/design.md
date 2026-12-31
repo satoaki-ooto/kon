@@ -62,6 +62,8 @@ Retain `collect_completed_text` cleanup in `finally`, guaranteeing that the firs
 
 `generate_summary` and `generate_handoff_prompt` accept optional `tools: list[ToolDefinition] | None = None` and delegate to the shared helper. Preserve existing summary concatenation and handoff trimming behavior.
 
+Both append the final instruction as an `InstructionMessage`, a `UserMessage` subclass added in `src/kon/core/types.py`. It is used only for the final summary or handoff instruction in a request, is never persisted to the session, and is handled as a normal user message by every provider and the token estimator; only Anthropic-family conversion marks it for caching (D5).
+
 Include plain-text-only and no-tool-call instructions unconditionally in `SUMMARIZATION_PROMPT`, `UPDATE_SUMMARIZATION_PROMPT`, and `HANDOFF_PROMPT_TEMPLATE`, keeping rendered instructions consistent with budget calculations.
 
 ### D2. Preserve active tools and existing provider defaults
@@ -187,7 +189,7 @@ Split before sanitizing each resulting block.
 | Static | Sanitized static text | `{"type": "ephemeral"}` |
 | Dynamic | Sanitized dynamic text, when nonempty | Omitted |
 
-Preserve existing last-user-message caching. The normal request therefore contains two breakpoints and remains within the four-breakpoint limit.
+Preserve last-user-message caching for normal requests. When the converted request ends in a request-only `InstructionMessage`, additionally mark the nearest user-role entry preceding it — the previous tail — with the same final-entry cache rendering, so the serialized history through that entry equals the previous request that ended there. The total stays at most three breakpoints, including the static system block; Copilot-Anthropic and Azure inherit this rule.
 
 Single-string providers and session persistence continue consuming the deterministic joined string.
 
@@ -198,6 +200,7 @@ Single-string providers and session persistence continue consuming the determini
 - **Tool-free fallback.** Previously recorded tool exchanges remain in retry history, consistent with Phase 1 behavior.
 - **Concurrent resets.** In-place agent updates preserve existing running-turn prompt snapshots. Concurrent `/new` and `/clear` handling remains a separate follow-up.
 - **Retained suffix.** Anthropic history cache reuse can decrease when compaction excludes the latest turn. Preserve the tools and static-system boundary without resending retained messages.
+- **History hit after a tool-use turn.** Automatic compaction right after a tool-use turn marks the new tool result as the previous tail; the earlier breakpoint is then reached only through Anthropic's roughly 20-block lookback, the same reliance as a normal main-loop turn, so no worse than today. How Anthropic treats earlier-turn thinking blocks when it caches is unverified.
 - **Cache observability.** Offline tests verify request-prefix compatibility. Actual cache hits depend on provider-side eligibility and TTL.
 
 ## Dependencies and integration
@@ -206,4 +209,4 @@ WI1, WI2, and WI3 can run concurrently in separate worktrees from the exact comm
 
 WI2 retains optional tool defaults. WI3 temporarily uses a local join and literal Env heading. These boundaries allow each parallel WI to pass independently.
 
-WI4 runs serially after all three are integrated. It connects the shared prompt helpers and active tool definitions, updates cross-cutting assertions, and verifies the complete behavior.
+WI4 runs serially after all three are integrated. It connects the shared prompt helpers and active tool definitions, switches summary and handoff instructions to `InstructionMessage`, updates cross-cutting assertions, and verifies the complete behavior.

@@ -2,16 +2,17 @@
 
 ## Work Item Plan
 
-- **WI-1, WI-2, WI-3 (parallel)**: Three workstreams run concurrently in separate worktrees from the exact committed B1 specification SHA. WI-1 owns prompt splitting, Anthropic system-block rendering, and skill ordering; WI-2 owns the shared bounded completion recovery; WI-3 owns prompt construction and the reset lifecycle. File boundaries do not overlap, and WI-2's optional tool defaults plus WI-3's literal Env heading and local join keep each WI independently green.
-- **WI-4 (serial, B2-Int)**: Runs after WI-1, WI-2, and WI-3 are integrated. It wires the shared prompt helpers and active tool definitions through `loop.py` and `runtime.py`, updates cross-cutting assertions, and verifies the complete Issue #40 behavior.
+- **WI-1, WI-2, WI-3 (parallel)**: Three workstreams run concurrently in separate worktrees from the exact committed B1 specification SHA. WI-1 owns prompt splitting, Anthropic system-block and history cache-breakpoint rendering, the `InstructionMessage` type, and skill ordering; WI-2 owns the shared bounded completion recovery; WI-3 owns prompt construction and the reset lifecycle. File boundaries do not overlap, and WI-2's optional tool defaults plus WI-3's literal Env heading and local join keep each WI independently green.
+- **WI-4 (serial, B2-Int)**: Runs after WI-1, WI-2, and WI-3 are integrated. It wires the shared prompt helpers and active tool definitions through `loop.py` and `runtime.py`, switches summary and handoff instructions to `InstructionMessage`, updates cross-cutting assertions, and verifies the complete Issue #40 behavior.
 
-## 1. WI-1 — Prompt splitting, Anthropic rendering, and skill ordering
+## 1. WI-1 — Prompt splitting, Anthropic cache breakpoints, and skill ordering
 
 Dependencies: B1 specification SHA. Parallel with WI-2 and WI-3.
 
 Exclusive ownership:
 
 - `src/kon/core/system_prompt.py` — new
+- `src/kon/core/types.py` — `InstructionMessage` only
 - `src/kon/llm/providers/anthropic.py`
 - `src/kon/llm/providers/copilot_anthropic.py`
 - `src/kon/context/skills.py`
@@ -27,8 +28,11 @@ Do not modify `loop.py` or `runtime.py`.
 - [ ] 1.3 Reuse the helper from Copilot-Anthropic and preserve inherited Azure behavior and existing history caching.
 - [ ] 1.4 Sort directory traversal and final skill results deterministically while preserving collision precedence.
 - [ ] 1.5 Test round trips, embedded Env headings, legacy strings, missing markers, blank static content, and absent dynamic content.
-- [ ] 1.6 Capture actual Anthropic and Copilot-Anthropic request kwargs and assert block order, sanitization, cache placement, and at most four total breakpoints.
+- [ ] 1.6 Capture actual Anthropic and Copilot-Anthropic request kwargs and assert block order, sanitization, cache placement, and at most three total breakpoints.
 - [ ] 1.7 Test shuffled discovery and deterministic duplicate-name resolution. Verify lazy imports remain unaffected.
+- [ ] 1.8 Add `InstructionMessage(UserMessage)` in `src/kon/core/types.py`: a request-only final summary/handoff instruction that is never persisted and is handled as a normal user message by every provider and the token estimator.
+- [ ] 1.9 In `AnthropicProvider._convert_messages`, when the converted request ends in `InstructionMessage`, mark the instruction and the nearest preceding user-role entry (the previous tail) with the same final-entry cache rendering so the serialized history through that entry matches the previous request; Copilot-Anthropic and Azure inherit, and total breakpoints stay at three or fewer.
+- [ ] 1.10 Cover the history-breakpoint scenarios in `tests/llm/test_anthropic_provider.py` by constructing `InstructionMessage` directly: exact serialized prefix through the previous tail after a `STOP` turn, stability across many turns, a dropped empty assistant entry, unchanged normal requests, and the three-breakpoint ceiling.
 
 検証:
 
@@ -49,7 +53,7 @@ Exclusive ownership:
 - `src/kon/core/handoff.py`
 - `tests/test_summary_tool_retry.py` — new
 
-Do not modify `loop.py`, `runtime.py`, `tests/test_handoff.py`, or `tests/test_compaction.py`.
+Do not modify `loop.py`, `runtime.py`, `tests/test_handoff.py`, or `tests/test_compaction.py`. Keep appending a plain `UserMessage` for the summary and handoff instruction; WI-4 switches the constructor to `InstructionMessage` after integration.
 
 - [ ] 2.1 Introduce `RetryableCompletionError` for terminal `TOOL_USE`, terminal `STOP` after any tool event (`ToolCallStart`/`ToolCallDelta`, an effective `TOOL_USE`), and blank terminal `STOP` only.
 - [ ] 2.2 Implement `generate_completed_text` with one tool-free fallback, unchanged request inputs, and no tool-choice override.
@@ -114,10 +118,13 @@ Integration ownership:
 
 - `src/kon/loop.py`
 - `src/kon/runtime.py`
+- `src/kon/core/compaction.py` — instruction constructor only
+- `src/kon/core/handoff.py` — instruction constructor only
 - `tests/test_handoff.py`
 - `tests/test_context_window_override.py`
 - `tests/test_session_continuity.py`
-- `tests/test_compaction.py` — the seven `tools` assertions and their comment only
+- `tests/test_compaction.py` — the seven `tools` assertions, their comment, and the ten instruction-message assertions only
+- `tests/llm/test_prefix_payload.py` — new
 - Cross-WI offline integration coverage
 
 - [ ] 4.1 Replace WI-3's temporary literal heading and local join with WI-1's `ENV_HEADING` and `join_system_prompt`.
@@ -129,14 +136,17 @@ Integration ownership:
 - [ ] 4.7 Verify fallback failure leaves automatic compaction aborted, manual compaction unsuccessful, and handoff source history, links, active prompt, and context unchanged.
 - [ ] 4.8 Exercise the real prompt builder through both Anthropic payload paths. Assert date and Git content occur exclusively in the dynamic block for newly generated prompts.
 - [ ] 4.9 Reproduce Issue #40 offline with active tools and changed project instructions. Confirm first-call tool definitions and synchronized header and agent prompts.
-- [ ] 4.10 Run complete regression checks and strict OpenSpec validation. Record completed task checkboxes only during integration.
-- [ ] 4.11 Update only the seven `kwargs["tools"] is None` assertions (currently at lines 2578, 2651, 2722, 2807, 3339, 3537, 3604) and the stale budgeting comment (~2533-2536) in `tests/test_compaction.py`: expect the active `tool_defs` where tools are configured and keep `None` for genuinely tool-free calls.
+- [ ] 4.10 Switch the summary and handoff instruction constructors in `src/kon/core/compaction.py` and `src/kon/core/handoff.py` from `UserMessage` to `InstructionMessage`.
+- [ ] 4.11 Update the 23 request assertions that expect the final instruction as `UserMessage` to expect `InstructionMessage`: ten in `tests/test_compaction.py` (lines 1000, 1053, 2416, 2448, 2456, 2576, 2774, 3337, 3534, 3592), six in `tests/test_context_window_override.py` (lines 153, 191, 238, 327, 401, 443), three in `tests/test_session_continuity.py` (lines 453, 512, 611), and four in `tests/test_handoff.py` (lines 563, 594, 792, 1067).
+- [ ] 4.12 Add `tests/llm/test_prefix_payload.py` end-to-end coverage proving instruction requests mark the instruction and the previous tail so the serialized history through that entry matches the previous request.
+- [ ] 4.13 Run complete regression checks and strict OpenSpec validation. Record completed task checkboxes only during integration.
+- [ ] 4.14 Update only the seven `kwargs["tools"] is None` assertions (currently at lines 2578, 2651, 2722, 2807, 3339, 3537, 3604) and the stale budgeting comment (~2533-2536) in `tests/test_compaction.py`: expect the active `tool_defs` where tools are configured and keep `None` for genuinely tool-free calls.
 
 検証:
 
 ```sh
 mise run format
-mise run test tests/test_summary_tool_retry.py tests/test_system_prompt_split.py tests/test_system_prompt_lifecycle.py tests/test_compaction.py tests/test_compaction_preparation.py tests/test_handoff.py tests/test_context_window_override.py tests/test_session_continuity.py tests/llm/test_anthropic_provider.py tests/llm/test_copilot_anthropic_system.py
+mise run test tests/test_summary_tool_retry.py tests/test_system_prompt_split.py tests/test_system_prompt_lifecycle.py tests/test_compaction.py tests/test_compaction_preparation.py tests/test_handoff.py tests/test_context_window_override.py tests/test_session_continuity.py tests/llm/test_anthropic_provider.py tests/llm/test_copilot_anthropic_system.py tests/llm/test_prefix_payload.py
 mise run check
 openspec validate 40-prompt-prefix-cache --strict
 ```
