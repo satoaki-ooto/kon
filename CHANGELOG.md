@@ -6,6 +6,17 @@ All notable changes to this project will be documented in this file.
 
 - No changes yet.
 
+## 27.1.1.0 - 2027-01-01
+
+### Added
+
+- Split system prompts into static and dynamic sections and mark Anthropic cache breakpoints to improve prompt prefix reuse (#40, #98).
+- Include active tools in compaction and handoff requests, with a single tool-free retry when generation fails (#98).
+
+### Fixed
+
+- Preserve completed replies and compaction interrupts when generation retries or provider cleanup fails (#98).
+
 ## 26.12.31.0 - 2026-12-31
 
 ### Added
