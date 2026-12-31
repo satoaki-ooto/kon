@@ -29,6 +29,8 @@ from kon.loop import build_system_prompt
 from kon.runtime import ConversationRuntime
 from kon.session import CustomMessageEntry, Session
 from kon.tools import ReadTool, get_tool_definitions
+from kon.ui.app import Kon
+from kon.ui.autocomplete import SlashCommand
 from kon.ui.commands import CommandsMixin
 
 
@@ -82,7 +84,26 @@ class _FakeStatusLine:
         self.reset_calls += 1
 
 
+class _FakeAgent:
+    """Agent stand-in recording apply_context calls."""
+
+    def __init__(self, session: Session) -> None:
+        self.system_prompt = "system"
+        self.session = session
+        self.context = SimpleNamespace(agents_files=[], skills=[])
+        self.context_calls: list[tuple[Any, str]] = []
+
+    def apply_context(self, context: Any, system_prompt: str) -> None:
+        self.context = context
+        self.system_prompt = system_prompt
+        self.context_calls.append((context, system_prompt))
+
+
 class _TestCommandsApp(CommandsMixin):
+    # Exercise the real slash-command sync against the recording input box.
+    _registered_slash_skills: Any = Kon._registered_slash_skills
+    _sync_slash_commands: Any = Kon._sync_slash_commands
+
     def __init__(
         self,
         session: Session,
@@ -91,20 +112,16 @@ class _TestCommandsApp(CommandsMixin):
         input_box,
         info_bar: _FakeInfoBar | None = None,
         status_line: _FakeStatusLine | None = None,
+        cwd: str = "/test/project",
     ) -> None:
-        self._cwd = "/test/project"
+        self._cwd = cwd
         self._thinking_level = "high"
         self._model = "mock-model"
         self._model_provider = "mock"
         self._api_key = None
         self._provider = provider
         self._session = session
-        self._agent = SimpleNamespace(
-            system_prompt="system",
-            session=session,
-            context=SimpleNamespace(agents_files=[], skills=[]),
-            reload_context=lambda: None,
-        )
+        self._agent = _FakeAgent(session)
         self._is_running = False
         self._tools = []
         self._runtime = ConversationRuntime(
@@ -145,9 +162,6 @@ class _TestCommandsApp(CommandsMixin):
         self._provider = self._runtime.provider
         self._session = self._runtime.session
         self._agent = self._runtime.agent
-
-    def _sync_slash_commands(self) -> None:
-        return None
 
     def _render_session_entries(self, session: Session) -> None:
         return None
@@ -191,6 +205,8 @@ class _FakeInput:
         self.cleared = False
         self.inserted = ""
         self.focused = False
+        self.commands: list[SlashCommand] = []
+        self.commands_calls: list[list[SlashCommand]] = []
 
     def clear(self) -> None:
         self.cleared = True
@@ -200,6 +216,10 @@ class _FakeInput:
 
     def focus(self) -> None:
         self.focused = True
+
+    def set_commands(self, commands: list[SlashCommand]) -> None:
+        self.commands = commands
+        self.commands_calls.append(commands)
 
 
 @pytest.mark.asyncio
@@ -1166,3 +1186,37 @@ def test_clear_conversation_creates_session_with_persisted_system_prompt(monkeyp
     assert app._session is not None
     assert captured["system_prompt"] == build_system_prompt("/test/project", tools=[])
     assert app._session.system_prompt == captured["system_prompt"]
+
+
+def test_clear_conversation_registers_skill_added_after_startup(tmp_path):
+    workdir = tmp_path / "project"
+    workdir.mkdir()
+
+    session = Session.in_memory(str(workdir), provider="mock", model_id="mock-model")
+    provider = MockProvider()
+    chat = _FakeChat()
+    input_box = _FakeInput()
+    app = _TestCommandsApp(
+        session=session, provider=provider, chat=chat, input_box=input_box, cwd=str(workdir)
+    )
+
+    app._sync_slash_commands()
+    assert all(cmd.name != "late-skill" for cmd in input_box.commands)
+
+    skill_dir = workdir / ".agents" / "skills" / "late-skill"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\n"
+        "name: late-skill\n"
+        "description: Skill registered after startup\n"
+        "register_cmd: true\n"
+        "---\n"
+        "\n"
+        "Do the late thing.\n",
+        encoding="utf-8",
+    )
+
+    app._clear_conversation()
+
+    assert any(cmd.name == "late-skill" and cmd.is_skill for cmd in input_box.commands)
+    assert input_box.commands_calls

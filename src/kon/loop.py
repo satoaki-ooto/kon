@@ -56,12 +56,12 @@ def build_system_prompt(
     cwd: str, context: Context | None = None, tools: Sequence[BaseTool] | None = None
 ) -> str:
     now = datetime.now()
-    date_time = now.strftime("%A, %B %d, %Y at %I:%M %p %Z").strip()
+    date = now.strftime("%A, %Y-%m-%d")
 
     if context is None:
         context = Context.load(cwd)
 
-    prompt = kon_config.llm.system_prompt.content
+    static = kon_config.llm.system_prompt.content
 
     if tools:
         guidelines: list[str] = []
@@ -73,23 +73,22 @@ def build_system_prompt(
                 guidelines.append(guideline)
                 seen_guidelines.add(guideline)
         if guidelines:
-            prompt += "\n\n# Tool usage\n\n- " + "\n- ".join(guidelines)
+            static += "\n\n# Tool usage\n\n- " + "\n- ".join(guidelines)
 
     if context.agents_files:
-        prompt += "\n\n" + formatted_agent_mds(context.agents_files)
+        static += "\n\n" + formatted_agent_mds(context.agents_files)
 
     if context.skills:
-        prompt += "\n\n" + formatted_skills(context.skills)
+        static += "\n\n" + formatted_skills(context.skills)
+
+    dynamic = f"# Env\n\nCurrent date: {date}\nCurrent working directory: {cwd}"
 
     if kon_config.llm.system_prompt.git_context:
         git_context = formatted_git_context(cwd)
         if git_context:
-            prompt += "\n\n" + git_context
+            dynamic += "\n\n" + git_context
 
-    prompt += f"\n\n# Env\n\nCurrent date and time: {date_time}"
-    prompt += f"\nCurrent working directory: {cwd}"
-
-    return prompt
+    return "\n\n".join(part for part in (static, dynamic) if part)
 
 
 @dataclass
@@ -128,9 +127,9 @@ class Agent:
     def system_prompt(self) -> str:
         return self._system_prompt
 
-    def reload_context(self) -> None:
-        self._context = Context.load(self._cwd)
-        self._system_prompt = build_system_prompt(self._cwd, self._context, tools=self.tools)
+    def apply_context(self, context: Context, system_prompt: str) -> None:
+        self._context = context
+        self._system_prompt = system_prompt
 
     @property
     def messages(self) -> list[Message]:

@@ -1,3 +1,6 @@
+import re
+from datetime import datetime
+
 from kon import Config, reset_config, set_config
 from kon.context import Context
 from kon.loop import build_system_prompt
@@ -36,6 +39,34 @@ def test_system_prompt_includes_guidelines():
 def test_system_prompt_includes_cwd():
     prompt = build_system_prompt("/test/dir", Context("/test/dir"))
     assert "/test/dir" in prompt
+
+
+def test_system_prompt_env_block_uses_day_precision_date():
+    prompt = build_system_prompt("/test/dir", Context("/test/dir"))
+
+    assert re.search(r"^Current date: \w+, \d{4}-\d{2}-\d{2}$", prompt, re.MULTILINE)
+    assert "Current date and time" not in prompt
+    assert "Current working directory: /test/dir" in prompt
+
+
+def test_system_prompt_is_stable_within_a_day(monkeypatch):
+    class _ControlledDateTime:
+        current = datetime(2026, 3, 4, 10, 30)
+
+        @classmethod
+        def now(cls):
+            return cls.current
+
+    monkeypatch.setattr("kon.loop.datetime", _ControlledDateTime)
+
+    first = build_system_prompt("/test/dir", Context("/test/dir"))
+    _ControlledDateTime.current = datetime(2026, 3, 4, 10, 45)
+    second = build_system_prompt("/test/dir", Context("/test/dir"))
+    assert first == second
+
+    _ControlledDateTime.current = datetime(2026, 3, 5, 10, 30)
+    third = build_system_prompt("/test/dir", Context("/test/dir"))
+    assert third != first
 
 
 def test_system_prompt_excludes_git_context_by_default(monkeypatch):

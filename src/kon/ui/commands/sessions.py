@@ -27,6 +27,8 @@ class SessionCommands(CommandSupport):
         if self._runtime.session:
             self._runtime.new_session()
             self._sync_runtime_state()
+            if self._runtime.agent is not None:
+                self._sync_slash_commands()
             info_bar = self.query_one("#info-bar", InfoBar)
             info_bar.set_tokens(0, 0, 0, 0)
             info_bar.set_file_changes({})
@@ -58,7 +60,6 @@ class SessionCommands(CommandSupport):
 
         chat.add_session_info(getattr(self, "VERSION", ""))
 
-        self._runtime.reload_context()
         self._sync_runtime_state()
         if self._runtime.agent is not None:
             self._sync_slash_commands()
