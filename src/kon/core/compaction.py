@@ -13,7 +13,6 @@ Overflow formula:
 
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import Protocol
 
 from ..core.types import (
     AssistantMessage,
@@ -84,27 +83,6 @@ obsolete details.
 
 When constructing the updated summary, try to stick to this template:
 {_SUMMARY_TEMPLATE}"""
-
-
-@dataclass(frozen=True)
-class CompactionInput:
-    messages: list[Message]
-    prompt: str
-    is_update: bool
-
-
-class _CompactionSession(Protocol):
-    @property
-    def messages(self) -> list[Message]: ...
-
-    @property
-    def has_compaction(self) -> bool: ...
-
-
-def prepare_compaction_input(session: _CompactionSession) -> CompactionInput:
-    is_update = session.has_compaction
-    prompt = UPDATE_SUMMARIZATION_PROMPT if is_update else SUMMARIZATION_PROMPT
-    return CompactionInput(messages=session.messages, prompt=prompt, is_update=is_update)
 
 
 # Margin reserved on top of the estimated summary input strictly for

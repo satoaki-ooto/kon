@@ -95,23 +95,12 @@ Both paths SHALL use one active view and one whole-turn plan from the configured
 - **WHEN** manual compaction succeeds in memory with automatic continue configured
 - **THEN** the confirmed in-memory append exposes the summary pair and planned suffix with no continuation or file write
 
-### Requirement: Apply only to the original session and active leaf
-Both paths SHALL capture session identity and active leaf ID at preparation and verify both immediately before applying the plan. If either differs, the attempt SHALL discard the result without appending a compaction or continuation to either session, including for a null boundary.
-
-#### Scenario: New message or branch navigation during generation
-- **WHEN** a user appends a prompt or navigates to a different leaf while the summary stream is paused and generation then completes successfully
-- **THEN** the intervening state and log remain intact, manual compaction raises an explicit changed-leaf error and automatic compaction emits one aborted end with the original tokens_before, summary=None and a stale-plan reason, leaving did_compact false
-
-#### Scenario: Session replacement with the same leaf ID
-- **WHEN** either caller switches to a different session object with the same leaf ID during generation
-- **THEN** neither session receives any entry from the attempt, manual compaction raises an explicit session-change error and automatic compaction ends aborted with the original tokens_before, summary=None and a session-change reason
-
 ### Requirement: Apply failures stop at the last confirmed entry
-Automatic compaction SHALL close the phase exactly once with the original token count, reporting the confirmed summary only on success. It SHALL report save and continuation failures as fatal errors and stop without another turn or compaction attempt. Manual save failure SHALL propagate.
+Automatic compaction SHALL close the phase exactly once with the original token count. It SHALL report save and continuation failures as fatal errors and stop without another turn or compaction attempt. Manual save failure SHALL propagate.
 
 #### Scenario: Automatic compaction save fails even during tool use
 - **WHEN** automatic compaction emits `CompactionStartEvent` and a valid summary fails to save
-- **THEN** the next events in order are `CompactionEndEvent(aborted=True, tokens_before=tokens_before, summary=None)` with the failure reason, `ErrorEvent` reporting the persistence error and `AgentEndEvent(stop_reason=StopReason.ERROR)`
+- **THEN** the next events in order are `CompactionEndEvent(aborted=True, tokens_before=tokens_before)` with the failure reason, `ErrorEvent` reporting the persistence error and `AgentEndEvent(stop_reason=StopReason.ERROR)`
 - **AND** `did_compact=False`, the previous view remains active and neither compaction nor continuation is appended
 
 #### Scenario: Manual compaction save fails
@@ -120,7 +109,7 @@ Automatic compaction SHALL close the phase exactly once with the original token 
 
 #### Scenario: Confirmation precedes the continuation attempt
 - **WHEN** automatic compaction confirms the new entry after `CompactionStartEvent`
-- **THEN** it immediately marks `did_compact=True` and reports `CompactionEndEvent(aborted=False, tokens_before=tokens_before, summary=summary)` with the saved text before any continuation attempt
+- **THEN** it immediately marks `did_compact=True` and reports `CompactionEndEvent(aborted=False, tokens_before=tokens_before)` before any continuation attempt
 - **AND** only continue mode then attempts the continuation
 
 #### Scenario: Continuation fails after confirmation

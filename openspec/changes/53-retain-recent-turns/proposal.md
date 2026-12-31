@@ -7,7 +7,7 @@ Issue #53 completes C3a of #39. Both compaction paths still send every active me
 ## What Changes
 
 - Prepare one shared request from the active view, using full-view calibration and the existing whole-turn selection. Charge only the prefix, overhead and exact instruction.
-- Reject a changed session or active leaf before saving. Validate one response and confirm the summary and planned boundary together. Preserve retained turns exactly once on reload.
+- Validate one response and confirm the summary and planned boundary together. Preserve retained turns exactly once on reload.
 - Close the automatic compaction phase exactly once. Report save failure as aborted and confirmation as successful before attempting continuation. Keep pause, manual behavior and the small-window guard.
 
 ## Capabilities
@@ -23,7 +23,7 @@ None.
 
 ## Impact
 
-- `src/kon/core/compaction.py`, `src/kon/loop.py`, `src/kon/runtime.py`, `src/kon/events.py` (optional summary on the end event) and `src/kon/session.py`.
+- `src/kon/core/compaction.py`, `src/kon/loop.py`, `src/kon/runtime.py` and `src/kon/session.py`.
 - Offline provider, reload, fault injection and window regressions in `tests/test_compaction_preparation.py`, `tests/test_compaction.py`, `tests/test_session_persistence.py` and `tests/test_context_window_override.py`.
 - Existing configuration, session schema and provider interfaces remain compatible.
 

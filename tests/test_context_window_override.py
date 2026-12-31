@@ -20,6 +20,7 @@ from kon.core.types import (
 from kon.events import AgentEndEvent, CompactionEndEvent, TurnEndEvent
 from kon.llm.models import get_model
 from kon.runtime import ConversationRuntime
+from kon.session import CompactionEntry
 
 
 @pytest.fixture
@@ -339,3 +340,67 @@ async def test_run_auto_compaction_pause_and_continue_modes(make_runtime, monkey
     else:
         assert end.total_turns == 2
         assert has_continuation
+
+
+@pytest.mark.asyncio
+async def test_compact_now_retention_follows_switched_model_window(make_runtime, monkeypatch):
+    # keep_recent_tokens=5000 makes the retention budget window-dependent: the
+    # small default window keeps nothing while the switched catalog model's
+    # larger window retains the newest whole turn.
+    monkeypatch.setattr(kon_config.compaction, "keep_recent_tokens", 5000)
+    monkeypatch.setattr(kon_config.agent, "default_context_window", 8192)
+
+    def seed(session):
+        session.append_message(UserMessage(content="x" * 80_000))
+        session.append_message(AssistantMessage(content=[TextContent(text="old")]))
+        session.append_message(UserMessage(content="y" * 8_000))
+        session.append_message(AssistantMessage(content=[TextContent(text="mid")]))
+        recent_id = session.append_message(UserMessage(content="z" * 16_000))
+        session.append_message(
+            AssistantMessage(content=[TextContent(text="new")], usage=Usage(input_tokens=100))
+        )
+        return recent_id
+
+    rt = make_runtime(None, "local-model", "openai")
+    agent = _prepared(rt)
+    assert rt.session is not None and agent is not None
+    recent_id = seed(rt.session)
+    target = get_model("deepseek-flash", "deepseek")
+    assert target is not None
+    rt.switch_model(target)
+    assert rt._resolve_context_window() == target.context_window
+
+    requests = []
+
+    async def record(messages, **kwargs):
+        requests.append(messages)
+        return scripted_stream(TextPart(text="sum"), StreamDone(stop_reason=StopReason.STOP))
+
+    monkeypatch.setattr(rt.provider, "stream", record)
+    await rt.compact_now()
+
+    assert len(requests) == 1
+    request_text = str(requests[0])
+    # The pre-cut prefix is summarized while the retained newest turn is
+    # excluded from the request and saved as the compaction boundary.
+    assert "x" * 80_000 in request_text
+    assert "y" * 8_000 in request_text
+    assert "z" * 16_000 not in request_text
+    entry = next(e for e in reversed(rt.session.active_entries) if isinstance(e, CompactionEntry))
+    assert entry.kept_from_entry_id == recent_id
+
+    # The same history under the small default window keeps nothing and sends
+    # the full view to the summarizer.
+    rt_small = make_runtime(None, "local-model", "openai")
+    _prepared(rt_small)
+    assert rt_small.session is not None
+    seed(rt_small.session)
+    view_before = rt_small.session.messages
+    monkeypatch.setattr(rt_small.provider, "stream", record)
+    await rt_small.compact_now()
+
+    assert requests[-1][:-1] == view_before
+    entry = next(
+        e for e in reversed(rt_small.session.active_entries) if isinstance(e, CompactionEntry)
+    )
+    assert entry.kept_from_entry_id is None
