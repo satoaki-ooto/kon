@@ -12,14 +12,19 @@ uv sync --group dev
 hk install --mise
 
 if command -v gh >/dev/null 2>&1; then
-  origin_url="$(git config --get remote.origin.url 2>/dev/null || true)"
-  if [ -z "$origin_url" ]; then
-    origin_url="$(git remote get-url origin 2>/dev/null || true)"
+  origin_slug=""
+  configured_url="$(git config --get-all remote.origin.url 2>/dev/null | sed -n '1p' || true)"
+  expanded_url="$(git remote get-url origin 2>/dev/null || true)"
+  for origin_url in "$configured_url" "$expanded_url"; do
+    [ -n "$origin_url" ] || continue
+    slug="$(printf '%s' "$origin_url" | sed -nE 's#^(git@github\.com:|(https?|ssh|git)://([^/@]+@)?github\.com(:[0-9]+)?/)([^/]+/[^/]+)#\5#p')"
+    slug="${slug%/}"
+    slug="${slug%.git}"
+    case "$slug" in
+      */*) origin_slug="$slug"; break ;;
+    esac
+  done
+  if [ -n "$origin_slug" ]; then
+    gh repo set-default "$origin_slug" || echo "Warning: failed to set gh default repository" >&2
   fi
-  origin_slug="$(printf '%s' "$origin_url" | sed -nE 's#^(git@github\.com:|(https?|ssh|git)://([^/@]+@)?github\.com(:[0-9]+)?/)([^/]+/[^/]+)#\5#p')"
-  origin_slug="${origin_slug%/}"
-  origin_slug="${origin_slug%.git}"
-  case "$origin_slug" in
-    */*) gh repo set-default "$origin_slug" || echo "Warning: failed to set gh default repository" >&2 ;;
-  esac
 fi
