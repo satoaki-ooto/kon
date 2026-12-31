@@ -118,6 +118,14 @@ class UserMessage(BaseModel):
     content: str | list[TextContent | ImageContent]
 
 
+class InstructionMessage(UserMessage):
+    """Request-only instruction appended after history for text generation.
+
+    Never persisted to the session; providers and the token estimator handle
+    it as a normal user message.
+    """
+
+
 class AssistantMessage(BaseModel):
     role: Literal["assistant"] = "assistant"
     content: list[TextContent | ThinkingContent | ToolCall]

@@ -11,6 +11,7 @@ from kon.core.compaction import (
 )
 from kon.core.types import (
     AssistantMessage,
+    InstructionMessage,
     StopReason,
     StreamDone,
     TextContent,
@@ -150,7 +151,7 @@ async def test_small_window_does_not_loop(
     expected_prompt = UPDATE_SUMMARIZATION_PROMPT if seeded else SUMMARIZATION_PROMPT
     assert len(requests) == compactions
     if compactions:
-        assert requests[0][-1] == UserMessage(content=expected_prompt)
+        assert requests[0][-1] == InstructionMessage(content=expected_prompt)
         if seeded:
             # Iterative compaction excludes discarded raw text.
             assert UserMessage(content="discarded") not in requests[0]
@@ -188,7 +189,7 @@ async def test_small_window_tool_use_does_not_compact_every_turn(
 
     expected_prompt = UPDATE_SUMMARIZATION_PROMPT if seeded else SUMMARIZATION_PROMPT
     assert len(requests) == 1
-    assert requests[0][-1] == UserMessage(content=expected_prompt)
+    assert requests[0][-1] == InstructionMessage(content=expected_prompt)
     if seeded:
         assert UserMessage(content="discarded") not in requests[0]
     # Exhausted small windows leave max_tokens unset (provider default).
@@ -235,7 +236,7 @@ async def test_aborted_compaction_does_not_suppress_subsequent_retry(
     expected_prompt = UPDATE_SUMMARIZATION_PROMPT if seeded else SUMMARIZATION_PROMPT
     assert len(requests) == 2
     for request in requests:
-        assert request[-1] == UserMessage(content=expected_prompt)
+        assert request[-1] == InstructionMessage(content=expected_prompt)
         if seeded:
             assert UserMessage(content="discarded") not in request
 
@@ -324,7 +325,7 @@ async def test_run_auto_compaction_pause_and_continue_modes(make_runtime, monkey
     assert compactions[0].aborted is False
     # Still-overflowing follow-up turn must not trigger a second compaction.
     assert len(requests) == 1
-    assert requests[0][-1] == UserMessage(content=UPDATE_SUMMARIZATION_PROMPT)
+    assert requests[0][-1] == InstructionMessage(content=UPDATE_SUMMARIZATION_PROMPT)
     assert UserMessage(content="discarded") not in requests[0]
 
     end = events[-1]
@@ -398,7 +399,7 @@ async def test_compact_now_retention_follows_switched_model_window(make_runtime,
     assert expected.retention.kept_from_entry_id == recent_id
     assert request_messages == [
         *expected.retention.summary_messages,
-        UserMessage(content=expected.prompt),
+        InstructionMessage(content=expected.prompt),
     ]
     assert kwargs["system_prompt"] == agent.system_prompt
     assert kwargs["tools"] is None
@@ -440,7 +441,7 @@ async def test_compact_now_retention_follows_switched_model_window(make_runtime,
     assert expected_small.retention.kept_from_entry_id is None
     assert messages_small == [
         *expected_small.retention.summary_messages,
-        UserMessage(content=expected_small.prompt),
+        InstructionMessage(content=expected_small.prompt),
     ]
     assert kwargs_small["system_prompt"] == agent_small.system_prompt
     assert kwargs_small["tools"] is None

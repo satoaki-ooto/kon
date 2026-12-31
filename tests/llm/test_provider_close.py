@@ -1,9 +1,11 @@
 import asyncio
+from types import SimpleNamespace
+from typing import Any
 
 import httpx2
 import pytest
 
-from kon.core.types import TextPart, UserMessage
+from kon.core.types import StopReason, StreamDone, StreamError, TextPart, UserMessage
 from kon.llm.base import BaseProvider, LLMStream, ProviderConfig
 from kon.llm.oauth.xai import XaiCredentials
 from kon.llm.providers.anthropic import AnthropicProvider
@@ -214,23 +216,44 @@ async def test_stream_setup_failure_releases_retirement_reference():
 
 
 class _FakeResponseStream:
+    def __init__(
+        self, events: list[Any] | None = None, *, close_error: Exception | None = None
+    ) -> None:
+        self._events = list(events or [])
+        self.close_calls = 0
+        self.close_error = close_error
+
     def __aiter__(self):
-        return self
+        return self._iterate()
+
+    async def _iterate(self):
+        for event in self._events:
+            yield event
 
     async def __anext__(self):
         raise StopAsyncIteration
 
+    async def close(self) -> None:
+        self.close_calls += 1
+        if self.close_error is not None:
+            raise self.close_error
+
 
 class _FakeResponses:
+    def __init__(self, stream: _FakeResponseStream) -> None:
+        self._stream = stream
+        self.create_calls = 0
+
     async def create(self, **params):
-        return _FakeResponseStream()
+        self.create_calls += 1
+        return self._stream
 
 
 class _FakeClient:
-    def __init__(self, **kwargs):
+    def __init__(self, stream: _FakeResponseStream | None = None, **kwargs):
         self.close_calls = 0
         self.kwargs = kwargs
-        self.responses = _FakeResponses()
+        self.responses = _FakeResponses(stream if stream is not None else _FakeResponseStream())
 
     async def close(self) -> None:
         self.close_calls += 1
@@ -319,3 +342,94 @@ async def test_xai_closes_replaced_client_only_after_streams_drain(monkeypatch):
     await provider.aclose()
     assert clients[0].close_calls == 1
     assert clients[1].close_calls == 1
+
+
+def _completed_event(response_id: str = "resp-1") -> SimpleNamespace:
+    return SimpleNamespace(
+        type="response.completed",
+        response=SimpleNamespace(status="completed", usage=None, id=response_id),
+    )
+
+
+def _error_event() -> SimpleNamespace:
+    return SimpleNamespace(type="error", code=500, message="boom")
+
+
+def _responses_provider(stream: _FakeResponseStream, monkeypatch) -> OpenAIResponsesProvider:
+    client = _FakeClient(stream)
+    provider = OpenAIResponsesProvider(
+        ProviderConfig(api_key="test", provider="openai-responses", model="gpt-5")
+    )
+    monkeypatch.setattr(provider, "_get_client", lambda: client)
+    return provider
+
+
+@pytest.mark.asyncio
+async def test_responses_stream_closes_sdk_stream_after_stream_done(monkeypatch):
+    stream = _FakeResponseStream([_completed_event()])
+    provider = _responses_provider(stream, monkeypatch)
+
+    llm_stream = await provider.stream([UserMessage(content="hi")])
+    parts = [part async for part in llm_stream]
+    await llm_stream.aclose()
+
+    assert isinstance(parts[-1], StreamDone)
+    assert parts[-1].stop_reason == StopReason.STOP
+    assert stream.close_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_responses_stream_closes_sdk_stream_on_error(monkeypatch):
+    stream = _FakeResponseStream([_error_event()])
+    provider = _responses_provider(stream, monkeypatch)
+
+    llm_stream = await provider.stream([UserMessage(content="hi")])
+    parts = [part async for part in llm_stream]
+    await llm_stream.aclose()
+
+    assert isinstance(parts[-1], StreamError)
+    assert stream.close_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_responses_stream_closes_sdk_stream_before_iteration(monkeypatch):
+    stream = _FakeResponseStream([_completed_event()])
+    provider = _responses_provider(stream, monkeypatch)
+
+    llm_stream = await provider.stream([UserMessage(content="hi")])
+    await llm_stream.aclose()
+
+    # The async generator's finally cannot run before its first iteration, so
+    # closing the SDK stream directly is the only way to release the response.
+    assert stream.close_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_responses_close_error_after_normal_exhaustion_does_not_lose_reply(monkeypatch):
+    stream = _FakeResponseStream([_completed_event()], close_error=RuntimeError("close failed"))
+    provider = _responses_provider(stream, monkeypatch)
+
+    llm_stream = await provider.stream([UserMessage(content="hi")])
+    parts = [part async for part in llm_stream]
+
+    # A normal finish means every event was delivered; the close failure is
+    # cleanup-only and must not discard the complete reply.
+    assert isinstance(parts[-1], StreamDone)
+    assert parts[-1].stop_reason == StopReason.STOP
+    assert stream.close_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_responses_close_error_on_early_aclose_surfaces(monkeypatch):
+    stream = _FakeResponseStream([_completed_event()], close_error=RuntimeError("close failed"))
+    provider = _responses_provider(stream, monkeypatch)
+
+    llm_stream = await provider.stream([UserMessage(content="hi")])
+    done = await llm_stream.__anext__()
+    assert isinstance(done, StreamDone)
+
+    # The consumer closed the stream early (GeneratorExit), so the close
+    # failure surfaces to let callers refuse a retry on an unconfirmed close.
+    with pytest.raises(RuntimeError, match="close failed"):
+        await llm_stream.aclose()
+    assert stream.close_calls == 1

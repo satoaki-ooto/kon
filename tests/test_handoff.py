@@ -12,6 +12,7 @@ from kon.core.compaction import calculate_request_budget
 from kon.core.handoff import format_handoff_prompt, generate_handoff_prompt
 from kon.core.types import (
     AssistantMessage,
+    InstructionMessage,
     StopReason,
     StreamDone,
     StreamError,
@@ -29,6 +30,8 @@ from kon.loop import build_system_prompt
 from kon.runtime import ConversationRuntime
 from kon.session import CustomMessageEntry, Session
 from kon.tools import ReadTool, get_tool_definitions
+from kon.ui.app import Kon
+from kon.ui.autocomplete import SlashCommand
 from kon.ui.commands import CommandsMixin
 
 
@@ -82,7 +85,26 @@ class _FakeStatusLine:
         self.reset_calls += 1
 
 
+class _FakeAgent:
+    """Agent stand-in recording apply_context calls."""
+
+    def __init__(self, session: Session) -> None:
+        self.system_prompt = "system"
+        self.session = session
+        self.context = SimpleNamespace(agents_files=[], skills=[])
+        self.context_calls: list[tuple[Any, str]] = []
+
+    def apply_context(self, context: Any, system_prompt: str) -> None:
+        self.context = context
+        self.system_prompt = system_prompt
+        self.context_calls.append((context, system_prompt))
+
+
 class _TestCommandsApp(CommandsMixin):
+    # Exercise the real slash-command sync against the recording input box.
+    _registered_slash_skills: Any = Kon._registered_slash_skills
+    _sync_slash_commands: Any = Kon._sync_slash_commands
+
     def __init__(
         self,
         session: Session,
@@ -91,20 +113,16 @@ class _TestCommandsApp(CommandsMixin):
         input_box,
         info_bar: _FakeInfoBar | None = None,
         status_line: _FakeStatusLine | None = None,
+        cwd: str = "/test/project",
     ) -> None:
-        self._cwd = "/test/project"
+        self._cwd = cwd
         self._thinking_level = "high"
         self._model = "mock-model"
         self._model_provider = "mock"
         self._api_key = None
         self._provider = provider
         self._session = session
-        self._agent = SimpleNamespace(
-            system_prompt="system",
-            session=session,
-            context=SimpleNamespace(agents_files=[], skills=[]),
-            reload_context=lambda: None,
-        )
+        self._agent = _FakeAgent(session)
         self._is_running = False
         self._tools = []
         self._runtime = ConversationRuntime(
@@ -145,9 +163,6 @@ class _TestCommandsApp(CommandsMixin):
         self._provider = self._runtime.provider
         self._session = self._runtime.session
         self._agent = self._runtime.agent
-
-    def _sync_slash_commands(self) -> None:
-        return None
 
     def _render_session_entries(self, session: Session) -> None:
         return None
@@ -191,6 +206,8 @@ class _FakeInput:
         self.cleared = False
         self.inserted = ""
         self.focused = False
+        self.commands: list[SlashCommand] = []
+        self.commands_calls: list[list[SlashCommand]] = []
 
     def clear(self) -> None:
         self.cleared = True
@@ -200,6 +217,10 @@ class _FakeInput:
 
     def focus(self) -> None:
         self.focused = True
+
+    def set_commands(self, commands: list[SlashCommand]) -> None:
+        self.commands = commands
+        self.commands_calls.append(commands)
 
 
 @pytest.mark.asyncio
@@ -242,7 +263,7 @@ async def test_generate_handoff_prompt_uses_query_and_messages(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("max_tokens", [512, None])
-async def test_generate_handoff_prompt_forwards_max_tokens_and_disables_tools(
+async def test_generate_handoff_prompt_forwards_max_tokens_and_defaults_tools_none(
     monkeypatch, max_tokens
 ):
     provider = MockProvider()
@@ -473,6 +494,66 @@ async def test_create_handoff_generation_failure_preserves_source_session(monkey
 
 
 @pytest.mark.asyncio
+async def test_create_handoff_rejects_retry_on_retired_provider(monkeypatch, session_dir):
+    source = Session.create("/test/project", provider="mock", model_id="mock-model")
+    source.append_message(UserMessage(content="fix bug"))
+    source.append_message(_assistant("done"))
+    source_path = source.session_file
+    assert source_path is not None
+    source_bytes = source_path.read_bytes()
+    original_entries = list(source.entries)
+
+    provider = MockProvider()
+    calls = []
+    tools_args = []
+    streams = []
+
+    async def _stream(messages, **kwargs):
+        calls.append(messages)
+        tools_args.append(kwargs.get("tools"))
+        stream = NonSelfClosingStream()
+        streams.append(stream)
+
+        async def _parts():
+            await provider.aclose()
+            yield StreamDone(stop_reason=StopReason.TOOL_USE)
+
+        stream.set_iterator(_parts())
+        return stream
+
+    monkeypatch.setattr(provider, "stream", _stream)
+    app = _TestCommandsApp(
+        session=source, provider=provider, chat=_FakeChat(), input_box=_FakeInput()
+    )
+    app._tools.append(ReadTool())
+
+    create_calls = 0
+    original_create = Session.create
+
+    def _spy_create(*args, **kwargs):
+        nonlocal create_calls
+        create_calls += 1
+        return original_create(*args, **kwargs)
+
+    monkeypatch.setattr(Session, "create", _spy_create)
+
+    with pytest.raises(RuntimeError, match="provider retired before retry"):
+        await app._runtime.create_handoff("implement phase two")
+
+    assert len(calls) == 1
+    assert tools_args == [get_tool_definitions(app._tools)]
+    assert all(stream.aclose_count == 1 for stream in streams)
+    assert create_calls == 0
+    assert app._runtime.session is source
+    assert source.entries == original_entries
+    assert source_path.read_bytes() == source_bytes
+    assert not any(
+        isinstance(e, CustomMessageEntry) and e.custom_type == "handoff_forward_link"
+        for e in source.all_entries
+    )
+
+
+@pytest.mark.asyncio
 async def test_do_handoff_creates_link_entries_and_prefills_prompt(monkeypatch, session_dir):
     session = Session.in_memory("/test/project", provider="mock", model_id="mock-model")
     session.append_message(UserMessage(content="fix bug"))
@@ -483,7 +564,9 @@ async def test_do_handoff_creates_link_entries_and_prefills_prompt(monkeypatch, 
     input_box = _FakeInput()
     app = _TestCommandsApp(session=session, provider=provider, chat=chat, input_box=input_box)
 
-    async def _fake_handoff(messages, _provider_obj, system_prompt, query, max_tokens=None):
+    async def _fake_handoff(
+        messages, _provider_obj, system_prompt, query, max_tokens=None, tools=None
+    ):
         return "Task: Implement phase two"
 
     monkeypatch.setattr("kon.runtime.generate_handoff_prompt", _fake_handoff)
@@ -560,7 +643,7 @@ async def test_handoff_sends_compacted_view_after_two_compactions(session_dir, m
     ]
     assert requests[0]["messages"] == [
         *expected_view,
-        UserMessage(content=format_handoff_prompt("finish the feature")),
+        InstructionMessage(content=format_handoff_prompt("finish the feature")),
     ]
     sent_repr = repr(requests[0]["messages"])
     assert "raw question one" not in sent_repr
@@ -591,7 +674,7 @@ async def test_handoff_sends_active_branch_messages_when_uncompacted(session_dir
         _assistant("first answer"),
         UserMessage(content="second question"),
         _assistant("second answer"),
-        UserMessage(content=format_handoff_prompt("goal")),
+        InstructionMessage(content=format_handoff_prompt("goal")),
     ]
 
 
@@ -645,9 +728,7 @@ async def test_handoff_clamps_max_tokens_for_long_query(session_dir, monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_handoff_budgets_active_tools_while_streaming_without_tools(
-    session_dir, monkeypatch
-):
+async def test_handoff_budgets_and_sends_active_tools(session_dir, monkeypatch):
     source = Session.in_memory("/test/project", provider="mock", model_id="mock-model")
     source.append_message(UserMessage(content="fix bug"))
     source.append_message(_assistant("done"))
@@ -700,7 +781,7 @@ async def test_handoff_budgets_active_tools_while_streaming_without_tools(
     )
     assert expected.max_tokens != without_tools.max_tokens
     assert requests[0]["max_tokens"] == expected.max_tokens
-    assert requests[0]["tools"] is None
+    assert requests[0]["tools"] == tool_defs
 
 
 @pytest.mark.asyncio
@@ -789,7 +870,7 @@ async def test_do_handoff_persists_destination_before_source_and_switches(
     assert requests[0]["messages"] == [
         UserMessage(content="fix bug"),
         _assistant("done"),
-        UserMessage(content=format_handoff_prompt("implement phase two")),
+        InstructionMessage(content=format_handoff_prompt("implement phase two")),
     ]
 
     assert destination.session_file is not None
@@ -1064,7 +1145,7 @@ async def test_handle_handoff_command_accepts_summary_only_session(session_dir, 
     assert requests[0]["messages"] == [
         UserMessage(content="What did we do so far?"),
         _assistant("we fixed auth"),
-        UserMessage(content=format_handoff_prompt("implement phase two")),
+        InstructionMessage(content=format_handoff_prompt("implement phase two")),
     ]
     assert app._session is not source
     assert input_box.inserted == "Task: handoff result"
@@ -1166,3 +1247,37 @@ def test_clear_conversation_creates_session_with_persisted_system_prompt(monkeyp
     assert app._session is not None
     assert captured["system_prompt"] == build_system_prompt("/test/project", tools=[])
     assert app._session.system_prompt == captured["system_prompt"]
+
+
+def test_clear_conversation_registers_skill_added_after_startup(tmp_path):
+    workdir = tmp_path / "project"
+    workdir.mkdir()
+
+    session = Session.in_memory(str(workdir), provider="mock", model_id="mock-model")
+    provider = MockProvider()
+    chat = _FakeChat()
+    input_box = _FakeInput()
+    app = _TestCommandsApp(
+        session=session, provider=provider, chat=chat, input_box=input_box, cwd=str(workdir)
+    )
+
+    app._sync_slash_commands()
+    assert all(cmd.name != "late-skill" for cmd in input_box.commands)
+
+    skill_dir = workdir / ".agents" / "skills" / "late-skill"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\n"
+        "name: late-skill\n"
+        "description: Skill registered after startup\n"
+        "register_cmd: true\n"
+        "---\n"
+        "\n"
+        "Do the late thing.\n",
+        encoding="utf-8",
+    )
+
+    app._clear_conversation()
+
+    assert any(cmd.name == "late-skill" and cmd.is_skill for cmd in input_box.commands)
+    assert input_box.commands_calls

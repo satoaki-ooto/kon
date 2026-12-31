@@ -147,9 +147,10 @@ class ConversationRuntime:
     def resolve_system_prompt(
         self, session: Session | None = None, context: Context | None = None
     ) -> str:
-        return (session.system_prompt if session else None) or build_system_prompt(
-            self.cwd, context=context, tools=self.tools
-        )
+        saved = session.system_prompt if session else None
+        if saved is not None:
+            return saved
+        return build_system_prompt(self.cwd, context=context, tools=self.tools)
 
     def _resolve_provider(self, model: str, provider: str | None) -> str | None:
         model_info = _catalog_model(model, provider)
@@ -336,7 +337,7 @@ class ConversationRuntime:
             or (target_model is not None and current.config.model != target_model)
         )
 
-    def create_session(self) -> Session:
+    def create_session(self, system_prompt: str | None = None) -> Session:
         selected_model = _catalog_model(self.model, self.model_provider)
         model_provider = self._resolve_provider(self.model, self.model_provider) or (
             self.provider.name if self.provider else "openai"
@@ -352,23 +353,27 @@ class ConversationRuntime:
             provider=model_provider,
             model_id=self.model,
             thinking_level=self.thinking_level,
-            system_prompt=self.resolve_system_prompt(),
+            system_prompt=(
+                system_prompt if system_prompt is not None else self.resolve_system_prompt()
+            ),
             tools=[t.name for t in self.tools],
         )
         session.append_model_change(model_provider, self.model, model_base_url)
         return session
 
-    def new_session(self, *, reload_context: bool = False) -> Session:
-        session = self.create_session()
+    def new_session(self) -> Session:
+        context = Context.load(self.cwd)
+        system_prompt = build_system_prompt(self.cwd, context=context, tools=self.tools)
+        session = self.create_session(system_prompt=system_prompt)
         self.session = session
+        self.context = context
         self.model_provider = session.model[0] if session.model else self.model_provider
         self._sync_provider_session_id()
         if self.agent is not None:
             self.agent.session = session
-            if reload_context:
-                self.agent.reload_context()
+            self.agent.apply_context(context, system_prompt)
         elif self.provider is not None:
-            self.agent = self._new_agent(self.provider, session)
+            self.agent = self._new_agent(self.provider, session, context=context)
         return session
 
     def switch_model(self, model: Model) -> None:
@@ -535,13 +540,6 @@ class ConversationRuntime:
         self.agent.config.max_output_tokens = model_info.max_tokens if model_info else None
         return self.agent
 
-    def reload_context(self) -> None:
-        if self.agent is not None:
-            self.agent.reload_context()
-            self.context = self.agent.context
-        else:
-            self.context = Context.load(self.cwd)
-
     def latest_assistant_usage_tokens(self) -> int:
         if self.session is None:
             return 0
@@ -580,6 +578,7 @@ class ConversationRuntime:
             else getattr(agent_config, "max_output_tokens", None)
         )
         system_prompt = self.agent.system_prompt
+        tool_defs = get_tool_definitions(self.tools) if self.tools else None
         plan = prepare_compaction(
             active_entries,
             context_window=self._resolve_context_window(),
@@ -588,7 +587,7 @@ class ConversationRuntime:
             buffer_tokens=kon_config.compaction.buffer_tokens,
             keep_recent_tokens=kon_config.compaction.keep_recent_tokens,
             system_prompt=system_prompt,
-            tools=get_tool_definitions(self.tools) if self.tools else None,
+            tools=tool_defs,
         )
         summary = await generate_summary(
             plan.retention.summary_messages,
@@ -596,6 +595,7 @@ class ConversationRuntime:
             system_prompt=system_prompt,
             max_tokens=plan.budget.max_tokens,
             prompt=plan.prompt,
+            tools=tool_defs,
         )
         self.session.append_compaction_persisted(
             summary=summary,
@@ -611,6 +611,7 @@ class ConversationRuntime:
         source_session = self.session
         view_messages = source_session.messages
         handoff_instruction = format_handoff_prompt(query)
+        tool_defs = get_tool_definitions(self.tools) if self.tools else None
         budget = calculate_request_budget(
             active_entries=source_session.active_entries,
             view_messages=view_messages,
@@ -619,7 +620,7 @@ class ConversationRuntime:
             provider_max_tokens=self.provider.config.max_tokens,
             buffer_tokens=kon_config.compaction.buffer_tokens,
             system_prompt=self.agent.system_prompt,
-            tools=get_tool_definitions(self.tools) if self.tools else None,
+            tools=tool_defs,
         )
         prompt = await generate_handoff_prompt(
             view_messages,
@@ -627,10 +628,14 @@ class ConversationRuntime:
             system_prompt=self.agent.system_prompt,
             query=query,
             max_tokens=budget.max_tokens,
+            tools=tool_defs,
         )
 
+        context = Context.load(self.cwd)
+        system_prompt = build_system_prompt(self.cwd, context=context, tools=self.tools)
+
         source_session_id = source_session.id
-        new_session = self.create_session()
+        new_session = self.create_session(system_prompt=system_prompt)
         new_session.append_custom_message(
             "handoff_backlink",
             f"Handoff from {source_session_id[:8]}",
@@ -647,8 +652,10 @@ class ConversationRuntime:
         )
 
         self.session = new_session
+        self.context = context
         self._sync_provider_session_id()
         if self.agent is not None:
             self.agent.session = new_session
+            self.agent.apply_context(context, system_prompt)
 
         return HandoffResult(prompt=prompt, source_session=source_session, new_session=new_session)

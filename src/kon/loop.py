@@ -25,6 +25,7 @@ from .core.compaction import (
     prepare_compaction,
 )
 from .core.errors import format_error
+from .core.system_prompt import ENV_HEADING, join_system_prompt
 from .core.token_estimation import latest_interval_usage
 from .core.types import (
     ImageContent,
@@ -56,12 +57,12 @@ def build_system_prompt(
     cwd: str, context: Context | None = None, tools: Sequence[BaseTool] | None = None
 ) -> str:
     now = datetime.now()
-    date_time = now.strftime("%A, %B %d, %Y at %I:%M %p %Z").strip()
+    date = now.strftime("%A, %Y-%m-%d")
 
     if context is None:
         context = Context.load(cwd)
 
-    prompt = kon_config.llm.system_prompt.content
+    static = kon_config.llm.system_prompt.content
 
     if tools:
         guidelines: list[str] = []
@@ -73,23 +74,22 @@ def build_system_prompt(
                 guidelines.append(guideline)
                 seen_guidelines.add(guideline)
         if guidelines:
-            prompt += "\n\n# Tool usage\n\n- " + "\n- ".join(guidelines)
+            static += "\n\n# Tool usage\n\n- " + "\n- ".join(guidelines)
 
     if context.agents_files:
-        prompt += "\n\n" + formatted_agent_mds(context.agents_files)
+        static += "\n\n" + formatted_agent_mds(context.agents_files)
 
     if context.skills:
-        prompt += "\n\n" + formatted_skills(context.skills)
+        static += "\n\n" + formatted_skills(context.skills)
+
+    dynamic = f"{ENV_HEADING}\n\nCurrent date: {date}\nCurrent working directory: {cwd}"
 
     if kon_config.llm.system_prompt.git_context:
         git_context = formatted_git_context(cwd)
         if git_context:
-            prompt += "\n\n" + git_context
+            dynamic += "\n\n" + git_context
 
-    prompt += f"\n\n# Env\n\nCurrent date and time: {date_time}"
-    prompt += f"\nCurrent working directory: {cwd}"
-
-    return prompt
+    return join_system_prompt(static, dynamic)
 
 
 @dataclass
@@ -115,8 +115,10 @@ class Agent:
         self.config = config or AgentConfig()
         self._cwd = cwd or os.getcwd()
         self._context = context or Context.load(self._cwd)
-        self._system_prompt = system_prompt or build_system_prompt(
-            self._cwd, self._context, tools=tools
+        self._system_prompt = (
+            system_prompt
+            if system_prompt is not None
+            else build_system_prompt(self._cwd, self._context, tools=tools)
         )
         self._run_usage = Usage()
 
@@ -128,9 +130,9 @@ class Agent:
     def system_prompt(self) -> str:
         return self._system_prompt
 
-    def reload_context(self) -> None:
-        self._context = Context.load(self._cwd)
-        self._system_prompt = build_system_prompt(self._cwd, self._context, tools=self.tools)
+    def apply_context(self, context: Context, system_prompt: str) -> None:
+        self._context = context
+        self._system_prompt = system_prompt
 
     @property
     def messages(self) -> list[Message]:
@@ -262,6 +264,14 @@ class Agent:
                             and not compaction_event.aborted
                         ):
                             did_compact = True
+                    # The turn already ended STOP, so without this check an Esc
+                    # during the compaction retry would end the run STOP and the
+                    # UI would take the next queued prompt.
+                    if cancel_event and cancel_event.is_set():
+                        was_interrupted = True
+                        stop_reason = StopReason.INTERRUPTED
+                        yield InterruptedEvent(message="Interrupted by user")
+                        break
                     if did_compact:
                         if kon_config.compaction.on_overflow == "pause":
                             break
@@ -328,6 +338,7 @@ class Agent:
             # compactions stay bounded; retained recent turns keep their real IDs.
             # Clamp the output budget so input + output can't exceed the context
             # window (a default-budget summary request can otherwise 400 by a token).
+            tool_defs = get_tool_definitions(self.tools) if self.tools else None
             plan = prepare_compaction(
                 active_entries,
                 context_window=context_window,
@@ -336,7 +347,7 @@ class Agent:
                 buffer_tokens=buffer_tokens,
                 keep_recent_tokens=kon_config.compaction.keep_recent_tokens,
                 system_prompt=system_prompt,
-                tools=get_tool_definitions(self.tools) if self.tools else None,
+                tools=tool_defs,
             )
             summary = await generate_summary(
                 plan.retention.summary_messages,
@@ -344,6 +355,8 @@ class Agent:
                 system_prompt,
                 max_tokens=plan.budget.max_tokens,
                 prompt=plan.prompt,
+                tools=tool_defs,
+                cancel_event=cancel_event,
             )
         except Exception as e:
             yield CompactionEndEvent(

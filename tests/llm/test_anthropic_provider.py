@@ -16,6 +16,8 @@ from anthropic.types import (
 
 from kon.core.types import (
     AssistantMessage,
+    InstructionMessage,
+    Message,
     StopReason,
     StreamDone,
     TextContent,
@@ -23,6 +25,7 @@ from kon.core.types import (
     ToolCall,
     ToolCallDelta,
     ToolCallStart,
+    ToolResultMessage,
     UserMessage,
 )
 from kon.llm.base import LLMStream, ProviderConfig
@@ -302,3 +305,220 @@ def test_anthropic_provider_requires_key_for_remote_required_mode():
                 anthropic_compat_auth_mode="required",
             )
         )
+
+
+def test_system_blocks_split_static_cached_and_dynamic_plain(
+    anthropic_provider: AnthropicProvider,
+):
+    blocks = anthropic_provider._system_blocks("Static text\n\n# Env\n\nCurrent date: today")
+
+    assert blocks == [
+        {"type": "text", "text": "Static text", "cache_control": {"type": "ephemeral"}},
+        {"type": "text", "text": "# Env\n\nCurrent date: today"},
+    ]
+
+
+def test_system_blocks_single_cached_block_without_dynamic(anthropic_provider: AnthropicProvider):
+    blocks = anthropic_provider._system_blocks("Plain prompt without marker")
+
+    assert blocks == [
+        {
+            "type": "text",
+            "text": "Plain prompt without marker",
+            "cache_control": {"type": "ephemeral"},
+        }
+    ]
+
+
+def test_system_blocks_sanitize_each_block_independently(anthropic_provider: AnthropicProvider):
+    blocks = anthropic_provider._system_blocks("bad \ud800 static\n\n# Env\n\nbad \ud801 dynamic")
+
+    assert "\ud800" not in blocks[0]["text"]
+    assert "\ufffd" in blocks[0]["text"]
+    assert blocks[0]["cache_control"] == {"type": "ephemeral"}
+    assert "cache_control" not in blocks[1]
+    assert "\ud801" not in blocks[1]["text"]
+    assert "\ufffd" in blocks[1]["text"]
+
+
+@pytest.mark.asyncio
+async def test_stream_sends_split_system_blocks():
+    provider = AnthropicProvider.__new__(AnthropicProvider)
+    provider.config = ProviderConfig(model="claude-sonnet-4.6", thinking_level="none")
+    dummy_messages = _DummyMessages()
+    provider._client = cast(Any, type("DummyClient", (), {"messages": dummy_messages})())
+
+    stream = await provider._stream_impl(
+        messages=[UserMessage(content="hi")],
+        system_prompt="Static \ud800\n\n# Env\n\nCurrent date: today",
+    )
+    async for _ in stream:
+        pass
+
+    system = dummy_messages.calls[0]["system"]
+    assert system[0]["type"] == "text"
+    assert system[0]["cache_control"] == {"type": "ephemeral"}
+    assert "\ufffd" in system[0]["text"]
+    assert system[1] == {"type": "text", "text": "# Env\n\nCurrent date: today"}
+
+
+def _count_block_cache_controls(entries: list[dict[str, Any]]) -> int:
+    return sum(1 for entry in entries if isinstance(entry, dict) and "cache_control" in entry)
+
+
+def _count_message_cache_controls(messages: list[dict[str, Any]]) -> int:
+    total = 0
+    for entry in messages:
+        content = entry["content"]
+        if isinstance(content, list):
+            total += _count_block_cache_controls(content)
+    return total
+
+
+def test_convert_messages_instruction_marks_instruction_and_previous_tail(
+    anthropic_provider: AnthropicProvider,
+):
+    u1 = UserMessage(content="first question")
+    a1 = AssistantMessage(content=[TextContent(text="first answer")])
+    u2 = UserMessage(content="second question")
+    a2 = AssistantMessage(content=[TextContent(text="second answer")])
+    instruction = InstructionMessage(content="Summarize the conversation.")
+
+    previous_request = anthropic_provider._convert_messages([u1, a1, u2])
+    instruction_request = anthropic_provider._convert_messages([u1, a1, u2, a2, instruction])
+
+    # Entries through the previous tail serialize identically, cache_control included.
+    assert instruction_request[: len(previous_request)] == previous_request
+    assert previous_request[-1]["content"] == [
+        {"type": "text", "text": "second question", "cache_control": {"type": "ephemeral"}}
+    ]
+
+    assert instruction_request[-1]["role"] == "user"
+    assert instruction_request[-1]["content"] == [
+        {
+            "type": "text",
+            "text": "Summarize the conversation.",
+            "cache_control": {"type": "ephemeral"},
+        }
+    ]
+    # The intervening assistant reply carries no cache breakpoint.
+    assert all("cache_control" not in block for block in instruction_request[3]["content"])
+
+
+def test_convert_messages_instruction_prefix_stable_across_many_turns(
+    anthropic_provider: AnthropicProvider,
+):
+    messages: list[UserMessage | AssistantMessage] = [UserMessage(content="start")]
+    for i in range(4):
+        messages.append(AssistantMessage(content=[TextContent(text=f"answer {i}")]))
+        messages.append(UserMessage(content=f"question {i + 1}"))
+
+    before = anthropic_provider._convert_messages(messages)
+    after = anthropic_provider._convert_messages(
+        [
+            *messages,
+            AssistantMessage(content=[TextContent(text="final answer")]),
+            InstructionMessage(content="sum"),
+        ]
+    )
+
+    assert after[: len(before)] == before
+
+
+def test_convert_messages_instruction_tail_after_dropped_assistant(
+    anthropic_provider: AnthropicProvider,
+):
+    u1 = UserMessage(content="u1")
+    dropped = AssistantMessage(content=[ThinkingContent(thinking="unsigned", signature=None)])
+    u2 = UserMessage(content="u2")
+    a2 = AssistantMessage(content=[TextContent(text="a2")])
+    instruction = InstructionMessage(content="sum")
+
+    before = anthropic_provider._convert_messages([u1, dropped, u2])
+    after = anthropic_provider._convert_messages([u1, dropped, u2, a2, instruction])
+
+    # The empty assistant entry is omitted; the nearest user-role entry (u2)
+    # still carries the same breakpoint the previous request ended with.
+    assert [entry["role"] for entry in after] == ["user", "user", "assistant", "user"]
+    assert after[: len(before)] == before
+
+
+def test_convert_messages_instruction_previous_tail_can_be_tool_result(
+    anthropic_provider: AnthropicProvider,
+):
+    u1 = UserMessage(content="u1")
+    a1 = AssistantMessage(
+        content=[ToolCall(id="tool_1", name="read", arguments={"path": "a.txt"})]
+    )
+    tool_result = ToolResultMessage(
+        tool_call_id="tool_1", tool_name="read", content=[TextContent(text="file contents")]
+    )
+    a2 = AssistantMessage(content=[TextContent(text="done")])
+    instruction = InstructionMessage(content="sum")
+
+    before = anthropic_provider._convert_messages([u1, a1, tool_result])
+    after = anthropic_provider._convert_messages([u1, a1, tool_result, a2, instruction])
+
+    assert after[: len(before)] == before
+    tool_result_entry = after[2]
+    assert tool_result_entry["role"] == "user"
+    content = tool_result_entry["content"]
+    assert isinstance(content, list)
+    first_block = cast(dict[str, Any], content[0])
+    assert first_block["cache_control"] == {"type": "ephemeral"}
+    assert after[-1]["role"] == "user"
+
+
+def test_convert_messages_normal_request_marks_only_final_user_entry(
+    anthropic_provider: AnthropicProvider,
+):
+    converted = anthropic_provider._convert_messages(
+        [
+            UserMessage(content="u1"),
+            AssistantMessage(content=[TextContent(text="a1")]),
+            UserMessage(content="u2"),
+        ]
+    )
+
+    assert converted[0]["content"] == "u1"
+    assert converted[2]["content"] == [
+        {"type": "text", "text": "u2", "cache_control": {"type": "ephemeral"}}
+    ]
+
+
+def test_convert_messages_request_ending_with_assistant_marks_nothing(
+    anthropic_provider: AnthropicProvider,
+):
+    converted = anthropic_provider._convert_messages(
+        [UserMessage(content="u1"), AssistantMessage(content=[TextContent(text="a1")])]
+    )
+
+    assert converted[0]["content"] == "u1"
+    assert all("cache_control" not in block for block in converted[1]["content"])
+
+
+@pytest.mark.asyncio
+async def test_stream_instruction_request_has_at_most_three_breakpoints():
+    provider = AnthropicProvider.__new__(AnthropicProvider)
+    provider.config = ProviderConfig(model="claude-sonnet-4.6", thinking_level="none")
+    dummy_messages = _DummyMessages()
+    provider._client = cast(Any, type("DummyClient", (), {"messages": dummy_messages})())
+
+    messages: list[Message] = [
+        UserMessage(content="u1"),
+        AssistantMessage(content=[TextContent(text="a1")]),
+        UserMessage(content="u2"),
+        AssistantMessage(content=[TextContent(text="a2")]),
+        InstructionMessage(content="Summarize."),
+    ]
+    stream = await provider._stream_impl(
+        messages=messages, system_prompt="Static\n\n# Env\n\nCurrent date: today"
+    )
+    async for _ in stream:
+        pass
+
+    kwargs = dummy_messages.calls[0]
+    breakpoints = _count_block_cache_controls(kwargs["system"]) + _count_message_cache_controls(
+        kwargs["messages"]
+    )
+    assert breakpoints == 3

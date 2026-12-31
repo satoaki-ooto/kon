@@ -226,7 +226,7 @@ def _load_skills_from_dir(
         warnings.append(SkillWarning(str(directory), legacy_warning))
 
     try:
-        for entry in directory.iterdir():
+        for entry in sorted(directory.iterdir(), key=lambda entry: entry.name):
             if entry.name.startswith("."):
                 continue
             if not entry.is_dir():
@@ -305,7 +305,9 @@ def load_skills(cwd: str | None = None) -> LoadSkillsResult:
     if user_skills_dir not in project_skills_dirs:
         add_skills(_load_skills_from_dir(user_skills_dir))
 
-    return LoadSkillsResult(skills=list(skill_map.values()), warnings=all_warnings)
+    return LoadSkillsResult(
+        skills=sorted(skill_map.values(), key=lambda skill: skill.name), warnings=all_warnings
+    )
 
 
 def load_builtin_cmd_skills() -> LoadSkillsResult:
@@ -315,20 +317,20 @@ def load_builtin_cmd_skills() -> LoadSkillsResult:
             result = _load_skills_from_dir(builtin_root)
     except Exception:
         return LoadSkillsResult(skills=[], warnings=[])
+    skills = [
+        Skill(
+            path=skill.path,
+            name=skill.name,
+            description=skill.description,
+            register_cmd=skill.register_cmd,
+            cmd_info=skill.cmd_info,
+            include_in_prompt=skill.include_in_prompt,
+            bundled=True,
+        )
+        for skill in result.skills
+    ]
     return LoadSkillsResult(
-        skills=[
-            Skill(
-                path=skill.path,
-                name=skill.name,
-                description=skill.description,
-                register_cmd=skill.register_cmd,
-                cmd_info=skill.cmd_info,
-                include_in_prompt=skill.include_in_prompt,
-                bundled=True,
-            )
-            for skill in result.skills
-        ],
-        warnings=result.warnings,
+        skills=sorted(skills, key=lambda skill: skill.name), warnings=result.warnings
     )
 
 

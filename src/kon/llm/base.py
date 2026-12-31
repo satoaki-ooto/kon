@@ -248,6 +248,10 @@ class BaseProvider(ABC):
     def thinking_level(self) -> str:
         return self.config.thinking_level
 
+    @property
+    def retire_requested(self) -> bool:
+        return self._retire_requested
+
     def set_thinking_level(self, level: str) -> None:
         if level not in self.thinking_levels:
             raise ValueError(

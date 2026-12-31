@@ -11,11 +11,13 @@ Overflow formula:
     total_tokens >= context_window - min(buffer_tokens, max_output_tokens, context_window // 4)
 """
 
+import asyncio
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
 from ..core.types import (
     AssistantMessage,
+    InstructionMessage,
     Message,
     ToolCall,
     ToolDefinition,
@@ -32,7 +34,7 @@ from ..session import (
     SessionEntry,
     build_compacted_view,
 )
-from .completion import collect_completed_text
+from .completion import generate_completed_text
 from .token_estimation import ContextCalibration, calibrate_context, estimate_text_tokens
 
 _SUMMARY_TEMPLATE = """---
@@ -70,6 +72,8 @@ which files we're working on, and what we're going to do next. \
 The summary that you construct will be used so that another agent \
 can read it and continue the work.
 
+Respond with plain text only; do not call any tools.
+
 When constructing the summary, try to stick to this template:
 {_SUMMARY_TEMPLATE}"""
 
@@ -80,6 +84,8 @@ by subsequent messages. Update and integrate the previous summary with the new \
 progress, discoveries, accomplished work, remaining steps, and relevant \
 files/directories, preserving still-relevant earlier context while removing \
 obsolete details.
+
+Respond with plain text only; do not call any tools.
 
 When constructing the updated summary, try to stick to this template:
 {_SUMMARY_TEMPLATE}"""
@@ -449,17 +455,26 @@ async def generate_summary(
     max_tokens: int | None = None,
     *,
     prompt: str | None = None,
+    tools: list[ToolDefinition] | None = None,
+    cancel_event: asyncio.Event | None = None,
 ) -> str:
     """Send the given conversation view + summarization prompt to the LLM.
 
     ``prompt`` selects the summarization instruction appended after ``messages``;
-    it defaults to ``SUMMARIZATION_PROMPT`` when not provided.
+    it defaults to ``SUMMARIZATION_PROMPT`` when not provided. ``tools`` are the
+    active tool definitions sent with the request; a retryable completion
+    outcome earns one retry without them. ``cancel_event`` suppresses that
+    retry once set.
     """
     summary_prompt = prompt if prompt is not None else SUMMARIZATION_PROMPT
-    summary_messages: list[Message] = [*messages, UserMessage(content=summary_prompt)]
+    summary_messages: list[Message] = [*messages, InstructionMessage(content=summary_prompt)]
 
-    stream = await provider.stream(
-        summary_messages, system_prompt=system_prompt, tools=None, max_tokens=max_tokens
+    return await generate_completed_text(
+        provider,
+        summary_messages,
+        operation="Summary",
+        system_prompt=system_prompt,
+        tools=tools,
+        max_tokens=max_tokens,
+        cancel_event=cancel_event,
     )
-
-    return await collect_completed_text(stream, "Summary")

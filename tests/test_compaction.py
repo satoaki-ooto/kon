@@ -36,6 +36,7 @@ from kon.core.token_estimation import (
 )
 from kon.core.types import (
     AssistantMessage,
+    InstructionMessage,
     Message,
     StopReason,
     StreamDone,
@@ -53,7 +54,7 @@ from kon.core.types import (
     Usage,
     UserMessage,
 )
-from kon.events import TurnEndEvent
+from kon.events import InterruptedEvent, TurnEndEvent
 from kon.llm.base import BaseProvider
 from kon.llm.models import get_model
 from kon.llm.providers.mock import MockProvider
@@ -997,7 +998,7 @@ class TestCompactionFailurePreservesSession:
         assert end_event.aborted is True
         assert end_event.reason
         # The failed iterative attempt still selected the compacted view + update prompt.
-        assert requests[-1][-1] == UserMessage(content=UPDATE_SUMMARIZATION_PROMPT)
+        assert requests[-1][-1] == InstructionMessage(content=UPDATE_SUMMARIZATION_PROMPT)
         assert "old question" not in str(requests[-1])
         assert session.entries == entries_before
         compaction_entries = [e for e in session.entries if isinstance(e, CompactionEntry)]
@@ -1050,11 +1051,309 @@ class TestCompactionFailurePreservesSession:
         with pytest.raises(RuntimeError, match="provider blew up"):
             await app._runtime.compact_now()
 
-        assert requests[-1][-1] == UserMessage(content=UPDATE_SUMMARIZATION_PROMPT)
+        assert requests[-1][-1] == InstructionMessage(content=UPDATE_SUMMARIZATION_PROMPT)
         assert session.entries == entries_before
         compaction_entries = [e for e in session.entries if isinstance(e, CompactionEntry)]
         assert len(compaction_entries) == 1
         assert compaction_entries[0].summary == "Summary 1"
+
+
+class TestCompactionRetryGuards:
+    """Interrupt and provider-retirement guards on the tool-free retry path."""
+
+    @staticmethod
+    def _overflowing_session() -> Session:
+        session = Session.in_memory()
+        session.append_message(UserMessage(content="hi"))
+        session.append_message(
+            AssistantMessage(
+                content=[TextContent(text="usable")],
+                usage=Usage(input_tokens=180_225, output_tokens=10),
+            )
+        )
+        return session
+
+    @pytest.mark.asyncio
+    async def test_auto_compaction_interrupt_during_first_stream_aborts(self, monkeypatch):
+        session = self._overflowing_session()
+        entries_before = list(session.entries)
+
+        provider = MockProvider()
+        calls = []
+        tools_args = []
+        streams = []
+        cancel_event = asyncio.Event()
+
+        async def _stream(messages, **kwargs):
+            calls.append(messages)
+            tools_args.append(kwargs.get("tools"))
+            stream = NonSelfClosingStream()
+            streams.append(stream)
+
+            async def _parts():
+                cancel_event.set()
+                yield StreamDone(stop_reason=StopReason.TOOL_USE)
+
+            stream.set_iterator(_parts())
+            return stream
+
+        monkeypatch.setattr(provider, "stream", _stream)
+        agent = Agent(
+            provider=provider,
+            tools=get_tools(["read"]),
+            session=session,
+            system_prompt="system",
+            config=AgentConfig(context_window=196_608, max_output_tokens=16_384),
+        )
+
+        events = [
+            e async for e in agent._check_compaction(StopReason.STOP, "system", cancel_event)
+        ]
+
+        assert [e.type for e in events] == ["compaction_start", "compaction_end"]
+        end_event = events[-1]
+        assert end_event.type == "compaction_end"
+        assert end_event.aborted is True
+        assert "interrupted" in end_event.reason
+        assert len(calls) == 1
+        assert tools_args == [get_tool_definitions(get_tools(["read"]))]
+        assert all(stream.aclose_count == 1 for stream in streams)
+        assert session.entries == entries_before
+        assert not any(isinstance(e, CompactionEntry) for e in session.entries)
+
+    @pytest.mark.asyncio
+    async def test_auto_compaction_interrupt_during_retry_aborts(self, monkeypatch):
+        session = self._overflowing_session()
+        entries_before = list(session.entries)
+
+        provider = MockProvider()
+        calls = []
+        tools_args = []
+        streams = []
+        cancel_event = asyncio.Event()
+
+        async def _stream(messages, **kwargs):
+            calls.append(messages)
+            tools_args.append(kwargs.get("tools"))
+            stream = NonSelfClosingStream()
+            streams.append(stream)
+
+            async def _parts():
+                if len(calls) == 1:
+                    yield StreamDone(stop_reason=StopReason.TOOL_USE)
+                else:
+                    yield TextPart(text="summary text")
+                    cancel_event.set()
+                    yield StreamDone(stop_reason=StopReason.STOP)
+
+            stream.set_iterator(_parts())
+            return stream
+
+        monkeypatch.setattr(provider, "stream", _stream)
+        agent = Agent(
+            provider=provider,
+            tools=get_tools(["read"]),
+            session=session,
+            system_prompt="system",
+            config=AgentConfig(context_window=196_608, max_output_tokens=16_384),
+        )
+
+        events = [
+            e async for e in agent._check_compaction(StopReason.STOP, "system", cancel_event)
+        ]
+
+        assert [e.type for e in events] == ["compaction_start", "compaction_end"]
+        end_event = events[-1]
+        assert end_event.type == "compaction_end"
+        assert end_event.aborted is True
+        assert "interrupted" in end_event.reason
+        assert len(calls) == 2
+        assert tools_args[0] == get_tool_definitions(get_tools(["read"]))
+        assert tools_args[1] is None
+        assert all(stream.aclose_count == 1 for stream in streams)
+        assert session.entries == entries_before
+        assert not any(isinstance(e, CompactionEntry) for e in session.entries)
+
+    @pytest.mark.asyncio
+    async def test_manual_compaction_rejects_retry_on_retired_provider(self, monkeypatch):
+        session = Session.in_memory()
+        session.append_message(UserMessage(content="hi"))
+        session.append_message(
+            AssistantMessage(
+                content=[TextContent(text="usable")],
+                usage=Usage(input_tokens=100, output_tokens=50),
+            )
+        )
+        entries_before = list(session.entries)
+
+        provider = MockProvider()
+        calls = []
+        tools_args = []
+        streams = []
+
+        async def _stream(messages, **kwargs):
+            calls.append(messages)
+            tools_args.append(kwargs.get("tools"))
+            stream = NonSelfClosingStream()
+            streams.append(stream)
+
+            async def _parts():
+                await provider.aclose()
+                yield StreamDone(stop_reason=StopReason.TOOL_USE)
+
+            stream.set_iterator(_parts())
+            return stream
+
+        monkeypatch.setattr(provider, "stream", _stream)
+        app = _TestCommandsApp(session=session, provider=provider, chat=None)
+        app._runtime.tools = get_tools(["read"])
+
+        with pytest.raises(RuntimeError, match="provider retired before retry"):
+            await app._runtime.compact_now()
+
+        assert len(calls) == 1
+        assert tools_args == [get_tool_definitions(get_tools(["read"]))]
+        assert all(stream.aclose_count == 1 for stream in streams)
+        assert session.entries == entries_before
+        assert not any(isinstance(e, CompactionEntry) for e in session.entries)
+
+
+class TestCompactionInterruptEndsRun:
+    """Esc during the compaction retry ends the full agent run as interrupted."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("set_before_retry", "expected_calls"), [(False, 3), (True, 2)])
+    async def test_interrupt_during_compaction_retry_ends_run_interrupted(
+        self, monkeypatch, set_before_retry, expected_calls
+    ):
+        monkeypatch.setattr(kon_config.agent, "turn_cooldown_seconds", 0)
+        session = Session.in_memory()
+        cancel_event = asyncio.Event()
+        calls: list[list[Message]] = []
+        tools_args: list[Any] = []
+        streams: list[NonSelfClosingStream] = []
+
+        async def _stream(messages, **kwargs):
+            calls.append(messages)
+            tools_args.append(kwargs.get("tools"))
+            call_index = len(calls)
+            if call_index == 1:
+                # Regular turn ends STOP with usage past the overflow threshold.
+                # A self-closing scripted stream matches production turn reads.
+                turn = scripted_stream(
+                    TextPart(text="answer"), StreamDone(stop_reason=StopReason.STOP)
+                )
+                turn._usage = Usage(input_tokens=180_225, output_tokens=10)
+                return turn
+
+            stream = NonSelfClosingStream()
+            streams.append(stream)
+
+            async def _parts():
+                if call_index == 2:
+                    if set_before_retry:
+                        cancel_event.set()
+                    yield StreamDone(stop_reason=StopReason.TOOL_USE)
+                else:
+                    yield TextPart(text="summary text")
+                    cancel_event.set()
+                    yield StreamDone(stop_reason=StopReason.STOP)
+
+            stream.set_iterator(_parts())
+            return stream
+
+        provider = MockProvider()
+        monkeypatch.setattr(provider, "stream", _stream)
+        agent = Agent(
+            provider=provider,
+            tools=get_tools(["read"]),
+            session=session,
+            system_prompt="system",
+            config=AgentConfig(context_window=196_608, max_output_tokens=16_384),
+        )
+
+        events = [event async for event in agent.run("hi", cancel_event=cancel_event)]
+
+        interrupted = [e for e in events if isinstance(e, InterruptedEvent)]
+        assert len(interrupted) == 1
+        end = events[-1]
+        assert end.type == "agent_end"
+        assert end.stop_reason == StopReason.INTERRUPTED
+        outcomes = [e for e in events if e.type == "compaction_end"]
+        assert len(outcomes) == 1
+        assert outcomes[0].aborted is True
+        assert len(calls) == expected_calls
+        # The first summary attempt sent tools; the tool-free retry sent none.
+        assert tools_args[1] == get_tool_definitions(get_tools(["read"]))
+        if expected_calls == 3:
+            assert tools_args[2] is None
+        assert all(stream.aclose_count == 1 for stream in streams)
+        # Only the initial user message and the turn's assistant message were
+        # appended: no compaction entry and no synthetic continuation message.
+        assert len(session.entries) == 2
+        assert not any(isinstance(e, CompactionEntry) for e in session.entries)
+
+
+class TestCompactionRetirementEndsRun:
+    """Provider retirement during compaction retry keeps the run's stop reason."""
+
+    @pytest.mark.asyncio
+    async def test_retirement_during_compaction_retry_ends_run_stop(self, monkeypatch):
+        monkeypatch.setattr(kon_config.agent, "turn_cooldown_seconds", 0)
+        session = Session.in_memory()
+        provider = MockProvider()
+        calls: list[list[Message]] = []
+        tools_args: list[Any] = []
+        streams: list[NonSelfClosingStream] = []
+
+        async def _stream(messages, **kwargs):
+            calls.append(messages)
+            tools_args.append(kwargs.get("tools"))
+            call_index = len(calls)
+            if call_index == 1:
+                # Regular turn ends STOP with usage past the overflow threshold.
+                # A self-closing scripted stream matches production turn reads.
+                turn = scripted_stream(
+                    TextPart(text="answer"), StreamDone(stop_reason=StopReason.STOP)
+                )
+                turn._usage = Usage(input_tokens=180_225, output_tokens=10)
+                return turn
+
+            stream = NonSelfClosingStream()
+            streams.append(stream)
+
+            async def _parts():
+                await provider.aclose()
+                yield StreamDone(stop_reason=StopReason.TOOL_USE)
+
+            stream.set_iterator(_parts())
+            return stream
+
+        monkeypatch.setattr(provider, "stream", _stream)
+        agent = Agent(
+            provider=provider,
+            tools=get_tools(["read"]),
+            session=session,
+            system_prompt="system",
+            config=AgentConfig(context_window=196_608, max_output_tokens=16_384),
+        )
+
+        events = [event async for event in agent.run("hi")]
+
+        assert len(calls) == 2
+        assert tools_args[1] == get_tool_definitions(get_tools(["read"]))
+        assert all(stream.aclose_count == 1 for stream in streams)
+        assert not any(isinstance(e, InterruptedEvent) for e in events)
+        outcomes = [e for e in events if e.type == "compaction_end"]
+        assert len(outcomes) == 1
+        assert outcomes[0].aborted is True
+        end = events[-1]
+        assert end.type == "agent_end"
+        assert end.stop_reason == StopReason.STOP
+        # Only the initial user message and the turn's assistant message were
+        # appended: no compaction entry and no synthetic continuation message.
+        assert len(session.entries) == 2
+        assert not any(isinstance(e, CompactionEntry) for e in session.entries)
 
 
 # ---------------------------------------------------------------------------
@@ -2413,7 +2712,7 @@ async def test_iterative_compaction_requests(
             assert fake_chat.errors == []
 
         prompt = SUMMARIZATION_PROMPT if step == 1 else UPDATE_SUMMARIZATION_PROMPT
-        assert requests[-1] == [*expected, user, reply, UserMessage(content=prompt)]
+        assert requests[-1] == [*expected, user, reply, InstructionMessage(content=prompt)]
         request_repr = str(requests[-1])
         for earlier in range(1, step):
             assert f"raw question {earlier}" not in request_repr
@@ -2445,7 +2744,7 @@ async def test_iterative_compaction_requests(
     question = UserMessage(content="What did we do so far?")
     session.append_message(question)
     await app._do_compact()
-    assert requests[-1] == [question, UserMessage(content=SUMMARIZATION_PROMPT)]
+    assert requests[-1] == [question, InstructionMessage(content=SUMMARIZATION_PROMPT)]
 
     # Navigating back to an ancestor before the first compaction also uses the
     # initial prompt with that branch's raw messages.
@@ -2453,7 +2752,11 @@ async def test_iterative_compaction_requests(
     session.move_to(first_leaf)
     await app._do_compact()
     assert fake_chat.errors == []
-    assert requests[-1] == [first_user, first_reply, UserMessage(content=SUMMARIZATION_PROMPT)]
+    assert requests[-1] == [
+        first_user,
+        first_reply,
+        InstructionMessage(content=SUMMARIZATION_PROMPT),
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -2529,10 +2832,11 @@ async def test_summary_request_budget_uses_calibrated_input(
         tools=tool_defs,
     )
     assert expected.max_tokens == remaining
-    # Active tools are budgeted into the calibration denominator/overhead even
-    # though the summary request itself sends tools=None. Dropping them would
-    # inflate the calibration scale on the unmeasured tail and tighten
-    # max_tokens, so the recorded value discriminates the wiring.
+    # Active tools are budgeted into the calibration denominator/overhead and
+    # sent on the first summary request; only the permitted tool-free retry
+    # drops them. Omitting them from budgeting would inflate the calibration
+    # scale on the unmeasured tail and tighten max_tokens, so the recorded
+    # value discriminates the wiring.
     no_tools = calculate_request_budget(
         active_entries=entries,
         view_messages=view,
@@ -2573,9 +2877,9 @@ async def test_summary_request_budget_uses_calibrated_input(
     assert len(requests) == 1
     messages, kwargs = requests[0]
     assert messages[:-1] == view
-    assert messages[-1] == UserMessage(content=prompt)
+    assert messages[-1] == InstructionMessage(content=prompt)
     assert kwargs["system_prompt"] == system
-    assert kwargs["tools"] is None
+    assert kwargs["tools"] == tool_defs
     assert kwargs["max_tokens"] == expected.max_tokens == remaining
     # tokens_before reports observed usage; max_tokens uses input_estimate.
     assert observed != expected.input_estimate
@@ -2771,7 +3075,7 @@ async def test_immediate_second_manual_compaction_reports_zero_but_still_clamps(
         system_prompt=app._agent.system_prompt,
         tools=None,
     )
-    assert requests[1][0][-1] == UserMessage(content=UPDATE_SUMMARIZATION_PROMPT)
+    assert requests[1][0][-1] == InstructionMessage(content=UPDATE_SUMMARIZATION_PROMPT)
     assert requests[1][1]["max_tokens"] == expected.max_tokens
     assert expected.max_tokens is not None
     # The larger update instruction tightens the second budget even though the
@@ -3334,7 +3638,7 @@ async def test_compaction_partition_and_saved_view(
         assert events[-1].type == "compaction_end" and not events[-1].aborted
     assert len(requests) == 1
     messages, kwargs = requests[0]
-    assert messages == [*selected, UserMessage(content=instruction)]
+    assert messages == [*selected, InstructionMessage(content=instruction)]
     assert kwargs["max_tokens"] == expected.max_tokens
     assert kwargs["tools"] is None
     assert session.session_file is not None
@@ -3531,7 +3835,7 @@ async def test_compaction_save_failure_during_tool_use_terminates_run(monkeypatc
     )
     assert request_messages == [
         *expected.retention.summary_messages,
-        UserMessage(content=expected.prompt),
+        InstructionMessage(content=expected.prompt),
     ]
     assert kwargs["system_prompt"] == "test"
     assert kwargs["tools"] is None
@@ -3589,7 +3893,7 @@ async def test_compaction_fallbacks_save_null_boundary(
     assert len(requests) == 1
     messages, kwargs = requests[0]
     assert messages[:-1] == view_before
-    assert messages[-1] == UserMessage(content=SUMMARIZATION_PROMPT)
+    assert messages[-1] == InstructionMessage(content=SUMMARIZATION_PROMPT)
     expected = calculate_request_budget(
         active_entries=entries_before,
         view_messages=view_before,

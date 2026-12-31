@@ -36,6 +36,39 @@ from ..base import (
 from .openai_compat import supports_developer_role
 from .sanitize import sanitize_surrogates
 
+
+class _ClosingIterator:
+    """Async iterator that closes the SDK stream even when never iterated.
+
+    ``LLMStream.aclose()`` delegates to the iterator's ``aclose``, but an async
+    generator's ``finally`` does not run before its first iteration, so the
+    Responses SDK stream is closed directly here for that case. Once
+    iteration started, ``_process_stream``'s own ``finally`` performs the
+    close and this wrapper does not repeat it.
+    """
+
+    def __init__(self, parts: AsyncIterator[StreamPart], response_stream: Any) -> None:
+        self._parts = parts
+        self._response_stream = response_stream
+        self._started = False
+
+    def __aiter__(self) -> AsyncIterator[StreamPart]:
+        return self
+
+    async def __anext__(self) -> StreamPart:
+        self._started = True
+        return await self._parts.__anext__()
+
+    async def aclose(self) -> None:
+        try:
+            aclose = getattr(self._parts, "aclose", None)
+            if aclose is not None:
+                await aclose()
+        finally:
+            if not self._started:
+                await self._response_stream.close()
+
+
 COPILOT_HEADERS = {
     "User-Agent": "GitHubCopilotChat/0.35.0",
     "Editor-Version": "vscode/1.107.0",
@@ -85,7 +118,9 @@ class OpenAIResponsesProvider(BaseProvider):
         )
         response_stream = await client.responses.create(**params)
         llm_stream = LLMStream()
-        llm_stream.set_iterator(self._process_stream(response_stream, llm_stream))
+        llm_stream.set_iterator(
+            _ClosingIterator(self._process_stream(response_stream, llm_stream), response_stream)
+        )
         return llm_stream
 
     async def _process_stream(
@@ -97,6 +132,7 @@ class OpenAIResponsesProvider(BaseProvider):
         call_key_by_item_id: dict[str, str] = {}
         current_tool_call_key: str | None = None
         tool_call_index = 0
+        pending: BaseException | None = None
 
         try:
             async for event in response_stream:
@@ -271,6 +307,24 @@ class OpenAIResponsesProvider(BaseProvider):
 
         except Exception as e:
             yield StreamError(error=format_error(e))
+        except BaseException as exc:
+            pending = exc
+            raise
+        finally:
+            # The SDK stream is not drained to its end on early return, error,
+            # or consumer close; release the HTTP response explicitly so a
+            # retry never overlaps an open stream. A close failure must not
+            # mask an in-flight exception such as CancelledError, and a
+            # consumer-initiated close (GeneratorExit) still surfaces it so
+            # callers can refuse a retry on an unconfirmed close.
+            # deliberate: after a normal finish (pending is None), releasing
+            # the response is cleanup only; failing the turn would throw away
+            # a complete reply.
+            try:
+                await response_stream.close()
+            except Exception:
+                if isinstance(pending, GeneratorExit):
+                    raise
 
     def _build_params(
         self,

@@ -90,9 +90,7 @@ class CopilotAnthropicProvider(AnthropicProvider):
         }
 
         if system_prompt:
-            create_kwargs["system"] = [
-                {"type": "text", "text": system_prompt, "cache_control": {"type": "ephemeral"}}
-            ]
+            create_kwargs["system"] = self._system_blocks(system_prompt)
 
         temp = temperature if temperature is not None else self.config.temperature
         thinking_level = self.config.thinking_level

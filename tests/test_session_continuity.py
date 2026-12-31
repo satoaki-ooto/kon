@@ -11,6 +11,7 @@ bytes and handoff links.
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call
 
 import pytest
@@ -22,6 +23,7 @@ from kon.core.handoff import HANDOFF_PROMPT_TEMPLATE
 from kon.core.token_estimation import ContextCalibration, calibrate_context, estimate_text_tokens
 from kon.core.types import (
     AssistantMessage,
+    InstructionMessage,
     StopReason,
     StreamDone,
     TextContent,
@@ -33,8 +35,10 @@ from kon.core.types import (
     Usage,
     UserMessage,
 )
+from kon.llm.base import ProviderConfig
 from kon.llm.providers.mock import MockProvider
-from kon.loop import Agent
+from kon.llm.providers.openai_responses import OpenAIResponsesProvider
+from kon.loop import Agent, AgentConfig
 from kon.runtime import ConversationRuntime
 from kon.session import CustomMessageEntry, MessageEntry, Session
 from kon.tools import ReadTool, get_tool_definitions
@@ -107,9 +111,11 @@ def _assert_turn_request(request: dict, messages: list, *, agent, tool_defs) -> 
     assert request["temperature"] is None
 
 
-def _assert_prompt_request(request: dict, messages: list, *, system_prompt: str, provider) -> None:
-    """Exact tools-less prompt request (summary or handoff) with bounded output."""
-    _assert_request(request, messages, tools=None, system_prompt=system_prompt)
+def _assert_prompt_request(
+    request: dict, messages: list, *, tools, system_prompt: str, provider
+) -> None:
+    """Exact prompt request (summary or handoff) with bounded output."""
+    _assert_request(request, messages, tools=tools, system_prompt=system_prompt)
     _assert_bounded_max_tokens(request, provider)
     assert request["temperature"] is None
 
@@ -180,9 +186,8 @@ def _assert_checkpoint(
 def _is_summary_request(request: dict) -> bool:
     messages = request["messages"]
     return (
-        request["tools"] is None
-        and bool(messages)
-        and isinstance(messages[-1], UserMessage)
+        bool(messages)
+        and isinstance(messages[-1], InstructionMessage)
         and messages[-1].content in (SUMMARIZATION_PROMPT, UPDATE_SUMMARIZATION_PROMPT)
     )
 
@@ -450,7 +455,8 @@ async def test_session_continuity_across_compaction_resume_and_handoff(
     instruction = UPDATE_SUMMARIZATION_PROMPT if prior_view else SUMMARIZATION_PROMPT
     _assert_prompt_request(
         summary_request,
-        [*prior_view, *old_pair, UserMessage(content=instruction)],
+        [*prior_view, *old_pair, InstructionMessage(content=instruction)],
+        tools=tool_defs,
         system_prompt=agent.system_prompt,
         provider=provider,
     )
@@ -509,7 +515,13 @@ async def test_session_continuity_across_compaction_resume_and_handoff(
     manual_request = provider.requests[6]
     _assert_prompt_request(
         manual_request,
-        [*auto_view, large_user, large_answer, UserMessage(content=UPDATE_SUMMARIZATION_PROMPT)],
+        [
+            *auto_view,
+            large_user,
+            large_answer,
+            InstructionMessage(content=UPDATE_SUMMARIZATION_PROMPT),
+        ],
+        tools=tool_defs,
         system_prompt=agent.system_prompt,
         provider=provider,
     )
@@ -608,16 +620,16 @@ async def test_session_continuity_across_compaction_resume_and_handoff(
     handoff_prompt = HANDOFF_PROMPT_TEMPLATE.format(query=HANDOFF_GOAL)
     _assert_prompt_request(
         handoff_request,
-        [*final_view, UserMessage(content=handoff_prompt)],
+        [*final_view, InstructionMessage(content=handoff_prompt)],
+        tools=tool_defs,
         system_prompt=pre_handoff_prompt,
         provider=provider,
     )
     assert sum(_is_summary_request(r) for r in provider.requests) == 2
     assert (
         sum(
-            r["tools"] is None
-            and r["messages"]
-            and isinstance(r["messages"][-1], UserMessage)
+            r["messages"]
+            and isinstance(r["messages"][-1], InstructionMessage)
             and r["messages"][-1].content == handoff_prompt
             for r in provider.requests
         )
@@ -674,3 +686,70 @@ async def test_session_continuity_across_compaction_resume_and_handoff(
         c for c in chat.mock_calls[mark:] if c[0] == "add_info_message" and c.kwargs.get("error")
     ]
     assert errors == []
+
+
+@pytest.mark.asyncio
+async def test_openai_responses_close_error_after_normal_finish_keeps_reply(monkeypatch, tmp_path):
+    """A finished interactive reply survives an SDK close failure after normal exhaustion."""
+    monkeypatch.setattr(Session, "get_sessions_dir", lambda cwd: tmp_path)
+    monkeypatch.setattr(kon_config.agent, "turn_cooldown_seconds", 0)
+
+    sdk_events = [
+        SimpleNamespace(type="response.output_text.delta", delta="saved reply"),
+        SimpleNamespace(
+            type="response.completed",
+            response=SimpleNamespace(status="completed", usage=None, id="resp-1"),
+        ),
+    ]
+
+    class _CloseFailingStream:
+        def __init__(self) -> None:
+            self.close_calls = 0
+
+        def __aiter__(self):
+            return self._iterate()
+
+        async def _iterate(self):
+            for event in sdk_events:
+                yield event
+
+        async def close(self) -> None:
+            self.close_calls += 1
+            raise RuntimeError("close failed")
+
+    fake_stream = _CloseFailingStream()
+    fake_client = SimpleNamespace(
+        responses=SimpleNamespace(create=AsyncMock(return_value=fake_stream))
+    )
+
+    provider = OpenAIResponsesProvider(
+        ProviderConfig(api_key="test", provider="openai-responses", model="gpt-5")
+    )
+    monkeypatch.setattr(provider, "_get_client", lambda: fake_client)
+
+    session = Session.create("/test/project")
+    agent = Agent(
+        provider=provider, tools=[], session=session, system_prompt="test", config=AgentConfig()
+    )
+
+    events = [event async for event in agent.run("hello")]
+
+    turn_ends = [e for e in events if e.type == "turn_end"]
+    assert len(turn_ends) == 1
+    end = events[-1]
+    assert end.type == "agent_end"
+    assert end.stop_reason == StopReason.STOP
+
+    last = session.messages[-1]
+    assert isinstance(last, AssistantMessage)
+    assert isinstance(last.content[0], TextContent)
+    assert last.content[0].text == "saved reply"
+
+    session_path = session.session_file
+    assert session_path is not None
+    loaded = Session.load(session_path)
+    loaded_last = loaded.messages[-1]
+    assert isinstance(loaded_last, AssistantMessage)
+    assert isinstance(loaded_last.content[0], TextContent)
+    assert loaded_last.content[0].text == "saved reply"
+    assert fake_stream.close_calls == 1
