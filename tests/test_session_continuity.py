@@ -19,6 +19,7 @@ from conftest import scripted_stream
 from kon import config as kon_config
 from kon.core.compaction import SUMMARIZATION_PROMPT, UPDATE_SUMMARIZATION_PROMPT
 from kon.core.handoff import HANDOFF_PROMPT_TEMPLATE
+from kon.core.token_estimation import ContextCalibration, calibrate_context, estimate_text_tokens
 from kon.core.types import (
     AssistantMessage,
     StopReason,
@@ -410,12 +411,19 @@ async def test_session_continuity_across_compaction_resume_and_handoff(
 
     events = []
     message_ids_at_compaction: list[str] = []
+    calibration_at_compaction: ContextCalibration | None = None
     async for event in agent.run(question_query):
         events.append(event)
         if event.type == "compaction_start":
             message_ids_at_compaction = [
                 entry.id for entry in session.entries if isinstance(entry, MessageEntry)
             ]
+            calibration_at_compaction = calibrate_context(
+                session.active_entries,
+                session.messages,
+                system_prompt=agent.system_prompt,
+                tools=get_tool_definitions(runtime.tools),
+            )
     errors = [event for event in events if event.type == "error"]
     assert not errors
     agent_end = events[-1]
@@ -445,6 +453,14 @@ async def test_session_continuity_across_compaction_resume_and_handoff(
         [*prior_view, *old_pair, UserMessage(content=instruction)],
         system_prompt=agent.system_prompt,
         provider=provider,
+    )
+    assert calibration_at_compaction is not None
+    assert (
+        calibration_at_compaction.estimate_view([*prior_view, *old_pair])
+        + estimate_text_tokens(instruction)
+        + summary_request["max_tokens"]
+        + 256  # production _SUMMARY_MARGIN
+        <= WINDOW
     )
     assert sum(_is_summary_request(r) for r in provider.requests) == 1
 
