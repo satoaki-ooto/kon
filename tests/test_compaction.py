@@ -2333,7 +2333,7 @@ class _TestCommandsApp(CommandsMixin):
         self._session = session
         self._provider = provider
         self._agent = SimpleNamespace(
-            system_prompt=system_prompt, config=AgentConfig(context_window=200_000)
+            tools=[], system_prompt=system_prompt, config=AgentConfig(context_window=200_000)
         )
         self._is_running = False
         self._chat = chat
@@ -2529,8 +2529,7 @@ async def test_summary_request_budget_uses_calibrated_input(
         tools=tool_defs,
     )
     assert expected.max_tokens == remaining
-    # Active tools are budgeted into the calibration denominator/overhead even
-    # though the summary request itself sends tools=None. Dropping them would
+    # Dropping active tools from the calibration denominator/overhead would
     # inflate the calibration scale on the unmeasured tail and tighten
     # max_tokens, so the recorded value discriminates the wiring.
     no_tools = calculate_request_budget(
@@ -2564,7 +2563,7 @@ async def test_summary_request_budget_uses_calibrated_input(
         app = _TestCommandsApp(
             session=session, provider=provider, chat=fake_chat, system_prompt=system
         )
-        app._runtime.tools = tools
+        app._runtime.tools = app._agent.tools = tools
         assert app._runtime.agent is not None
         app._runtime.agent.config.context_window = window
         result = await app._runtime.compact_now()
@@ -2575,7 +2574,7 @@ async def test_summary_request_budget_uses_calibrated_input(
     assert messages[:-1] == view
     assert messages[-1] == UserMessage(content=prompt)
     assert kwargs["system_prompt"] == system
-    assert kwargs["tools"] is None
+    assert kwargs["tools"] == tool_defs
     assert kwargs["max_tokens"] == expected.max_tokens == remaining
     # tokens_before reports observed usage; max_tokens uses input_estimate.
     assert observed != expected.input_estimate

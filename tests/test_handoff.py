@@ -100,6 +100,7 @@ class _TestCommandsApp(CommandsMixin):
         self._provider = provider
         self._session = session
         self._agent = SimpleNamespace(
+            tools=[],
             system_prompt="system",
             session=session,
             context=SimpleNamespace(agents_files=[], skills=[]),
@@ -483,7 +484,9 @@ async def test_do_handoff_creates_link_entries_and_prefills_prompt(monkeypatch, 
     input_box = _FakeInput()
     app = _TestCommandsApp(session=session, provider=provider, chat=chat, input_box=input_box)
 
-    async def _fake_handoff(messages, _provider_obj, system_prompt, query, max_tokens=None):
+    async def _fake_handoff(
+        messages, _provider_obj, system_prompt, query, max_tokens=None, *, tools=None
+    ):
         return "Task: Implement phase two"
 
     monkeypatch.setattr("kon.runtime.generate_handoff_prompt", _fake_handoff)
@@ -645,9 +648,7 @@ async def test_handoff_clamps_max_tokens_for_long_query(session_dir, monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_handoff_budgets_active_tools_while_streaming_without_tools(
-    session_dir, monkeypatch
-):
+async def test_handoff_budgets_active_tools_and_streams_them(session_dir, monkeypatch):
     source = Session.in_memory("/test/project", provider="mock", model_id="mock-model")
     source.append_message(UserMessage(content="fix bug"))
     source.append_message(_assistant("done"))
@@ -661,7 +662,7 @@ async def test_handoff_budgets_active_tools_while_streaming_without_tools(
     app = _TestCommandsApp(
         session=source, provider=provider, chat=_FakeChat(), input_box=_FakeInput()
     )
-    app._runtime.tools = [tool]
+    app._runtime.tools = app._agent.tools = [tool]
 
     instruction = format_handoff_prompt("ship it")
     probe = calculate_request_budget(
@@ -700,7 +701,7 @@ async def test_handoff_budgets_active_tools_while_streaming_without_tools(
     )
     assert expected.max_tokens != without_tools.max_tokens
     assert requests[0]["max_tokens"] == expected.max_tokens
-    assert requests[0]["tools"] is None
+    assert requests[0]["tools"] == tool_defs
 
 
 @pytest.mark.asyncio

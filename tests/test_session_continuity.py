@@ -107,9 +107,11 @@ def _assert_turn_request(request: dict, messages: list, *, agent, tool_defs) -> 
     assert request["temperature"] is None
 
 
-def _assert_prompt_request(request: dict, messages: list, *, system_prompt: str, provider) -> None:
-    """Exact tools-less prompt request (summary or handoff) with bounded output."""
-    _assert_request(request, messages, tools=None, system_prompt=system_prompt)
+def _assert_prompt_request(
+    request: dict, messages: list, *, system_prompt: str, provider, tool_defs
+) -> None:
+    """Exact tool-enabled prompt request (summary or handoff) with bounded output."""
+    _assert_request(request, messages, tools=tool_defs, system_prompt=system_prompt)
     _assert_bounded_max_tokens(request, provider)
     assert request["temperature"] is None
 
@@ -180,8 +182,7 @@ def _assert_checkpoint(
 def _is_summary_request(request: dict) -> bool:
     messages = request["messages"]
     return (
-        request["tools"] is None
-        and bool(messages)
+        bool(messages)
         and isinstance(messages[-1], UserMessage)
         and messages[-1].content in (SUMMARIZATION_PROMPT, UPDATE_SUMMARIZATION_PROMPT)
     )
@@ -453,6 +454,7 @@ async def test_session_continuity_across_compaction_resume_and_handoff(
         [*prior_view, *old_pair, UserMessage(content=instruction)],
         system_prompt=agent.system_prompt,
         provider=provider,
+        tool_defs=tool_defs,
     )
     assert calibration_at_compaction is not None
     assert (
@@ -512,6 +514,7 @@ async def test_session_continuity_across_compaction_resume_and_handoff(
         [*auto_view, large_user, large_answer, UserMessage(content=UPDATE_SUMMARIZATION_PROMPT)],
         system_prompt=agent.system_prompt,
         provider=provider,
+        tool_defs=tool_defs,
     )
     assert sum(_is_summary_request(r) for r in provider.requests) == 2
 
@@ -611,11 +614,12 @@ async def test_session_continuity_across_compaction_resume_and_handoff(
         [*final_view, UserMessage(content=handoff_prompt)],
         system_prompt=pre_handoff_prompt,
         provider=provider,
+        tool_defs=tool_defs,
     )
     assert sum(_is_summary_request(r) for r in provider.requests) == 2
     assert (
         sum(
-            r["tools"] is None
+            r["tools"] == tool_defs
             and r["messages"]
             and isinstance(r["messages"][-1], UserMessage)
             and r["messages"][-1].content == handoff_prompt

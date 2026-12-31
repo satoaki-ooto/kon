@@ -32,7 +32,7 @@ from ..session import (
     SessionEntry,
     build_compacted_view,
 )
-from .completion import collect_completed_text
+from .completion import generate_completed_text
 from .token_estimation import ContextCalibration, calibrate_context, estimate_text_tokens
 
 _SUMMARY_TEMPLATE = """---
@@ -70,6 +70,7 @@ which files we're working on, and what we're going to do next. \
 The summary that you construct will be used so that another agent \
 can read it and continue the work.
 
+Do not call tools. Return plain text only.
 When constructing the summary, try to stick to this template:
 {_SUMMARY_TEMPLATE}"""
 
@@ -81,6 +82,7 @@ progress, discoveries, accomplished work, remaining steps, and relevant \
 files/directories, preserving still-relevant earlier context while removing \
 obsolete details.
 
+Do not call tools. Return plain text only.
 When constructing the updated summary, try to stick to this template:
 {_SUMMARY_TEMPLATE}"""
 
@@ -448,6 +450,7 @@ async def generate_summary(
     system_prompt: str | None = None,
     max_tokens: int | None = None,
     *,
+    tools: list[ToolDefinition] | None = None,
     prompt: str | None = None,
 ) -> str:
     """Send the given conversation view + summarization prompt to the LLM.
@@ -458,8 +461,11 @@ async def generate_summary(
     summary_prompt = prompt if prompt is not None else SUMMARIZATION_PROMPT
     summary_messages: list[Message] = [*messages, UserMessage(content=summary_prompt)]
 
-    stream = await provider.stream(
-        summary_messages, system_prompt=system_prompt, tools=None, max_tokens=max_tokens
+    return await generate_completed_text(
+        provider,
+        summary_messages,
+        "Summary",
+        system_prompt=system_prompt,
+        tools=tools,
+        max_tokens=max_tokens,
     )
-
-    return await collect_completed_text(stream, "Summary")

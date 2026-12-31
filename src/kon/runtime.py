@@ -580,6 +580,7 @@ class ConversationRuntime:
             else getattr(agent_config, "max_output_tokens", None)
         )
         system_prompt = self.agent.system_prompt
+        tools = get_tool_definitions(self.agent.tools) or None
         plan = prepare_compaction(
             active_entries,
             context_window=self._resolve_context_window(),
@@ -588,7 +589,7 @@ class ConversationRuntime:
             buffer_tokens=kon_config.compaction.buffer_tokens,
             keep_recent_tokens=kon_config.compaction.keep_recent_tokens,
             system_prompt=system_prompt,
-            tools=get_tool_definitions(self.tools) if self.tools else None,
+            tools=tools,
         )
         summary = await generate_summary(
             plan.retention.summary_messages,
@@ -596,6 +597,7 @@ class ConversationRuntime:
             system_prompt=system_prompt,
             max_tokens=plan.budget.max_tokens,
             prompt=plan.prompt,
+            tools=tools,
         )
         self.session.append_compaction_persisted(
             summary=summary,
@@ -610,6 +612,7 @@ class ConversationRuntime:
 
         source_session = self.session
         view_messages = source_session.messages
+        tools = get_tool_definitions(self.agent.tools) or None
         handoff_instruction = format_handoff_prompt(query)
         budget = calculate_request_budget(
             active_entries=source_session.active_entries,
@@ -619,13 +622,14 @@ class ConversationRuntime:
             provider_max_tokens=self.provider.config.max_tokens,
             buffer_tokens=kon_config.compaction.buffer_tokens,
             system_prompt=self.agent.system_prompt,
-            tools=get_tool_definitions(self.tools) if self.tools else None,
+            tools=tools,
         )
         prompt = await generate_handoff_prompt(
             view_messages,
             self.provider,
             system_prompt=self.agent.system_prompt,
             query=query,
+            tools=tools,
             max_tokens=budget.max_tokens,
         )
 

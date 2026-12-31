@@ -1,6 +1,6 @@
-from ..core.types import Message, UserMessage
+from ..core.types import Message, ToolDefinition, UserMessage
 from ..llm.base import BaseProvider
-from .completion import collect_completed_text
+from .completion import generate_completed_text
 
 HANDOFF_PROMPT_TEMPLATE = """You are creating a handoff to a NEW focused thread.
 
@@ -10,6 +10,7 @@ New thread goal (from user):
 Based on the conversation above, write the exact opening user prompt for the new thread.
 
 Requirements:
+- Do not call tools. Return plain text only.
 - Focus ONLY on context relevant to the new goal.
 - Preserve critical decisions, constraints, and assumptions.
 - Include concrete file paths and why they matter (only if relevant).
@@ -46,12 +47,18 @@ async def generate_handoff_prompt(
     system_prompt: str | None,
     query: str,
     max_tokens: int | None = None,
+    *,
+    tools: list[ToolDefinition] | None = None,
 ) -> str:
     handoff_prompt = format_handoff_prompt(query)
     handoff_messages: list[Message] = [*messages, UserMessage(content=handoff_prompt)]
 
-    stream = await provider.stream(
-        handoff_messages, system_prompt=system_prompt, tools=None, max_tokens=max_tokens
+    text = await generate_completed_text(
+        provider,
+        handoff_messages,
+        "Handoff",
+        system_prompt=system_prompt,
+        tools=tools,
+        max_tokens=max_tokens,
     )
-
-    return (await collect_completed_text(stream, "Handoff")).strip()
+    return text.strip()

@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from . import config as kon_config
-from .async_utils import sleep_or_cancel
+from .async_utils import await_or_cancel, cancel_and_await, sleep_or_cancel
 from .context import Context, formatted_agent_mds, formatted_git_context, formatted_skills
 from .core.compaction import (
     CONTINUATION_MESSAGE_TEXT,
@@ -328,6 +328,7 @@ class Agent:
             # compactions stay bounded; retained recent turns keep their real IDs.
             # Clamp the output budget so input + output can't exceed the context
             # window (a default-budget summary request can otherwise 400 by a token).
+            tools = get_tool_definitions(self.tools) or None
             plan = prepare_compaction(
                 active_entries,
                 context_window=context_window,
@@ -336,15 +337,22 @@ class Agent:
                 buffer_tokens=buffer_tokens,
                 keep_recent_tokens=kon_config.compaction.keep_recent_tokens,
                 system_prompt=system_prompt,
-                tools=get_tool_definitions(self.tools) if self.tools else None,
+                tools=tools,
             )
-            summary = await generate_summary(
-                plan.retention.summary_messages,
-                self.provider,
-                system_prompt,
-                max_tokens=plan.budget.max_tokens,
-                prompt=plan.prompt,
+            generation = asyncio.create_task(
+                generate_summary(
+                    plan.retention.summary_messages,
+                    self.provider,
+                    system_prompt,
+                    max_tokens=plan.budget.max_tokens,
+                    prompt=plan.prompt,
+                    tools=tools,
+                )
             )
+            try:
+                summary = await await_or_cancel(generation, cancel_event)
+            finally:
+                await cancel_and_await(generation)
         except Exception as e:
             yield CompactionEndEvent(
                 tokens_before=tokens_before, aborted=True, reason=format_error(e)
