@@ -10,6 +10,8 @@ from kon.core.compaction import (
     CompactionPlan,
     calculate_request_budget,
     prepare_compaction,
+    retained_turn_budget,
+    select_recent_context,
     summary_output_cap,
 )
 from kon.core.token_estimation import (
@@ -340,9 +342,9 @@ class TestRequestBudget:
 
     def test_unequal_output_limits_split_overflow_and_reserve(self):
         session = Session.in_memory()
-        session.append_message(_user("q"))
+        session.append_message(_user("q" * 1600))
         session.append_message(_assistant("a"))
-        session.append_message(_user("x" * 7600))
+        u2 = session.append_message(_user("x" * 7600))
         session.append_message(_assistant("y"))
 
         plan = _prepare(
@@ -356,13 +358,21 @@ class TestRequestBudget:
 
         # usable follows the overflow limit: 8000 - min(3000, 2000, 2000)
         # = 6000 -> keep_budget = min(100000, 1800, 4940) = 1800. The latest
-        # turn's ~1901-token suffix does not fit, so nothing is retained. Had
-        # the provider cap (1000) driven `usable` instead, the budget would be
-        # 2100 and the turn would be retained.
+        # turn's ~1901-token suffix does not fit, so nothing is retained.
         assert plan.retention.kept_from_entry_id is None
         # The output reserve R still comes from the fitted provider cap.
         assert plan.budget.output_cap == 1_000
         assert plan.budget.max_tokens == 1_000
+
+        # Discriminating case: had provider_max_tokens (1000) driven `usable`
+        # instead, keep_budget would be 2100 — the ~1901-token latest turn
+        # fits while the ~2302-token two-turn suffix does not, so the cut
+        # lands on u2. The 400-token first turn keeps the mutant from
+        # collapsing into the all-fit fallback.
+        view, calibration = _view_and_calibration(session)
+        mutant = select_recent_context(view, calibration, 2_100)
+        assert mutant.kept_from_entry_id == u2
+        assert select_recent_context(view, calibration, 1_800).kept_from_entry_id is None
 
     def test_calibration_scales_prefix_and_charges_suffix_never(self):
         session = Session.in_memory()
@@ -424,6 +434,66 @@ class TestRequestBudget:
             calibration.estimate_view(plan.retention.summary_messages)
             + estimate_text_tokens(plan.prompt)
         )
+
+    def test_scaled_overhead_binds_retention_budget(self):
+        session = Session.in_memory()
+        session.append_message(_user("x" * 40))
+        session.append_message(_assistant("y" * 8, usage=Usage(input_tokens=5700)))
+        session.append_message(_user("m" * 40))
+        session.append_message(_assistant("n" * 8))
+        u3 = session.append_message(_user("p" * 40))
+        session.append_message(_assistant("q" * 8))
+        system_prompt = "s" * 180  # 45 raw overhead tokens
+
+        view = build_compacted_view(session.active_entries)
+        calibration = calibrate_context(
+            session.active_entries, view.messages, system_prompt=system_prompt
+        )
+        # observed 5700 over denominator 45 + 12 scales estimates by exactly
+        # 100x, so the 45-token system prompt estimates to 4_500.
+        assert calibration.estimate_overhead() == 4_500
+
+        # usable = 6000, R = 1000: remaining = 6000 - 4500 - 1000 - 60 = 440
+        # binds below window_cap 1800. Zero or unscaled (45) overhead leaves
+        # 1800 as the bound instead.
+        keep = retained_turn_budget(
+            context_window=8_000,
+            max_output_tokens=2_000,
+            provider_max_tokens=1_000,
+            buffer_tokens=3_000,
+            keep_recent_tokens=100_000,
+            overhead_tokens=calibration.estimate_overhead(),
+        )
+        assert keep == 440
+        for overhead in (0, 45):
+            assert (
+                retained_turn_budget(
+                    context_window=8_000,
+                    max_output_tokens=2_000,
+                    provider_max_tokens=1_000,
+                    buffer_tokens=3_000,
+                    keep_recent_tokens=100_000,
+                    overhead_tokens=overhead,
+                )
+                == 1_800
+            )
+
+        plan = _prepare(
+            session,
+            context_window=8_000,
+            max_output_tokens=2_000,
+            provider_max_tokens=1_000,
+            buffer_tokens=3_000,
+            keep_recent_tokens=100_000,
+            system_prompt=system_prompt,
+        )
+
+        # keep_budget 440 < scaled suffix(u3) = 1200 -> nothing is retained.
+        # The mutant budgets (1800) would cut at u3: 1200 fits, 2400 does not.
+        assert plan.retention == select_recent_context(view, calibration, keep)
+        assert plan.retention.kept_from_entry_id is None
+        assert plan.retention.summary_messages == tuple(view.messages)
+        assert select_recent_context(view, calibration, 1_800).kept_from_entry_id == u3
 
     @pytest.mark.parametrize("compacted", [False, True])
     def test_exact_instruction_charged_for_both_prompts(self, compacted: bool):
