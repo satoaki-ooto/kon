@@ -52,7 +52,7 @@ on_overflow = "continue" # "continue" or "pause"
 # Larger values make kon compact earlier, up to a cap of 25% of the context window.
 buffer_tokens = 20000
 # Target number of recent tokens to keep verbatim across compactions.
-# Retention is not yet active; it lands in #53. The effective budget is capped at
+# The effective budget is capped at
 # 30% of the usable context window, leaving headroom for the next turn.
 # Set to 0 to disable recent-context retention and summarize the full conversation.
 keep_recent_tokens = 20000

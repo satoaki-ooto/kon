@@ -1,10 +1,10 @@
 """
 Context compaction for long sessions.
 
-When token usage exceeds the usable context window, send the current compacted
+When token usage exceeds the usable context window, send the pre-cut portion of the compacted
 conversation view to the LLM with a summarization prompt, then store the summary
-as a CompactionEntry. The session.messages property returns the latest summary
-and the messages after the compaction point, so repeated compactions summarize
+as a CompactionEntry. Session.messages returns the latest summary pair followed by
+retained and subsequent messages, so repeated compactions summarize
 that compacted view iteratively instead of resending discarded raw history.
 
 Overflow formula:
@@ -13,7 +13,6 @@ Overflow formula:
 
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import Protocol
 
 from ..core.types import (
     AssistantMessage,
@@ -25,7 +24,14 @@ from ..core.types import (
     UserMessage,
 )
 from ..llm.base import BaseProvider
-from ..session import CompactedView, CompactionEntry, MessageEntry, RetentionBoundary, SessionEntry
+from ..session import (
+    CompactedView,
+    CompactionEntry,
+    MessageEntry,
+    RetentionBoundary,
+    SessionEntry,
+    build_compacted_view,
+)
 from .completion import collect_completed_text
 from .token_estimation import ContextCalibration, calibrate_context, estimate_text_tokens
 
@@ -77,27 +83,6 @@ obsolete details.
 
 When constructing the updated summary, try to stick to this template:
 {_SUMMARY_TEMPLATE}"""
-
-
-@dataclass(frozen=True)
-class CompactionInput:
-    messages: list[Message]
-    prompt: str
-    is_update: bool
-
-
-class _CompactionSession(Protocol):
-    @property
-    def messages(self) -> list[Message]: ...
-
-    @property
-    def has_compaction(self) -> bool: ...
-
-
-def prepare_compaction_input(session: _CompactionSession) -> CompactionInput:
-    is_update = session.has_compaction
-    prompt = UPDATE_SUMMARIZATION_PROMPT if is_update else SUMMARIZATION_PROMPT
-    return CompactionInput(messages=session.messages, prompt=prompt, is_update=is_update)
 
 
 # Margin reserved on top of the estimated summary input strictly for
@@ -164,6 +149,24 @@ def calculate_request_budget(
         active_entries, view_messages, system_prompt=system_prompt, tools=tools
     )
     request_messages = view_messages if selected_messages is None else selected_messages
+    return _calibrated_budget(
+        calibration,
+        request_messages,
+        instruction,
+        context_window,
+        provider_max_tokens,
+        buffer_tokens,
+    )
+
+
+def _calibrated_budget(
+    calibration: ContextCalibration,
+    request_messages: Sequence[Message],
+    instruction: str,
+    context_window: int | None,
+    provider_max_tokens: int | None,
+    buffer_tokens: int,
+) -> RequestBudget:
     input_estimate = calibration.estimate_view(request_messages) + estimate_text_tokens(
         instruction
     )
@@ -207,14 +210,14 @@ def is_overflow(
 # continuation message (loop.py). The assistant summary text itself is bounded
 # by the output reserve R.
 _SUMMARY_PAIR_USER_TEXT = "What did we do so far?"
-_CONTINUATION_MESSAGE_TEXT = (
+CONTINUATION_MESSAGE_TEXT = (
     "Continue if you have next steps, or stop and ask for clarification if you"
     " are unsure how to proceed. If there is nothing to do don't add a large"
     " preamble, just summarise everything so far in 2-3 lines and be done."
 )
 FIXED_COMPACTION_OVERHEAD_TOKENS = estimate_text_tokens(
     _SUMMARY_PAIR_USER_TEXT
-) + estimate_text_tokens(_CONTINUATION_MESSAGE_TEXT)
+) + estimate_text_tokens(CONTINUATION_MESSAGE_TEXT)
 
 
 def retained_turn_budget(
@@ -380,6 +383,56 @@ def select_recent_context(
     )
 
 
+@dataclass(frozen=True)
+class CompactionPlan:
+    retention: RetentionPlan
+    prompt: str
+    budget: RequestBudget
+
+
+def prepare_compaction(
+    active_entries: Sequence[SessionEntry],
+    *,
+    context_window: int | None,
+    max_output_tokens: int,
+    provider_max_tokens: int | None,
+    buffer_tokens: int,
+    keep_recent_tokens: int,
+    system_prompt: str | None,
+    tools: Iterable[ToolDefinition] | None,
+) -> CompactionPlan:
+    """Derive one retention-aware summary request from an active-branch snapshot.
+
+    Builds the compacted view once, calibrates on the full view, sizes the
+    retained-turn budget from the overflow limits, selects the whole-turn cut
+    and prices only the pre-cut prefix (plus overhead and the exact
+    instruction) against the context window.
+    """
+    view = build_compacted_view(active_entries)
+    calibration = calibrate_context(
+        active_entries, view.messages, system_prompt=system_prompt, tools=tools
+    )
+    keep_budget = retained_turn_budget(
+        context_window=context_window or 0,
+        max_output_tokens=max_output_tokens,
+        provider_max_tokens=provider_max_tokens,
+        buffer_tokens=buffer_tokens,
+        keep_recent_tokens=keep_recent_tokens,
+        overhead_tokens=calibration.estimate_overhead(),
+    )
+    retention = select_recent_context(view, calibration, keep_budget)
+    prompt = UPDATE_SUMMARIZATION_PROMPT if view.latest_compaction else SUMMARIZATION_PROMPT
+    budget = _calibrated_budget(
+        calibration,
+        retention.summary_messages,
+        prompt,
+        context_window,
+        provider_max_tokens,
+        buffer_tokens,
+    )
+    return CompactionPlan(retention, prompt, budget)
+
+
 def _calculate_context_tokens(usage: Usage) -> int:
     return (
         usage.input_tokens
@@ -390,7 +443,7 @@ def _calculate_context_tokens(usage: Usage) -> int:
 
 
 async def generate_summary(
-    messages: list[Message],
+    messages: Sequence[Message],
     provider: BaseProvider,
     system_prompt: str | None = None,
     max_tokens: int | None = None,
