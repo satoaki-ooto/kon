@@ -405,6 +405,7 @@ class Session:
         self._persisted_entries_count = 0
         self._append_blocked = False
         self._persisted_size: int = 0
+        self._confirmed_write_unlink = False
 
     @property
     def id(self) -> str:
@@ -462,6 +463,9 @@ class Session:
         self._entries.append(entry)
         self._by_id[entry.id] = entry
         self._leaf_id = entry.target_id if isinstance(entry, LeafEntry) else entry.id
+        # Only a confirmed append may drop a newly-created file on a failed
+        # initial write, so its rolled-back tail cannot survive on disk.
+        self._confirmed_write_unlink = not self._flushed
         try:
             self.ensure_persisted()
         except BaseException:
@@ -470,6 +474,8 @@ class Session:
                 self._by_id.pop(entry.id, None)
                 self._leaf_id = prev_leaf_id
             raise
+        finally:
+            self._confirmed_write_unlink = False
         return entry.id
 
     def _persist_entry(self, entry: SessionEntry) -> None:
@@ -553,7 +559,7 @@ class Session:
             + "".join(entry.model_dump_json() + "\n" for entry in self._entries)
         )
 
-    def _write_all(self) -> int:
+    def _write_all(self, *, unlink_on_failure: bool = False) -> int:
         path = self._session_file
         if path is None:
             return 0
@@ -566,9 +572,12 @@ class Session:
                 f.flush()
         except BaseException:
             # f.close() retries a failed flush, so the buffer can still reach
-            # disk; drop a file this call created to keep unconfirmed entries
-            # off it. A pre-existing file is already truncated by "w".
-            if not existed_before:
+            # disk. Confirmed writes may drop a file this call created so a
+            # rolled-back tail cannot survive on it; ordinary writes keep
+            # every entry pending, so the partial file stays a prefix
+            # Session.load() can recover. A pre-existing file is truncated
+            # by "w" either way.
+            if unlink_on_failure and not existed_before:
                 try:
                     path.unlink(missing_ok=True)
                 except OSError:
@@ -585,7 +594,7 @@ class Session:
         if self._flushed:
             self._persist_existing()
             return
-        self._persisted_size = self._write_all()
+        self._persisted_size = self._write_all(unlink_on_failure=self._confirmed_write_unlink)
         self._flushed = True
         self._persisted_entries_count = len(self._entries)
 

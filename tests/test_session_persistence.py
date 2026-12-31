@@ -1100,6 +1100,75 @@ def test_failed_ensure_persisted_initial_write_keeps_session_unflushed(
     assert len(loaded.entries) == 1
 
 
+def test_failed_initial_write_preserves_recoverable_file(tmp_path, monkeypatch, user_message):
+    """A failed ordinary first write must not unlink the new file.
+
+    Unlike confirmed appends, ordinary appends keep every entry pending in
+    memory, so a file truncated mid-payload is still a prefix Session.load()
+    can recover.
+    """
+    monkeypatch.setattr("kon.session.Session.get_sessions_dir", lambda cwd: tmp_path)
+    session = Session.create("/test/project")
+    user_id = session.append_message(user_message)
+    assert session.session_file is not None
+    assert not session.session_file.exists()
+
+    # Simulate a disk-full mid-payload: the header and user entry land
+    # intact, then the assistant entry is cut off and write() raises.
+    real_open = open
+    state = {"failed": False}
+
+    class _TruncatingWriter:
+        def __init__(self, f):
+            self._f = f
+
+        def __enter__(self):
+            self._f.__enter__()
+            return self
+
+        def __exit__(self, *exc):
+            return self._f.__exit__(*exc)
+
+        def write(self, data):
+            if state["failed"]:
+                return self._f.write(data)
+            state["failed"] = True
+            second_newline = data.index("\n", data.index("\n") + 1)
+            self._f.write(data[: second_newline + 1 + 48])
+            raise OSError("simulated disk full")
+
+        def __getattr__(self, name):
+            return getattr(self._f, name)
+
+    def fake_open(file, open_mode="r", *args, **kwargs):
+        f = real_open(file, open_mode, *args, **kwargs)
+        if open_mode == "w" and not state["failed"]:
+            return _TruncatingWriter(f)
+        return f
+
+    monkeypatch.setattr("kon.session.open", fake_open, raising=False)
+
+    with pytest.raises(OSError, match="simulated disk full"):
+        session.append_message(AssistantMessage(content=[TextContent(text="hi")]))
+
+    assert session.session_file is not None
+    assert session._flushed is False
+    assert session._persisted_entries_count == 0
+    assert session.session_file.exists()
+
+    lines = session.session_file.read_bytes().splitlines()
+    assert len(lines) == 3
+    assert json.loads(lines[0])["type"] == "header"
+    assert json.loads(lines[1])["type"] == "message"
+    with pytest.raises(json.JSONDecodeError):
+        json.loads(lines[2])
+
+    loaded = Session.load(session.session_file)
+    assert [e.id for e in loaded.entries] == [user_id]
+    assert isinstance(loaded.entries[0], MessageEntry)
+    assert loaded.messages == [user_message]
+
+
 @pytest.mark.parametrize("fail_at", ["write", "flush"])
 def test_failed_append_rolls_back_partial_write(
     v1_session_path, user_message, monkeypatch, fail_at
