@@ -11,7 +11,11 @@ Exercises the real request path rather than the private converters alone:
   and Git content exclusively in the dynamic block;
 - an offline Issue #40 reproduction with active tools and changed project
   instructions confirms first-call tool definitions and synchronized
-  header/agent prompts.
+  header/agent prompts;
+- a parametrized caller-level regression drives a TOOL_USE first attempt
+  followed by a failed tool-free retry through automatic compaction, manual
+  ``compact_now``, and ``create_handoff`` with active tools, asserting the
+  ``[tool_defs, None]`` call sequence and unchanged session state.
 """
 
 import os
@@ -31,11 +35,16 @@ from kon.core.types import (
     InstructionMessage,
     Message,
     StopReason,
+    StreamDone,
     TextContent,
     ThinkingContent,
+    ToolCallDelta,
+    ToolCallStart,
+    Usage,
     UserMessage,
 )
-from kon.llm.base import ProviderConfig
+from kon.events import CompactionEndEvent
+from kon.llm.base import LLMStream, ProviderConfig
 from kon.llm.providers.anthropic import AnthropicProvider
 from kon.llm.providers.copilot_anthropic import CopilotAnthropicProvider
 from kon.llm.providers.mock import MockProvider
@@ -379,3 +388,130 @@ async def test_issue40_offline_active_tools_and_changed_instructions(
     assert converted[0]["role"] == "user"
     assert "cache_control" in str(converted[0])
     assert _count_cache_controls(system, converted) <= 3
+
+
+def _stream_of(*parts) -> LLMStream:
+    async def _iter():
+        for part in parts:
+            yield part
+
+    stream = LLMStream()
+    stream.set_iterator(_iter())
+    return stream
+
+
+class _QueuedProvider(MockProvider):
+    """MockProvider replaying queued streams and recording every request."""
+
+    def __init__(self, streams: list[LLMStream]) -> None:
+        super().__init__(scenario="simple_text")
+        self._streams = list(streams)
+        self.requests: list[dict] = []
+
+    async def stream(
+        self, messages, *, system_prompt=None, tools=None, temperature=None, max_tokens=None
+    ) -> LLMStream:
+        self.requests.append(
+            {
+                "messages": list(messages),
+                "system_prompt": system_prompt,
+                "tools": tools,
+                "max_tokens": max_tokens,
+                "temperature": temperature,
+            }
+        )
+        if not self._streams:
+            raise AssertionError("queued streams exhausted")
+        return self._streams.pop(0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["automatic", "manual", "handoff"])
+async def test_tool_enabled_generation_failure_preserves_state(path, tmp_path, session_dir):
+    """Active tools + TOOL_USE then failed tool-free retry through real callers.
+
+    Covers task 4.7: the first attempt sends the active tool definitions,
+    earns the single permitted ``tools=None`` retry, and the retry's failure
+    aborts automatic compaction or raises for manual compaction and handoff
+    while leaving session entries, links, and prompts/contexts unchanged.
+    """
+    workdir = tmp_path / "project"
+    workdir.mkdir()
+    (workdir / "AGENTS.md").write_text("# Rules\n\nRULE-MARKER: be brief.\n", encoding="utf-8")
+
+    tools = get_tools(["read"])
+    tool_defs = get_tool_definitions(tools)
+    provider = _QueuedProvider(
+        [
+            _stream_of(
+                ToolCallStart(id="call-1", name="read", index=0, arguments={}),
+                ToolCallDelta(index=0, arguments_delta='{"path": "a.txt"}'),
+                StreamDone(stop_reason=StopReason.TOOL_USE),
+            ),
+            _stream_of(StreamDone(stop_reason=StopReason.LENGTH)),
+        ]
+    )
+
+    runtime = ConversationRuntime(
+        cwd=str(workdir),
+        model="mock-model",
+        model_provider="mock",
+        api_key=None,
+        base_url=None,
+        thinking_level="none",
+        tools=tools,
+    )
+    runtime.provider = provider
+    runtime.new_session()
+
+    session = runtime.session
+    agent = runtime.agent
+    assert session is not None and agent is not None
+    agent.config.context_window = 8192
+
+    session.append_message(UserMessage(content="question"))
+    session.append_message(
+        AssistantMessage(
+            content=[TextContent(text="answer")],
+            usage=Usage(input_tokens=7000, output_tokens=10),
+            stop_reason=StopReason.STOP,
+        )
+    )
+
+    entries_before = session.entries
+    messages_before = session.messages
+    prompt_before = agent.system_prompt
+    agent_context_before = agent.context
+    runtime_context_before = runtime.context
+
+    if path == "automatic":
+        events = [
+            event
+            async for event in agent._check_compaction(StopReason.STOP, agent.system_prompt, None)
+        ]
+        assert [event.type for event in events] == ["compaction_start", "compaction_end"]
+        end_event = events[-1]
+        assert isinstance(end_event, CompactionEndEvent)
+        assert end_event.aborted is True
+    elif path == "manual":
+        with pytest.raises(RuntimeError, match="Summary generation failed"):
+            await runtime.compact_now()
+    else:
+        with pytest.raises(RuntimeError, match="Handoff generation failed"):
+            await runtime.create_handoff("continue the work")
+
+    # First attempt carried active tool definitions; the permitted retry dropped them.
+    assert len(provider.requests) == 2
+    first_call, retry_call = provider.requests
+    assert first_call["tools"] == tool_defs
+    assert retry_call["tools"] is None
+    assert retry_call["messages"] == first_call["messages"]
+    assert first_call["system_prompt"] == prompt_before
+
+    # Failure left session history, handoff links, and prompts/contexts untouched.
+    assert session.entries == entries_before
+    assert session.messages == messages_before
+    assert runtime.session is session
+    assert agent.system_prompt == prompt_before
+    assert agent.context is agent_context_before
+    assert runtime.context is runtime_context_before

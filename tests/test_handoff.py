@@ -263,7 +263,7 @@ async def test_generate_handoff_prompt_uses_query_and_messages(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("max_tokens", [512, None])
-async def test_generate_handoff_prompt_forwards_max_tokens_and_disables_tools(
+async def test_generate_handoff_prompt_forwards_max_tokens_and_defaults_tools_none(
     monkeypatch, max_tokens
 ):
     provider = MockProvider()
