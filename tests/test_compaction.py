@@ -1080,11 +1080,13 @@ class TestCompactionRetryGuards:
 
         provider = MockProvider()
         calls = []
+        tools_args = []
         streams = []
         cancel_event = asyncio.Event()
 
         async def _stream(messages, **kwargs):
             calls.append(messages)
+            tools_args.append(kwargs.get("tools"))
             stream = NonSelfClosingStream()
             streams.append(stream)
 
@@ -1114,6 +1116,7 @@ class TestCompactionRetryGuards:
         assert end_event.aborted is True
         assert "interrupted" in end_event.reason
         assert len(calls) == 1
+        assert tools_args == [get_tool_definitions(get_tools(["read"]))]
         assert all(stream.aclose_count == 1 for stream in streams)
         assert session.entries == entries_before
         assert not any(isinstance(e, CompactionEntry) for e in session.entries)
@@ -1125,11 +1128,13 @@ class TestCompactionRetryGuards:
 
         provider = MockProvider()
         calls = []
+        tools_args = []
         streams = []
         cancel_event = asyncio.Event()
 
         async def _stream(messages, **kwargs):
             calls.append(messages)
+            tools_args.append(kwargs.get("tools"))
             stream = NonSelfClosingStream()
             streams.append(stream)
 
@@ -1163,6 +1168,8 @@ class TestCompactionRetryGuards:
         assert end_event.aborted is True
         assert "interrupted" in end_event.reason
         assert len(calls) == 2
+        assert tools_args[0] == get_tool_definitions(get_tools(["read"]))
+        assert tools_args[1] is None
         assert all(stream.aclose_count == 1 for stream in streams)
         assert session.entries == entries_before
         assert not any(isinstance(e, CompactionEntry) for e in session.entries)
@@ -1181,10 +1188,12 @@ class TestCompactionRetryGuards:
 
         provider = MockProvider()
         calls = []
+        tools_args = []
         streams = []
 
         async def _stream(messages, **kwargs):
             calls.append(messages)
+            tools_args.append(kwargs.get("tools"))
             stream = NonSelfClosingStream()
             streams.append(stream)
 
@@ -1203,6 +1212,7 @@ class TestCompactionRetryGuards:
             await app._runtime.compact_now()
 
         assert len(calls) == 1
+        assert tools_args == [get_tool_definitions(get_tools(["read"]))]
         assert all(stream.aclose_count == 1 for stream in streams)
         assert session.entries == entries_before
         assert not any(isinstance(e, CompactionEntry) for e in session.entries)
@@ -1220,10 +1230,12 @@ class TestCompactionInterruptEndsRun:
         session = Session.in_memory()
         cancel_event = asyncio.Event()
         calls: list[list[Message]] = []
+        tools_args: list[Any] = []
         streams: list[NonSelfClosingStream] = []
 
         async def _stream(messages, **kwargs):
             calls.append(messages)
+            tools_args.append(kwargs.get("tools"))
             call_index = len(calls)
             if call_index == 1:
                 # Regular turn ends STOP with usage past the overflow threshold.
@@ -1271,7 +1283,73 @@ class TestCompactionInterruptEndsRun:
         assert len(outcomes) == 1
         assert outcomes[0].aborted is True
         assert len(calls) == expected_calls
+        # The first summary attempt sent tools; the tool-free retry sent none.
+        assert tools_args[1] == get_tool_definitions(get_tools(["read"]))
+        if expected_calls == 3:
+            assert tools_args[2] is None
         assert all(stream.aclose_count == 1 for stream in streams)
+        # Only the initial user message and the turn's assistant message were
+        # appended: no compaction entry and no synthetic continuation message.
+        assert len(session.entries) == 2
+        assert not any(isinstance(e, CompactionEntry) for e in session.entries)
+
+
+class TestCompactionRetirementEndsRun:
+    """Provider retirement during compaction retry keeps the run's stop reason."""
+
+    @pytest.mark.asyncio
+    async def test_retirement_during_compaction_retry_ends_run_stop(self, monkeypatch):
+        monkeypatch.setattr(kon_config.agent, "turn_cooldown_seconds", 0)
+        session = Session.in_memory()
+        provider = MockProvider()
+        calls: list[list[Message]] = []
+        tools_args: list[Any] = []
+        streams: list[NonSelfClosingStream] = []
+
+        async def _stream(messages, **kwargs):
+            calls.append(messages)
+            tools_args.append(kwargs.get("tools"))
+            call_index = len(calls)
+            if call_index == 1:
+                # Regular turn ends STOP with usage past the overflow threshold.
+                # A self-closing scripted stream matches production turn reads.
+                turn = scripted_stream(
+                    TextPart(text="answer"), StreamDone(stop_reason=StopReason.STOP)
+                )
+                turn._usage = Usage(input_tokens=180_225, output_tokens=10)
+                return turn
+
+            stream = NonSelfClosingStream()
+            streams.append(stream)
+
+            async def _parts():
+                await provider.aclose()
+                yield StreamDone(stop_reason=StopReason.TOOL_USE)
+
+            stream.set_iterator(_parts())
+            return stream
+
+        monkeypatch.setattr(provider, "stream", _stream)
+        agent = Agent(
+            provider=provider,
+            tools=get_tools(["read"]),
+            session=session,
+            system_prompt="system",
+            config=AgentConfig(context_window=196_608, max_output_tokens=16_384),
+        )
+
+        events = [event async for event in agent.run("hi")]
+
+        assert len(calls) == 2
+        assert tools_args[1] == get_tool_definitions(get_tools(["read"]))
+        assert all(stream.aclose_count == 1 for stream in streams)
+        assert not any(isinstance(e, InterruptedEvent) for e in events)
+        outcomes = [e for e in events if e.type == "compaction_end"]
+        assert len(outcomes) == 1
+        assert outcomes[0].aborted is True
+        end = events[-1]
+        assert end.type == "agent_end"
+        assert end.stop_reason == StopReason.STOP
         # Only the initial user message and the turn's assistant message were
         # appended: no compaction entry and no synthetic continuation message.
         assert len(session.entries) == 2

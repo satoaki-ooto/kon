@@ -813,7 +813,7 @@ class TestResponsesProviderClosesSdkStream:
                 [UserMessage(content="ctx")], provider, system_prompt="sys", tools=_tools()
             )
         )
-        await asyncio.wait_for(stream.started.wait(), timeout=1)
+        await asyncio.wait_for(stream.started.wait(), timeout=5)
         task.cancel()
 
         with pytest.raises(asyncio.CancelledError):

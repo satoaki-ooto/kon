@@ -102,6 +102,10 @@ When a summary or handoff generation request sends active tool definitions and i
 - **WHEN** `asyncio.CancelledError` interrupts either the first stream or the permitted retry
 - **THEN** the opened stream is closed, `asyncio.CancelledError` propagates to the caller, and no further request is issued
 
-#### Scenario: Interrupt or provider retirement suppresses or discards the retry
-- **WHEN** automatic compaction's user interrupt is set before or during the permitted retry, or the provider was retired before the retry is issued
-- **THEN** every opened stream is closed, no further request is issued, the retried text is not returned, compaction reports aborted or handoff raises `RuntimeError`, history and links are unchanged, and the agent run ends with `StopReason.INTERRUPTED`
+#### Scenario: User interrupt suppresses or discards the automatic compaction retry
+- **WHEN** automatic compaction's user interrupt is set before or during the permitted retry
+- **THEN** every opened stream is closed, no further request is issued, the retried text is not returned, compaction reports aborted, history is unchanged, and the agent run ends with `StopReason.INTERRUPTED`
+
+#### Scenario: Provider retirement suppresses the retry
+- **WHEN** the provider was retired before the permitted retry is issued
+- **THEN** every opened stream is closed, no retry request is issued, compaction reports aborted or handoff raises `RuntimeError`, history and links are unchanged, and the agent run's stop reason is not changed to `INTERRUPTED`

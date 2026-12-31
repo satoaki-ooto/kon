@@ -505,10 +505,12 @@ async def test_create_handoff_rejects_retry_on_retired_provider(monkeypatch, ses
 
     provider = MockProvider()
     calls = []
+    tools_args = []
     streams = []
 
     async def _stream(messages, **kwargs):
         calls.append(messages)
+        tools_args.append(kwargs.get("tools"))
         stream = NonSelfClosingStream()
         streams.append(stream)
 
@@ -539,6 +541,7 @@ async def test_create_handoff_rejects_retry_on_retired_provider(monkeypatch, ses
         await app._runtime.create_handoff("implement phase two")
 
     assert len(calls) == 1
+    assert tools_args == [get_tool_definitions(app._tools)]
     assert all(stream.aclose_count == 1 for stream in streams)
     assert create_calls == 0
     assert app._runtime.session is source
