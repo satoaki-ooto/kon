@@ -3,9 +3,10 @@
 Issue #69 / OpenSpec ``69-session-continuity``. One recording provider drives
 a fresh v2 session (runtime creation) and a resumed v1 session through a
 complete tool exchange whose final answer overflows into automatic
-compaction, two more turns, manual compaction, a disk reload and a UI
-handoff. Each checkpoint asserts ordered provider requests, the compacted
-view, retained entry IDs, raw history, persisted bytes and handoff links.
+compaction, a large turn and a second small read, manual compaction, a
+disk reload and a UI handoff. Each checkpoint asserts ordered provider
+requests, the compacted view, retained entry IDs, raw history, persisted
+bytes and handoff links.
 """
 
 import json
@@ -44,6 +45,7 @@ BUFFER_TOKENS = 2048
 KEEP_RECENT_TOKENS = 700
 SUMMARY_PAIR_PROMPT = "What did we do so far?"
 TOOL_CALL_ID = "inspect-marker"
+FOLLOWUP_TOOL_CALL_ID = "inspect-followup"
 HANDOFF_GOAL = "finish marker check"
 HANDOFF_RESPONSE = "Task: finish marker check\nUse the inspected file."
 
@@ -95,6 +97,36 @@ def _assert_request(request: dict, messages: list, *, tools, system_prompt: str)
 def _assert_bounded_max_tokens(request: dict, provider) -> None:
     assert isinstance(request["max_tokens"], int)
     assert 0 < request["max_tokens"] <= provider.config.max_tokens
+
+
+def _assert_turn_request(request: dict, messages: list, *, agent, tool_defs) -> None:
+    """Exact uncapped request for a regular agent turn."""
+    _assert_request(request, messages, tools=tool_defs, system_prompt=agent.system_prompt)
+    assert request["max_tokens"] is None
+    assert request["temperature"] is None
+
+
+def _assert_prompt_request(request: dict, messages: list, *, system_prompt: str, provider) -> None:
+    """Exact tools-less prompt request (summary or handoff) with bounded output."""
+    _assert_request(request, messages, tools=None, system_prompt=system_prompt)
+    _assert_bounded_max_tokens(request, provider)
+    assert request["temperature"] is None
+
+
+def _tool_render(tool_call_id: str, call_msg: str) -> list:
+    """Expected chat render calls for one successful single-line read exchange."""
+    return [
+        call.start_tool("read", tool_call_id, call_msg, icon="→"),
+        call.set_tool_result(
+            tool_call_id,
+            "[dim](1 lines)[/dim]",
+            None,
+            True,
+            markup=True,
+            ui_details_full=None,
+            images=None,
+        ),
+    ]
 
 
 def _assert_link(entries: list, custom_type: str, target_id: str, query: str):
@@ -245,6 +277,9 @@ async def test_session_continuity_across_compaction_resume_and_handoff(
     marker = workdir / "marker.txt"
     marker.write_text("tool marker")
     tool_args = {"path": str(marker)}
+    followup_marker = workdir / "followup-marker.txt"
+    followup_marker.write_text("followup marker")
+    followup_tool_args = {"path": str(followup_marker)}
 
     question_query = "inspect marker"
     large_query = "large-" + "w" * 3_600
@@ -264,6 +299,16 @@ async def test_session_continuity_across_compaction_resume_and_handoff(
         content=[TextContent(text="     1\ttool marker")],
         ui_summary="[dim](1 lines)[/dim]",
     )
+    followup_call_message = AssistantMessage(
+        content=[ToolCall(id=FOLLOWUP_TOOL_CALL_ID, name="read", arguments=followup_tool_args)],
+        stop_reason=StopReason.TOOL_USE,
+    )
+    followup_result_message = ToolResultMessage(
+        tool_call_id=FOLLOWUP_TOOL_CALL_ID,
+        tool_name="read",
+        content=[TextContent(text="     1\tfollowup marker")],
+        ui_summary="[dim](1 lines)[/dim]",
+    )
     inspection_answer = _assistant("inspection done", usage=Usage(input_tokens=6400))
 
     provider = _RecordingProvider(
@@ -276,6 +321,11 @@ async def test_session_continuity_across_compaction_resume_and_handoff(
             _reply("inspection done", usage=Usage(input_tokens=6400)),
             _reply("auto summary"),
             _reply("large answer"),
+            scripted_stream(
+                ToolCallStart(id=FOLLOWUP_TOOL_CALL_ID, name="read", index=0),
+                ToolCallDelta(index=0, arguments_delta=json.dumps(followup_tool_args)),
+                StreamDone(stop_reason=StopReason.TOOL_USE),
+            ),
             _reply("short answer"),
             _reply("manual summary"),
             scripted_stream(
@@ -380,28 +430,22 @@ async def test_session_continuity_across_compaction_resume_and_handoff(
     assert len(provider.requests) == 3
     tool_request, follow_request, summary_request = provider.requests
     tool_defs = get_tool_definitions(runtime.tools)
-    _assert_request(
-        tool_request,
-        [*prior_view, *old_pair, question_user],
-        tools=tool_defs,
-        system_prompt=agent.system_prompt,
+    _assert_turn_request(
+        tool_request, [*prior_view, *old_pair, question_user], agent=agent, tool_defs=tool_defs
     )
-    assert tool_request["max_tokens"] is None
-    _assert_request(
+    _assert_turn_request(
         follow_request,
         [*prior_view, *old_pair, question_user, tool_call_message, result_message],
-        tools=tool_defs,
-        system_prompt=agent.system_prompt,
+        agent=agent,
+        tool_defs=tool_defs,
     )
-    assert follow_request["max_tokens"] is None
     instruction = UPDATE_SUMMARIZATION_PROMPT if prior_view else SUMMARIZATION_PROMPT
-    _assert_request(
+    _assert_prompt_request(
         summary_request,
         [*prior_view, *old_pair, UserMessage(content=instruction)],
-        tools=None,
         system_prompt=agent.system_prompt,
+        provider=provider,
     )
-    _assert_bounded_max_tokens(summary_request, provider)
     assert sum(_is_summary_request(r) for r in provider.requests) == 1
 
     tool_turn = [question_user, tool_call_message, result_message, inspection_answer]
@@ -413,39 +457,66 @@ async def test_session_continuity_across_compaction_resume_and_handoff(
         session, auto_view, auto_raw, tool_turn_ids, original_bytes, op="auto-compaction"
     )
 
-    # -- Two more turns, then manual compaction via the UI command ------------
+    # -- Large turn, then a second small read, then manual compaction ---------
     events = [event async for event in agent.run(large_query)]
     assert events[-1].type == "agent_end" and events[-1].total_turns == 1
     assert not [event for event in events if event.type == "error"]
     assert not [event for event in events if event.type == "compaction_end"]
-    assert provider.requests[3]["messages"] == [*auto_view, large_user]
+    assert len(provider.requests) == 4
+    _assert_turn_request(
+        provider.requests[3], [*auto_view, large_user], agent=agent, tool_defs=tool_defs
+    )
 
     events = [event async for event in agent.run(short_query)]
-    assert events[-1].type == "agent_end" and events[-1].total_turns == 1
+    assert events[-1].type == "agent_end" and events[-1].total_turns == 2
     assert not [event for event in events if event.type == "error"]
     assert not [event for event in events if event.type == "compaction_end"]
-    assert provider.requests[4]["messages"] == [*auto_view, large_user, large_answer, short_user]
+    assert len(provider.requests) == 6
+    followup_view = [*auto_view, large_user, large_answer, short_user]
+    _assert_turn_request(provider.requests[4], followup_view, agent=agent, tool_defs=tool_defs)
+    _assert_turn_request(
+        provider.requests[5],
+        [*followup_view, followup_call_message, followup_result_message],
+        agent=agent,
+        tool_defs=tool_defs,
+    )
 
-    short_ids = [_entry_id(session, message) for message in (short_user, short_answer)]
+    retained_ids = [
+        _entry_id(session, message)
+        for message in (short_user, followup_call_message, followup_result_message, short_answer)
+    ]
     app._handle_compact_command()
     assert app.worker is not None
     await app.worker
 
-    assert len(provider.requests) == 6
-    manual_request = provider.requests[5]
-    _assert_request(
+    assert len(provider.requests) == 7
+    manual_request = provider.requests[6]
+    _assert_prompt_request(
         manual_request,
         [*auto_view, large_user, large_answer, UserMessage(content=UPDATE_SUMMARIZATION_PROMPT)],
-        tools=None,
         system_prompt=agent.system_prompt,
+        provider=provider,
     )
-    _assert_bounded_max_tokens(manual_request, provider)
     assert sum(_is_summary_request(r) for r in provider.requests) == 2
 
-    final_view = [*_summary_pair("manual summary"), short_user, short_answer]
-    final_raw = [*auto_raw, large_user, large_answer, short_user, short_answer]
+    final_view = [
+        *_summary_pair("manual summary"),
+        short_user,
+        followup_call_message,
+        followup_result_message,
+        short_answer,
+    ]
+    final_raw = [
+        *auto_raw,
+        large_user,
+        large_answer,
+        short_user,
+        followup_call_message,
+        followup_result_message,
+        short_answer,
+    ]
     _assert_checkpoint(
-        session, final_view, final_raw, short_ids, original_bytes, op="manual-compaction"
+        session, final_view, final_raw, retained_ids, original_bytes, op="manual-compaction"
     )
     confirmed_ids = [entry.id for entry in session.entries]
     assert len(save_log) == 2  # automatic + manual compaction saves
@@ -470,11 +541,14 @@ async def test_session_continuity_across_compaction_resume_and_handoff(
     assert agent.provider is provider
     assert agent.config.context_window == WINDOW == runtime.context_window
 
-    _assert_checkpoint(source, final_view, final_raw, short_ids, original_bytes, op="resume")
+    _assert_checkpoint(source, final_view, final_raw, retained_ids, original_bytes, op="resume")
     assert [entry.id for entry in source.entries] == confirmed_ids
     assert source.compacted_view == session.compacted_view
 
     expected_call_msg = runtime.tools[0].format_call(runtime.tools[0].params(**tool_args))
+    expected_followup_call_msg = runtime.tools[0].format_call(
+        runtime.tools[0].params(**followup_tool_args)
+    )
     expected_render = (
         [call.add_user_message("hello   world"), call.add_compaction_message(500)]
         if variant == "resumed-v1"
@@ -483,21 +557,13 @@ async def test_session_continuity_across_compaction_resume_and_handoff(
         call.add_user_message(old_user.content),
         call.add_content("old answer"),
         call.add_user_message(question_query),
-        call.start_tool("read", TOOL_CALL_ID, expected_call_msg, icon="→"),
-        call.set_tool_result(
-            TOOL_CALL_ID,
-            "[dim](1 lines)[/dim]",
-            None,
-            True,
-            markup=True,
-            ui_details_full=None,
-            images=None,
-        ),
+        *_tool_render(TOOL_CALL_ID, expected_call_msg),
         call.add_content("inspection done"),
         call.add_compaction_message(6400),
         call.add_user_message(large_query),
         call.add_content("large answer"),
         call.add_user_message(short_query),
+        *_tool_render(FOLLOWUP_TOOL_CALL_ID, expected_followup_call_msg),
         call.add_content("short answer"),
         call.add_compaction_message(0),
         call.add_info_message("Resumed session"),
@@ -516,20 +582,20 @@ async def test_session_continuity_across_compaction_resume_and_handoff(
     assert pre_handoff_prompt == source.system_prompt
     save_mark = len(save_log)
     mark = len(chat.mock_calls)
+    input_box.reset_mock()
     app._handle_handoff_command(HANDOFF_GOAL)
     assert app.worker is not None
     await app.worker
 
-    assert len(provider.requests) == 7
-    handoff_request = provider.requests[6]
+    assert len(provider.requests) == 8
+    handoff_request = provider.requests[7]
     handoff_prompt = HANDOFF_PROMPT_TEMPLATE.format(query=HANDOFF_GOAL)
-    _assert_request(
+    _assert_prompt_request(
         handoff_request,
         [*final_view, UserMessage(content=handoff_prompt)],
-        tools=None,
         system_prompt=pre_handoff_prompt,
+        provider=provider,
     )
-    _assert_bounded_max_tokens(handoff_request, provider)
     assert sum(_is_summary_request(r) for r in provider.requests) == 2
     assert (
         sum(
@@ -549,9 +615,7 @@ async def test_session_continuity_across_compaction_resume_and_handoff(
     assert app._session is destination
     assert runtime.provider is provider
     assert provider.config.session_id == destination.id
-    input_box.clear.assert_called()
-    input_box.insert.assert_called_once_with(HANDOFF_RESPONSE)
-    input_box.focus.assert_called()
+    assert input_box.method_calls == [call.clear(), call.insert(HANDOFF_RESPONSE), call.focus()]
 
     forward = _assert_link(source.entries, "handoff_forward_link", destination.id, HANDOFF_GOAL)
     back = _assert_link(destination.entries, "handoff_backlink", source.id, HANDOFF_GOAL)
