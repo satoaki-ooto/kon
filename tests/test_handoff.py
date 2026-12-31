@@ -1,15 +1,25 @@
 import asyncio
+import json
 from collections.abc import AsyncIterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal, cast
+from unittest.mock import ANY, AsyncMock, Mock, call
 
 import pytest
 from conftest import NonSelfClosingStream, non_self_closing_stream, scripted_stream
 
 from kon import config as kon_config
-from kon.core.compaction import calculate_request_budget
-from kon.core.handoff import format_handoff_prompt, generate_handoff_prompt
+from kon.core.compaction import (
+    SUMMARIZATION_PROMPT,
+    UPDATE_SUMMARIZATION_PROMPT,
+    calculate_request_budget,
+)
+from kon.core.handoff import (
+    HANDOFF_PROMPT_TEMPLATE,
+    format_handoff_prompt,
+    generate_handoff_prompt,
+)
 from kon.core.types import (
     AssistantMessage,
     StopReason,
@@ -19,17 +29,21 @@ from kon.core.types import (
     TextContent,
     TextPart,
     ThinkPart,
+    ToolCall,
     ToolCallDelta,
     ToolCallStart,
+    ToolResultMessage,
+    Usage,
     UserMessage,
 )
 from kon.llm.base import LLMStream
 from kon.llm.providers.mock import MockProvider
-from kon.loop import build_system_prompt
+from kon.loop import Agent, AgentConfig, build_system_prompt
 from kon.runtime import ConversationRuntime
-from kon.session import CustomMessageEntry, Session
+from kon.session import CustomMessageEntry, MessageEntry, Session
 from kon.tools import ReadTool, get_tool_definitions
 from kon.ui.commands import CommandsMixin
+from kon.ui.session_ui import SessionUIMixin
 
 
 @pytest.fixture
@@ -42,8 +56,8 @@ def _assistant(text: str) -> AssistantMessage:
     return AssistantMessage(content=[TextContent(text=text)], stop_reason=StopReason.STOP)
 
 
-def _recording_provider(monkeypatch, text: str = "Task: handoff result"):
-    """MockProvider whose stream() records kwargs and returns a STOP text stream."""
+def _recording_provider(monkeypatch, text: str = "Task: handoff result", *, streams=None):
+    """MockProvider recording each request and returning scripted streams or a STOP reply."""
     provider = MockProvider()
     requests = []
 
@@ -58,6 +72,8 @@ def _recording_provider(monkeypatch, text: str = "Task: handoff result"):
                 "max_tokens": max_tokens,
             }
         )
+        if streams is not None:
+            return next(streams)
         return scripted_stream(TextPart(text=text), StreamDone(stop_reason=StopReason.STOP))
 
     monkeypatch.setattr(provider, "stream", _stream)
@@ -1172,3 +1188,224 @@ def test_clear_conversation_creates_session_with_persisted_system_prompt(monkeyp
     assert app._session is not None
     assert captured["system_prompt"] == build_system_prompt("/test/project", tools=[])
     assert app._session.system_prompt == captured["system_prompt"]
+
+
+class _ContinuityApp(_TestCommandsApp, SessionUIMixin):
+    _render_session_entries = SessionUIMixin._render_session_entries
+
+    def run_worker(self, coro, exclusive=False):
+        self.worker = coro
+        return coro
+
+
+def _summary_pair(text):
+    return [UserMessage(content="What did we do so far?"), _assistant(text)]
+
+
+def _assert_checkpoint(session, expected, raw, retained_ids, original):
+    assert session.messages == expected
+    assert session.all_messages == raw
+    view = session.compacted_view
+    assert not view.boundary.invalid_references
+    assert [e.id for e in view.message_entries] == retained_ids
+    assert view.latest_compaction and view.latest_compaction.kept_from_entry_id == retained_ids[0]
+    data = session.session_file.read_bytes()
+    assert data.startswith(original)
+    header, *entries = map(json.loads, data.splitlines())
+    assert header["version"] == (1 if original else 2)
+    assert [e["id"] for e in entries] == [e.id for e in session.entries]
+    latest = [e for e in entries if e["type"] == "compaction"][-1]
+    assert latest["summary"] == expected[1].content[0].text
+    assert latest["kept_from_entry_id"] == retained_ids[0]
+    assert "first_kept_entry_id" not in latest
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", [2, 1], ids=["fresh-v2", "resumed-v1"])
+async def test_compaction_resume_handoff_continuity(version, request, session_dir, monkeypatch):
+    monkeypatch.setattr(kon_config.compaction, "on_overflow", "pause")
+    monkeypatch.setattr(kon_config.compaction, "keep_recent_tokens", 700)
+    monkeypatch.setattr(kon_config.compaction, "buffer_tokens", 2048)
+
+    original = b""
+    legacy_raw = []
+    prior = []
+    if version == 1:
+        path = request.getfixturevalue("v1_session_path")
+        original = path.read_bytes()
+        session = Session.load(path)
+        legacy_raw = [UserMessage(content="hello   world")]
+        prior = _summary_pair("legacy summary")
+    else:
+        session = Session.create("/test/project", system_prompt="test")
+    assert session.messages == prior
+    assert session.all_messages == legacy_raw
+
+    # The old and middle turns each exceed 700 tokens. Each following turn fits.
+    old = [UserMessage(content="old-" + "x" * 20000), _assistant("old answer")]
+    for message in old:
+        session.append_message(message)
+    recent = UserMessage(content="recent-" + "y" * 1200)
+    middle = UserMessage(content="middle-" + "z" * 3600)
+    question = UserMessage(content="inspect marker")
+    marker = session_dir / "marker.txt"
+    marker.write_text("tool marker")
+    args = {"path": str(marker)}
+    goal = "finish marker check"
+    prompt = "Task: finish marker check\nUse the inspected file."
+
+    def reply(text):
+        return scripted_stream(TextPart(text=text), StreamDone(stop_reason=StopReason.STOP))
+
+    overflow = reply("recent answer")
+    overflow._usage = Usage(input_tokens=6400)
+    streams = iter(
+        [
+            overflow,
+            reply("auto summary"),
+            reply("middle answer"),
+            scripted_stream(
+                ToolCallStart(id="inspect", name="read", index=0, arguments=args),
+                StreamDone(stop_reason=StopReason.TOOL_USE),
+            ),
+            reply("inspection done"),
+            reply("manual summary"),
+            reply(prompt),
+        ]
+    )
+    provider, requests = _recording_provider(monkeypatch, streams=streams)
+    provider.config.max_tokens = 2048
+    chat = Mock(remove_all_children=AsyncMock())
+    input_box = _FakeInput()
+    app = _ContinuityApp(session, provider, chat, input_box, info_bar=Mock())
+    runtime = app._runtime
+    runtime.context_window = 8192
+    runtime.tools.append(ReadTool())
+    agent = Agent(
+        provider=provider,
+        tools=runtime.tools,
+        session=session,
+        system_prompt=session.system_prompt,
+        config=AgentConfig(context_window=8192),
+    )
+    runtime.agent = agent
+    app._sync_runtime_state()
+
+    def check_request(index, messages, instruction):
+        recorded = requests[index]
+        assert recorded["messages"] == [*messages, UserMessage(content=instruction)]
+        assert recorded["tools"] is None
+        assert recorded["system_prompt"] == session.system_prompt
+        assert 0 < recorded["max_tokens"] <= 2048
+
+    async def run_turn(query):
+        events = [event async for event in agent.run(query)]
+        assert not [e for e in events if e.type == "error"]
+        return [e for e in events if e.type == "compaction_end"]
+
+    completed = await run_turn(recent.content)
+    assert len(completed) == 1 and not completed[0].aborted, completed
+    assert len(requests) == 2
+    assert requests[0]["messages"] == [*prior, *old, recent]
+    check_request(
+        1, [*prior, *old], UPDATE_SUMMARIZATION_PROMPT if prior else SUMMARIZATION_PROMPT
+    )
+    answer = _assistant("recent answer")
+    answer.usage = Usage(input_tokens=6400)
+    first = [*_summary_pair("auto summary"), recent, answer]
+    raw = [*legacy_raw, *old, recent, answer]
+    first_ids = [e.id for e in session.entries if isinstance(e, MessageEntry)][-2:]
+    _assert_checkpoint(session, first, raw, first_ids, original)
+
+    assert not await run_turn(middle.content)
+    assert len(requests) == 3
+    assert requests[2]["messages"] == [*first, middle]
+    prefix = [*first, middle, _assistant("middle answer")]
+    assert session.messages == prefix
+    assert not await run_turn(question.content)
+    tool_call = AssistantMessage(
+        content=[ToolCall(id="inspect", name="read", arguments=args)],
+        stop_reason=StopReason.TOOL_USE,
+    )
+    result = ToolResultMessage(
+        tool_name="read",
+        tool_call_id="inspect",
+        content=[TextContent(text="     1\ttool marker")],
+        ui_summary="[dim](1 lines)[/dim]",
+    )
+    suffix = [question, tool_call, result, _assistant("inspection done")]
+    assert len(requests) == 5
+    assert requests[3]["messages"] == [*prefix, question]
+    assert requests[4]["messages"] == [*prefix, question, tool_call, result]
+    assert session.messages == [*prefix, *suffix]
+    raw.extend([middle, _assistant("middle answer"), *suffix])
+    retained_ids = [e.id for e in session.entries[-4:]]
+    assert [e.id for e in session.compacted_view.message_entries][:2] == first_ids
+
+    app._handle_compact_command()
+    await app.worker
+    chat.add_compaction_message.assert_called_once()
+    assert len(requests) == 6
+    check_request(5, prefix, UPDATE_SUMMARIZATION_PROMPT)
+    final = [*_summary_pair("manual summary"), *suffix]
+    _assert_checkpoint(session, final, raw, retained_ids, original)
+    confirmed_ids = [e.id for e in session.entries]
+
+    chat.reset_mock()
+    assert session.session_file
+    await app._load_session(session.session_file)
+    source = app._session
+    assert source is not None and source is not session and source.id == session.id
+    assert source is runtime.session is app._agent.session
+    assert source.compacted_view == session.compacted_view
+    assert [e.id for e in source.entries] == confirmed_ids
+    _assert_checkpoint(source, final, raw, retained_ids, original)
+    history = [
+        call.add_user_message(old[0].content),
+        call.add_content("old answer"),
+        call.add_user_message(recent.content),
+        call.add_content("recent answer"),
+        call.add_compaction_message(6400),
+        call.add_user_message(middle.content),
+        call.add_content("middle answer"),
+        call.add_user_message(question.content),
+        call.start_tool("read", "inspect", ANY, icon=ANY),
+        call.set_tool_result(
+            "inspect",
+            result.ui_summary,
+            None,
+            True,
+            markup=True,
+            ui_details_full=None,
+            images=None,
+        ),
+        call.add_content("inspection done"),
+        call.add_compaction_message(0),
+    ]
+    if version == 1:
+        history[:0] = [call.add_user_message("hello   world"), call.add_compaction_message(500)]
+    history_methods = {entry[0] for entry in history}
+    assert [c for c in chat.method_calls if c[0] in history_methods] == history
+
+    input_box.focused = False
+    app._handle_handoff_command(goal)
+    await app.worker
+    assert len(requests) == 7
+    check_request(6, final, HANDOFF_PROMPT_TEMPLATE.format(query=goal))
+    assert input_box.cleared and input_box.focused and input_box.inserted == prompt
+    destination = app._session
+    assert destination is not None and destination.id != source.id
+    assert destination is runtime.session is app._agent.session
+    assert provider.config.session_id == destination.id
+    _assert_checkpoint(source, final, raw, retained_ids, original)
+    for current, kind, target in [
+        (source, "handoff_forward_link", destination),
+        (destination, "handoff_backlink", source),
+    ]:
+        assert current.session_file
+        saved = Session.load(current.session_file)
+        assert saved.id == current.id
+        assert saved.entries == current.entries
+        links = [e for e in saved.entries if isinstance(e, CustomMessageEntry)]
+        assert len(links) == 1 and links[0].custom_type == kind
+        assert links[0].details == {"target_session_id": target.id, "query": goal}

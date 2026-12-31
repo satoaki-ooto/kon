@@ -696,24 +696,6 @@ def test_session_list_includes_parent_session_id(tmp_path, monkeypatch):
     assert by_id[child.id].parent_session_id == parent_id
 
 
-@pytest.fixture
-def v1_session_path(tmp_path):
-    path = tmp_path / "v1-session.jsonl"
-    path.write_bytes(
-        b'{"type":"header", "version":1, "id":"v1sess", "timestamp":"2024-01-01T00:00:00+00:00",'
-        b' "cwd":"/test/project", "system_prompt":"legacy  prompt", "tools":["read","write"],'
-        b' "initial_thinking_level":"low"}\n'
-        b'{"type":"message", "id":"msg-1", "parent_id":null,'
-        b' "timestamp":"2024-01-01T00:00:01+00:00",'
-        b' "message":{"role":"user","content":"hello   world"}}\n'
-        b'{"type":"compaction", "id":"cmp-1", "parent_id":"msg-1",'
-        b' "timestamp":"2024-01-01T00:00:02+00:00",'
-        b' "summary":"legacy summary", "first_kept_entry_id":"msg-1", "tokens_before":500,'
-        b' "extra_field":{"nested":true}}\n'
-    )
-    return path
-
-
 def _fail_next_open(monkeypatch, mode, fail_at, error=None):
     """Fail the next ``kon.session.open`` in ``mode`` once at ``write`` or ``flush``.
 
