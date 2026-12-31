@@ -109,31 +109,39 @@ def _assert_link(entries: list, custom_type: str, target_id: str, query: str):
     return links[0]
 
 
-def _assert_checkpoint(session: Session, view, raw, retained_ids, original: bytes) -> None:
+def _assert_checkpoint(
+    session: Session, view, raw, retained_ids, original: bytes, *, op: str
+) -> None:
     """Confirmed state: ordered view, raw history, retained IDs, file bytes."""
-    assert session.messages == view
-    assert session.all_messages == raw
+    assert session.messages == view, f"{op}: ordered view"
+    assert session.all_messages == raw, f"{op}: raw history"
     compacted = session.compacted_view
-    assert not compacted.boundary.invalid_references
-    assert [entry.id for entry in compacted.message_entries] == retained_ids
+    assert not compacted.boundary.invalid_references, f"{op}: boundary references"
+    assert [entry.id for entry in compacted.message_entries] == retained_ids, (
+        f"{op}: retained entry IDs"
+    )
     latest = compacted.latest_compaction
-    assert latest is not None
-    assert latest.kept_from_entry_id == (retained_ids[0] if retained_ids else None)
+    assert latest is not None, f"{op}: latest compaction"
+    assert latest.kept_from_entry_id == (retained_ids[0] if retained_ids else None), (
+        f"{op}: kept_from_entry_id"
+    )
 
     path = session.session_file
-    assert path is not None
+    assert path is not None, f"{op}: session file"
     data = path.read_bytes()
-    assert data.startswith(original)
+    assert data.startswith(original), f"{op}: original byte prefix"
     header_line, *entry_lines = data.splitlines()
-    assert json.loads(header_line)["version"] == (1 if original else 2)
+    assert json.loads(header_line)["version"] == (1 if original else 2), f"{op}: header"
     file_entries = [json.loads(line) for line in entry_lines]
-    assert [entry["id"] for entry in file_entries] == [entry.id for entry in session.entries]
+    assert [entry["id"] for entry in file_entries] == [entry.id for entry in session.entries], (
+        f"{op}: persisted entry IDs"
+    )
     compactions = [entry for entry in file_entries if entry["type"] == "compaction"]
-    assert compactions
+    assert compactions, f"{op}: compaction entry"
     last = compactions[-1]
-    assert last["summary"] == latest.summary
-    assert last["kept_from_entry_id"] == latest.kept_from_entry_id
-    assert "first_kept_entry_id" not in last
+    assert last["summary"] == latest.summary, f"{op}: persisted summary"
+    assert last["kept_from_entry_id"] == latest.kept_from_entry_id, f"{op}: persisted kept_from"
+    assert "first_kept_entry_id" not in last, f"{op}: legacy field absent"
 
 
 def _is_summary_request(request: dict) -> bool:
@@ -160,10 +168,11 @@ class _RecordingProvider(MockProvider):
         index = len(self.requests)
         self.requests.append(
             {
-                "messages": messages,
+                "messages": list(messages),
                 "system_prompt": system_prompt,
                 "tools": tools,
                 "max_tokens": max_tokens,
+                "temperature": temperature,
             }
         )
         try:
@@ -220,7 +229,11 @@ class _ContinuityApp(CommandsMixin, SessionUIMixin):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("variant", ["fresh-v2", "resumed-v1"])
 async def test_session_continuity_across_compaction_resume_and_handoff(
-    variant: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, session_dir, v1_session_path
+    variant: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    session_dir,
+    request: pytest.FixtureRequest,
 ) -> None:
     monkeypatch.setattr(kon_config.compaction, "on_overflow", "pause")
     monkeypatch.setattr(kon_config.compaction, "buffer_tokens", BUFFER_TOKENS)
@@ -291,14 +304,16 @@ async def test_session_continuity_across_compaction_resume_and_handoff(
         runtime.new_session()
         session = runtime.session
     else:
+        v1_session_path = request.getfixturevalue("v1_session_path")
         original_bytes = v1_session_path.read_bytes()
         session = runtime.load_session(v1_session_path)
     assert session is not None
+    assert isinstance(runtime.agent, Agent)
+    assert runtime.agent.session is session
+    assert runtime.agent.provider is provider
     agent = runtime.prepare_for_run()
     assert isinstance(agent, Agent)
     assert agent is runtime.agent
-    assert agent.session is session
-    assert agent.provider is provider
     assert runtime.provider is provider
     assert agent.config.context_window == WINDOW == runtime.context_window
     assert agent.system_prompt == session.system_prompt
@@ -394,15 +409,21 @@ async def test_session_continuity_across_compaction_resume_and_handoff(
     assert tool_turn_ids == [_entry_id(session, message) for message in tool_turn]
     auto_view = [*_summary_pair("auto summary"), *tool_turn]
     auto_raw = [*prior_raw, *old_pair, *tool_turn]
-    _assert_checkpoint(session, auto_view, auto_raw, tool_turn_ids, original_bytes)
+    _assert_checkpoint(
+        session, auto_view, auto_raw, tool_turn_ids, original_bytes, op="auto-compaction"
+    )
 
     # -- Two more turns, then manual compaction via the UI command ------------
-    for query in (large_query, short_query):
-        events = [event async for event in agent.run(query)]
-        assert events[-1].type == "agent_end" and events[-1].total_turns == 1
-        assert not [event for event in events if event.type == "compaction_end"]
-
+    events = [event async for event in agent.run(large_query)]
+    assert events[-1].type == "agent_end" and events[-1].total_turns == 1
+    assert not [event for event in events if event.type == "error"]
+    assert not [event for event in events if event.type == "compaction_end"]
     assert provider.requests[3]["messages"] == [*auto_view, large_user]
+
+    events = [event async for event in agent.run(short_query)]
+    assert events[-1].type == "agent_end" and events[-1].total_turns == 1
+    assert not [event for event in events if event.type == "error"]
+    assert not [event for event in events if event.type == "compaction_end"]
     assert provider.requests[4]["messages"] == [*auto_view, large_user, large_answer, short_user]
 
     short_ids = [_entry_id(session, message) for message in (short_user, short_answer)]
@@ -423,7 +444,9 @@ async def test_session_continuity_across_compaction_resume_and_handoff(
 
     final_view = [*_summary_pair("manual summary"), short_user, short_answer]
     final_raw = [*auto_raw, large_user, large_answer, short_user, short_answer]
-    _assert_checkpoint(session, final_view, final_raw, short_ids, original_bytes)
+    _assert_checkpoint(
+        session, final_view, final_raw, short_ids, original_bytes, op="manual-compaction"
+    )
     confirmed_ids = [entry.id for entry in session.entries]
     assert len(save_log) == 2  # automatic + manual compaction saves
     for entry in save_log:
@@ -447,7 +470,7 @@ async def test_session_continuity_across_compaction_resume_and_handoff(
     assert agent.provider is provider
     assert agent.config.context_window == WINDOW == runtime.context_window
 
-    _assert_checkpoint(source, final_view, final_raw, short_ids, original_bytes)
+    _assert_checkpoint(source, final_view, final_raw, short_ids, original_bytes, op="resume")
     assert [entry.id for entry in source.entries] == confirmed_ids
     assert source.compacted_view == session.compacted_view
 
@@ -567,4 +590,7 @@ async def test_session_continuity_across_compaction_resume_and_handoff(
         in chat.mock_calls[mark:]
     )
     assert call.show_status("Handoff ready") in chat.mock_calls[mark:]
+    errors = [
+        c for c in chat.mock_calls[mark:] if c[0] == "add_info_message" and c.kwargs.get("error")
+    ]
     assert errors == []
