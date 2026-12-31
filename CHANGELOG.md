@@ -6,6 +6,26 @@ All notable changes to this project will be documented in this file.
 
 - No changes yet.
 
+## 26.12.31.0 - 2026-12-31
+
+### Added
+
+- Added iterative compaction with recent-turn retention across automatic and manual compaction (`compaction.keep_recent_tokens`), including component-based token estimation, observed-usage calibration, retained-turn budgeting, safe user-message boundary selection, and atomic confirmed writes (#39, #44, #45, #50, #51, #52, #53).
+- Introduced session schema v2 with `kept_from_entry_id` compaction entries, active-branch retention-boundary validation, and active compacted view restoration while preserving backwards compatibility with v1 sessions (#48, #67, #49).
+- Added offline end-to-end session continuity integration tests covering compaction, resume, and handoff for both fresh v2 and resumed v1 sessions (#69).
+- Added Phase 1 compaction & prompt prefix caching design documentation and `REVIEW.md` review guidelines (#41, #71).
+
+### Changed
+
+- Excluded Markdown files (`*.md`) from `[tool.ruff.format]` so Ruff formatting checks do not fail on prose docs (#90).
+
+### Fixed
+
+- Rejected incomplete or non-`STOP` compaction and handoff responses instead of saving partial summaries (#42).
+- Summarized the active compacted view iteratively rather than re-sending discarded history on subsequent compactions (#43).
+- Clamped compaction and `/handoff` output token limits against estimated request input, using the active compacted view and failure-safe link persistence for handoff (#46, #47, #80).
+- Preserved existing JSONL bytes when appending to resumed sessions and rejected cyclic parent chains in `get_branch` (#66, #89).
+
 ## 26.12.29.1 - 2026-12-29
 
 ### Added
