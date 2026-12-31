@@ -10,3 +10,7 @@ fi
 
 uv sync --group dev
 hk install --mise
+
+if command -v gh >/dev/null 2>&1; then
+  gh repo set-default origin || echo "Warning: failed to set gh default repository" >&2
+fi
