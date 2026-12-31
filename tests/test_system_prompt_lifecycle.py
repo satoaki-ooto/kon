@@ -20,7 +20,7 @@ from kon.context import Context
 from kon.core.types import AssistantMessage, StopReason, TextContent, UserMessage
 from kon.llm.providers.mock import MockProvider
 from kon.runtime import ConversationRuntime
-from kon.session import Session
+from kon.session import CustomMessageEntry, Session
 from kon.ui.app import Kon
 from kon.ui.commands import CommandsMixin
 
@@ -535,6 +535,10 @@ async def test_handoff_source_link_failure_keeps_source(
     assert agent.system_prompt == prompt_before
     assert agent.context is context_before
     assert runtime.context is runtime_context_before
+    assert not any(
+        isinstance(e, CustomMessageEntry) and e.custom_type == "handoff_forward_link"
+        for e in source.all_entries
+    )
     assert loads == [str(tmp_path)]
     assert builds == [str(tmp_path)]
 
@@ -563,3 +567,25 @@ def test_resume_restores_persisted_prompt_without_rebuild(tmp_path, prompt_count
     assert agent is not None
     assert agent.system_prompt == saved_prompt
     assert "RULE-LATER" not in agent.system_prompt
+
+
+def test_resume_restores_empty_saved_prompt_without_rebuild(
+    tmp_path, prompt_counters, session_dir
+):
+    _loads, builds = prompt_counters
+    runtime = _make_runtime(tmp_path)
+
+    session = runtime.create_session(system_prompt="")
+    path = session.session_file
+    assert path is not None
+    session.ensure_persisted()
+    assert Session.load(path).system_prompt == ""
+    builds.clear()
+
+    runtime.load_session(path)
+
+    assert builds == []
+    agent = runtime.agent
+    assert agent is not None
+    assert agent.system_prompt == ""
+    assert Session.load(path).system_prompt == ""

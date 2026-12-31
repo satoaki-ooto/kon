@@ -11,6 +11,7 @@ Overflow formula:
     total_tokens >= context_window - min(buffer_tokens, max_output_tokens, context_window // 4)
 """
 
+import asyncio
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
@@ -455,13 +456,15 @@ async def generate_summary(
     *,
     prompt: str | None = None,
     tools: list[ToolDefinition] | None = None,
+    cancel_event: asyncio.Event | None = None,
 ) -> str:
     """Send the given conversation view + summarization prompt to the LLM.
 
     ``prompt`` selects the summarization instruction appended after ``messages``;
     it defaults to ``SUMMARIZATION_PROMPT`` when not provided. ``tools`` are the
     active tool definitions sent with the request; a retryable completion
-    outcome earns one retry without them.
+    outcome earns one retry without them. ``cancel_event`` suppresses that
+    retry once set.
     """
     summary_prompt = prompt if prompt is not None else SUMMARIZATION_PROMPT
     summary_messages: list[Message] = [*messages, InstructionMessage(content=summary_prompt)]
@@ -473,4 +476,5 @@ async def generate_summary(
         system_prompt=system_prompt,
         tools=tools,
         max_tokens=max_tokens,
+        cancel_event=cancel_event,
     )

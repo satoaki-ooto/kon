@@ -19,4 +19,4 @@ On `/new`, `/clear`, and successful `/handoff`, the system SHALL reload project 
 
 #### Scenario: Handoff fails before the switch point
 - **WHEN** handoff prompt generation or either session save fails
-- **THEN** the source agent keeps its previous prompt and context and no destination session or links are created
+- **THEN** the source agent keeps its previous prompt and context, runtime and agent stay on the source session, and the source has no `handoff_forward_link`; a destination file already saved may remain on disk as `session-handoff` specifies

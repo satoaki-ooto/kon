@@ -147,9 +147,10 @@ class ConversationRuntime:
     def resolve_system_prompt(
         self, session: Session | None = None, context: Context | None = None
     ) -> str:
-        return (session.system_prompt if session else None) or build_system_prompt(
-            self.cwd, context=context, tools=self.tools
-        )
+        saved = session.system_prompt if session else None
+        if saved is not None:
+            return saved
+        return build_system_prompt(self.cwd, context=context, tools=self.tools)
 
     def _resolve_provider(self, model: str, provider: str | None) -> str | None:
         model_info = _catalog_model(model, provider)

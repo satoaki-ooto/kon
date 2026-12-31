@@ -13,6 +13,7 @@ active tool definitions and the first stream ends in a retryable outcome
 inputs.
 """
 
+import asyncio
 from collections.abc import Sequence
 
 from ..core.types import (
@@ -40,7 +41,7 @@ class RetryableCompletionError(RuntimeError):
 async def collect_completed_text(stream: LLMStream, operation: str) -> str:
     text_parts: list[str] = []
     saw_tool_event = False
-    propagating = False
+    pending: BaseException | None = None
     try:
         async for part in stream:
             if isinstance(part, StreamError):
@@ -67,16 +68,20 @@ async def collect_completed_text(stream: LLMStream, operation: str) -> str:
                     )
                 return text
         raise RuntimeError(f"{operation} generation failed: stream ended without completion")
-    except BaseException:
-        propagating = True
+    except BaseException as exc:
+        pending = exc
         raise
     finally:
         try:
             await stream.aclose()
-        except Exception:
-            # A close failure must not mask an in-flight exception.
-            if not propagating:
+        except Exception as close_exc:
+            # A close failure must not mask an in-flight exception. A retryable
+            # outcome is the exception: without a confirmed close the retry
+            # must not run, so surface a non-retryable error instead.
+            if pending is None:
                 raise
+            if isinstance(pending, RetryableCompletionError):
+                raise RuntimeError(str(pending)) from close_exc
 
 
 async def generate_completed_text(
@@ -87,6 +92,7 @@ async def generate_completed_text(
     system_prompt: str | None,
     tools: list[ToolDefinition] | None,
     max_tokens: int | None,
+    cancel_event: asyncio.Event | None = None,
 ) -> str:
     """Collect a completed generation, retrying once without tools when eligible.
 
@@ -95,7 +101,8 @@ async def generate_completed_text(
     identical messages, system prompt, and ``max_tokens``; the first stream is
     already closed by ``collect_completed_text`` before the retry request is
     issued. All first-attempt output is discarded and requested tools never
-    execute.
+    execute. ``cancel_event`` suppresses the retry (and discards a completed
+    retry) once set, and a provider retired before the retry blocks it.
     """
     request_messages = list(messages)
     stream = await provider.stream(
@@ -106,7 +113,14 @@ async def generate_completed_text(
     except RetryableCompletionError:
         if not tools:
             raise
+    if cancel_event is not None and cancel_event.is_set():
+        raise RuntimeError(f"{operation} generation interrupted")
+    if provider.retire_requested:
+        raise RuntimeError(f"{operation} generation failed: provider retired before retry")
     stream = await provider.stream(
         request_messages, system_prompt=system_prompt, tools=None, max_tokens=max_tokens
     )
-    return await collect_completed_text(stream, operation)
+    text = await collect_completed_text(stream, operation)
+    if cancel_event is not None and cancel_event.is_set():
+        raise RuntimeError(f"{operation} generation interrupted")
+    return text

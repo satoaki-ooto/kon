@@ -1058,6 +1058,156 @@ class TestCompactionFailurePreservesSession:
         assert compaction_entries[0].summary == "Summary 1"
 
 
+class TestCompactionRetryGuards:
+    """Interrupt and provider-retirement guards on the tool-free retry path."""
+
+    @staticmethod
+    def _overflowing_session() -> Session:
+        session = Session.in_memory()
+        session.append_message(UserMessage(content="hi"))
+        session.append_message(
+            AssistantMessage(
+                content=[TextContent(text="usable")],
+                usage=Usage(input_tokens=180_225, output_tokens=10),
+            )
+        )
+        return session
+
+    @pytest.mark.asyncio
+    async def test_auto_compaction_interrupt_during_first_stream_aborts(self, monkeypatch):
+        session = self._overflowing_session()
+        entries_before = list(session.entries)
+
+        provider = MockProvider()
+        calls = []
+        streams = []
+        cancel_event = asyncio.Event()
+
+        async def _stream(messages, **kwargs):
+            calls.append(messages)
+            stream = NonSelfClosingStream()
+            streams.append(stream)
+
+            async def _parts():
+                cancel_event.set()
+                yield StreamDone(stop_reason=StopReason.TOOL_USE)
+
+            stream.set_iterator(_parts())
+            return stream
+
+        monkeypatch.setattr(provider, "stream", _stream)
+        agent = Agent(
+            provider=provider,
+            tools=get_tools(["read"]),
+            session=session,
+            system_prompt="system",
+            config=AgentConfig(context_window=196_608, max_output_tokens=16_384),
+        )
+
+        events = [
+            e async for e in agent._check_compaction(StopReason.STOP, "system", cancel_event)
+        ]
+
+        assert [e.type for e in events] == ["compaction_start", "compaction_end"]
+        end_event = events[-1]
+        assert end_event.type == "compaction_end"
+        assert end_event.aborted is True
+        assert "interrupted" in end_event.reason
+        assert len(calls) == 1
+        assert all(stream.aclose_count == 1 for stream in streams)
+        assert session.entries == entries_before
+        assert not any(isinstance(e, CompactionEntry) for e in session.entries)
+
+    @pytest.mark.asyncio
+    async def test_auto_compaction_interrupt_during_retry_aborts(self, monkeypatch):
+        session = self._overflowing_session()
+        entries_before = list(session.entries)
+
+        provider = MockProvider()
+        calls = []
+        streams = []
+        cancel_event = asyncio.Event()
+
+        async def _stream(messages, **kwargs):
+            calls.append(messages)
+            stream = NonSelfClosingStream()
+            streams.append(stream)
+
+            async def _parts():
+                if len(calls) == 1:
+                    yield StreamDone(stop_reason=StopReason.TOOL_USE)
+                else:
+                    yield TextPart(text="summary text")
+                    cancel_event.set()
+                    yield StreamDone(stop_reason=StopReason.STOP)
+
+            stream.set_iterator(_parts())
+            return stream
+
+        monkeypatch.setattr(provider, "stream", _stream)
+        agent = Agent(
+            provider=provider,
+            tools=get_tools(["read"]),
+            session=session,
+            system_prompt="system",
+            config=AgentConfig(context_window=196_608, max_output_tokens=16_384),
+        )
+
+        events = [
+            e async for e in agent._check_compaction(StopReason.STOP, "system", cancel_event)
+        ]
+
+        assert [e.type for e in events] == ["compaction_start", "compaction_end"]
+        end_event = events[-1]
+        assert end_event.type == "compaction_end"
+        assert end_event.aborted is True
+        assert "interrupted" in end_event.reason
+        assert len(calls) == 2
+        assert all(stream.aclose_count == 1 for stream in streams)
+        assert session.entries == entries_before
+        assert not any(isinstance(e, CompactionEntry) for e in session.entries)
+
+    @pytest.mark.asyncio
+    async def test_manual_compaction_rejects_retry_on_retired_provider(self, monkeypatch):
+        session = Session.in_memory()
+        session.append_message(UserMessage(content="hi"))
+        session.append_message(
+            AssistantMessage(
+                content=[TextContent(text="usable")],
+                usage=Usage(input_tokens=100, output_tokens=50),
+            )
+        )
+        entries_before = list(session.entries)
+
+        provider = MockProvider()
+        calls = []
+        streams = []
+
+        async def _stream(messages, **kwargs):
+            calls.append(messages)
+            stream = NonSelfClosingStream()
+            streams.append(stream)
+
+            async def _parts():
+                await provider.aclose()
+                yield StreamDone(stop_reason=StopReason.TOOL_USE)
+
+            stream.set_iterator(_parts())
+            return stream
+
+        monkeypatch.setattr(provider, "stream", _stream)
+        app = _TestCommandsApp(session=session, provider=provider, chat=None)
+        app._runtime.tools = get_tools(["read"])
+
+        with pytest.raises(RuntimeError, match="provider retired before retry"):
+            await app._runtime.compact_now()
+
+        assert len(calls) == 1
+        assert all(stream.aclose_count == 1 for stream in streams)
+        assert session.entries == entries_before
+        assert not any(isinstance(e, CompactionEntry) for e in session.entries)
+
+
 # ---------------------------------------------------------------------------
 # session.messages compacted view tests
 # ---------------------------------------------------------------------------

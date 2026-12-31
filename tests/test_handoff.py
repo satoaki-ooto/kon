@@ -494,6 +494,63 @@ async def test_create_handoff_generation_failure_preserves_source_session(monkey
 
 
 @pytest.mark.asyncio
+async def test_create_handoff_rejects_retry_on_retired_provider(monkeypatch, session_dir):
+    source = Session.create("/test/project", provider="mock", model_id="mock-model")
+    source.append_message(UserMessage(content="fix bug"))
+    source.append_message(_assistant("done"))
+    source_path = source.session_file
+    assert source_path is not None
+    source_bytes = source_path.read_bytes()
+    original_entries = list(source.entries)
+
+    provider = MockProvider()
+    calls = []
+    streams = []
+
+    async def _stream(messages, **kwargs):
+        calls.append(messages)
+        stream = NonSelfClosingStream()
+        streams.append(stream)
+
+        async def _parts():
+            await provider.aclose()
+            yield StreamDone(stop_reason=StopReason.TOOL_USE)
+
+        stream.set_iterator(_parts())
+        return stream
+
+    monkeypatch.setattr(provider, "stream", _stream)
+    app = _TestCommandsApp(
+        session=source, provider=provider, chat=_FakeChat(), input_box=_FakeInput()
+    )
+    app._tools.append(ReadTool())
+
+    create_calls = 0
+    original_create = Session.create
+
+    def _spy_create(*args, **kwargs):
+        nonlocal create_calls
+        create_calls += 1
+        return original_create(*args, **kwargs)
+
+    monkeypatch.setattr(Session, "create", _spy_create)
+
+    with pytest.raises(RuntimeError, match="provider retired before retry"):
+        await app._runtime.create_handoff("implement phase two")
+
+    assert len(calls) == 1
+    assert all(stream.aclose_count == 1 for stream in streams)
+    assert create_calls == 0
+    assert app._runtime.session is source
+    assert source.entries == original_entries
+    assert source_path.read_bytes() == source_bytes
+    assert not any(
+        isinstance(e, CustomMessageEntry) and e.custom_type == "handoff_forward_link"
+        for e in source.all_entries
+    )
+
+
+@pytest.mark.asyncio
 async def test_do_handoff_creates_link_entries_and_prefills_prompt(monkeypatch, session_dir):
     session = Session.in_memory("/test/project", provider="mock", model_id="mock-model")
     session.append_message(UserMessage(content="fix bug"))

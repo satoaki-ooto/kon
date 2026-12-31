@@ -9,12 +9,14 @@ inputs, but only when active tool definitions were sent.
 
 import asyncio
 from collections.abc import AsyncIterator
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from conftest import NonSelfClosingStream
 
 from kon.core.compaction import SUMMARIZATION_PROMPT, UPDATE_SUMMARIZATION_PROMPT, generate_summary
+from kon.core.completion import RetryableCompletionError
 from kon.core.handoff import HANDOFF_PROMPT_TEMPLATE, generate_handoff_prompt
 from kon.core.types import (
     StopReason,
@@ -28,6 +30,8 @@ from kon.core.types import (
     ToolDefinition,
     UserMessage,
 )
+from kon.llm.base import ProviderConfig
+from kon.llm.providers.openai_responses import OpenAIResponsesProvider
 
 
 def _iter_parts(*parts: StreamPart) -> AsyncIterator[StreamPart]:
@@ -71,6 +75,7 @@ class _QueuedProvider:
         self._streams = list(streams)
         self._events = events
         self.calls: list[dict[str, Any]] = []
+        self.retire_requested = False
 
     async def stream(
         self,
@@ -150,6 +155,16 @@ def generation(request) -> _Generation:
 
 async def _raise_close_error() -> None:
     raise RuntimeError("aclose failed")
+
+
+async def _generate_summary(provider, *, tools=None, cancel_event=None):
+    return await generate_summary(
+        [UserMessage(content="ctx")],
+        provider,
+        system_prompt="sys",
+        tools=tools,
+        cancel_event=cancel_event,
+    )
 
 
 def test_generation_prompts_forbid_tools_and_require_plain_text():
@@ -357,6 +372,7 @@ class TestFailedRetry:
                 (TextPart(text="cut"), StreamDone(stop_reason=StopReason.LENGTH)),
                 id="retry-length",
             ),
+            pytest.param((StreamDone(stop_reason=StopReason.ERROR),), id="retry-error"),
             pytest.param((StreamError(error="retry blew up"),), id="retry-stream-error"),
             pytest.param((TextPart(text="never done"),), id="retry-missing-done"),
         ],
@@ -518,7 +534,7 @@ class TestCancellation:
 
 class TestCleanupPreservesFailures:
     @pytest.mark.asyncio
-    async def test_first_close_failure_does_not_block_retry(self, generation):
+    async def test_first_close_failure_prevents_retry(self, generation):
         events: list[tuple[str, Any]] = []
         first = _stream(events, "first", StreamDone(stop_reason=StopReason.TOOL_USE))
         first.set_close_callback(_raise_close_error)
@@ -527,11 +543,18 @@ class TestCleanupPreservesFailures:
         )
         provider = _QueuedProvider([first, retry], events)
 
-        result = await generation(provider, tools=_tools())
+        with pytest.raises(RuntimeError) as exc_info:
+            await generation(provider, tools=_tools())
 
-        assert result == generation.expected("ok")
-        assert len(provider.calls) == 2
-        assert events == [("stream", 0), ("close", "first"), ("stream", 1), ("close", "retry")]
+        # The close failure turns the retryable outcome into a plain
+        # RuntimeError, so the retry is never issued.
+        assert not isinstance(exc_info.value, RetryableCompletionError)
+        assert "tool_use" in str(exc_info.value)
+        assert isinstance(exc_info.value.__cause__, RuntimeError)
+        assert str(exc_info.value.__cause__) == "aclose failed"
+        assert len(provider.calls) == 1
+        assert events == [("stream", 0), ("close", "first")]
+        assert first.aclose_count == 1
 
     @pytest.mark.asyncio
     async def test_retry_close_failure_preserves_stream_error(self, generation):
@@ -546,3 +569,184 @@ class TestCleanupPreservesFailures:
 
         assert len(provider.calls) == 2
         assert events == [("stream", 0), ("close", "first"), ("stream", 1), ("close", "retry")]
+
+
+class TestInterruptSuppressesRetry:
+    """``cancel_event`` is checked only on the retry path (Issue #40 review)."""
+
+    @pytest.mark.asyncio
+    async def test_interrupt_before_retry_skips_second_request(self):
+        events: list[tuple[str, Any]] = []
+        cancel_event = asyncio.Event()
+        cancel_event.set()
+        first = _stream(events, "first", StreamDone(stop_reason=StopReason.TOOL_USE))
+        provider = _QueuedProvider([first], events)
+
+        with pytest.raises(RuntimeError, match="Summary generation interrupted"):
+            await _generate_summary(provider, tools=_tools(), cancel_event=cancel_event)
+
+        assert len(provider.calls) == 1
+        assert events == [("stream", 0), ("close", "first")]
+        assert first.aclose_count == 1
+
+    @pytest.mark.asyncio
+    async def test_interrupt_during_retry_discards_result(self):
+        events: list[tuple[str, Any]] = []
+        cancel_event = asyncio.Event()
+
+        async def _retry_parts() -> AsyncIterator[StreamPart]:
+            yield TextPart(text="retry text")
+            cancel_event.set()
+            yield StreamDone(stop_reason=StopReason.STOP)
+
+        first = _stream(events, "first", StreamDone(stop_reason=StopReason.TOOL_USE))
+        retry = _stream(events, "retry", iterator=_retry_parts())
+        provider = _QueuedProvider([first, retry], events)
+
+        with pytest.raises(RuntimeError, match="Summary generation interrupted"):
+            await _generate_summary(provider, tools=_tools(), cancel_event=cancel_event)
+
+        assert len(provider.calls) == 2
+        assert provider.calls[1]["tools"] is None
+        assert events == [("stream", 0), ("close", "first"), ("stream", 1), ("close", "retry")]
+        assert all(stream.aclose_count == 1 for stream in (first, retry))
+
+    @pytest.mark.asyncio
+    async def test_unset_event_still_retries(self):
+        events: list[tuple[str, Any]] = []
+        first = _stream(events, "first", StreamDone(stop_reason=StopReason.TOOL_USE))
+        retry = _stream(
+            events, "retry", TextPart(text="ok"), StreamDone(stop_reason=StopReason.STOP)
+        )
+        provider = _QueuedProvider([first, retry], events)
+
+        result = await _generate_summary(provider, tools=_tools(), cancel_event=asyncio.Event())
+
+        assert result == "ok"
+        assert len(provider.calls) == 2
+        assert events == [("stream", 0), ("close", "first"), ("stream", 1), ("close", "retry")]
+
+
+class TestRetiredProviderSkipsRetry:
+    @pytest.mark.asyncio
+    async def test_retired_provider_blocks_retry(self):
+        events: list[tuple[str, Any]] = []
+        first = _stream(events, "first")
+        provider = _QueuedProvider([first], events)
+
+        async def _retire_then_tool_use() -> AsyncIterator[StreamPart]:
+            provider.retire_requested = True
+            yield StreamDone(stop_reason=StopReason.TOOL_USE)
+
+        first.set_iterator(_retire_then_tool_use())
+
+        with pytest.raises(RuntimeError, match="provider retired before retry"):
+            await _generate_summary(provider, tools=_tools())
+
+        assert len(provider.calls) == 1
+        assert events == [("stream", 0), ("close", "first")]
+        assert first.aclose_count == 1
+
+
+class _FakeResponseStream:
+    """Async-iterable fake for ``client.responses.create`` results."""
+
+    def __init__(self, events: list[Any], log: list[tuple[str, Any]], label: str) -> None:
+        self._events = list(events)
+        self._log = log
+        self._label = label
+        self.close_calls = 0
+
+    def __aiter__(self) -> AsyncIterator[Any]:
+        return self._iterate()
+
+    async def _iterate(self) -> AsyncIterator[Any]:
+        for event in self._events:
+            yield event
+
+    async def close(self) -> None:
+        self.close_calls += 1
+        self._log.append(("close", self._label))
+
+
+class _FakeResponsesEndpoint:
+    def __init__(self, owner: "_FakeResponsesClient") -> None:
+        self._owner = owner
+
+    async def create(self, **params: Any) -> _FakeResponseStream:
+        self._owner.log.append(("create", self._owner.created))
+        self._owner.created += 1
+        return self._owner.streams.pop(0)
+
+
+class _FakeResponsesClient:
+    def __init__(self, streams: list[_FakeResponseStream], log: list[tuple[str, Any]]) -> None:
+        self.streams = list(streams)
+        self.log = log
+        self.created = 0
+        self.responses = _FakeResponsesEndpoint(self)
+
+    async def close(self) -> None:
+        return None
+
+
+def _sdk_completed(response_id: str = "resp") -> SimpleNamespace:
+    return SimpleNamespace(
+        type="response.completed",
+        response=SimpleNamespace(status="completed", usage=None, id=response_id),
+    )
+
+
+def _sdk_tool_use_stream(log: list[tuple[str, Any]], label: str) -> _FakeResponseStream:
+    return _FakeResponseStream(
+        [
+            SimpleNamespace(
+                type="response.output_item.added",
+                item=SimpleNamespace(
+                    type="function_call", id="item-1", call_id="call-1", name="read", arguments=""
+                ),
+            ),
+            _sdk_completed(f"{label}-resp"),
+        ],
+        log,
+        label,
+    )
+
+
+def _sdk_text_stream(
+    log: list[tuple[str, Any]], label: str, text: str = "done"
+) -> _FakeResponseStream:
+    return _FakeResponseStream(
+        [
+            SimpleNamespace(type="response.output_text.delta", delta=text),
+            _sdk_completed(f"{label}-resp"),
+        ],
+        log,
+        label,
+    )
+
+
+class TestResponsesProviderClosesSdkStream:
+    """The real Responses provider must close the SDK stream before a retry."""
+
+    @pytest.mark.asyncio
+    async def test_first_sdk_stream_closes_before_retry_request(self, monkeypatch):
+        events: list[tuple[str, Any]] = []
+        first = _sdk_tool_use_stream(events, "first")
+        retry = _sdk_text_stream(events, "retry", text="final answer")
+        client = _FakeResponsesClient([first, retry], events)
+
+        provider = OpenAIResponsesProvider(
+            ProviderConfig(api_key="test", model="gpt-5", provider="openai-responses")
+        )
+        monkeypatch.setattr(provider, "_get_client", lambda: client)
+
+        result = await generate_summary(
+            [UserMessage(content="ctx")], provider, system_prompt="sys", tools=_tools()
+        )
+
+        assert result == "final answer"
+        assert client.created == 2
+        assert events == [("create", 0), ("close", "first"), ("create", 1), ("close", "retry")]
+        assert first.close_calls == 1
+        assert retry.close_calls == 1

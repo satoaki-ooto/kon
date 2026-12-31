@@ -115,8 +115,10 @@ class Agent:
         self.config = config or AgentConfig()
         self._cwd = cwd or os.getcwd()
         self._context = context or Context.load(self._cwd)
-        self._system_prompt = system_prompt or build_system_prompt(
-            self._cwd, self._context, tools=tools
+        self._system_prompt = (
+            system_prompt
+            if system_prompt is not None
+            else build_system_prompt(self._cwd, self._context, tools=tools)
         )
         self._run_usage = Usage()
 
@@ -346,6 +348,7 @@ class Agent:
                 max_tokens=plan.budget.max_tokens,
                 prompt=plan.prompt,
                 tools=tool_defs,
+                cancel_event=cancel_event,
             )
         except Exception as e:
             yield CompactionEndEvent(

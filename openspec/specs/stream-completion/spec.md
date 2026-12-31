@@ -101,3 +101,7 @@ When a summary or handoff generation request sends active tool definitions and i
 #### Scenario: Cancellation during generation is not retried
 - **WHEN** `asyncio.CancelledError` interrupts either the first stream or the permitted retry
 - **THEN** the opened stream is closed, `asyncio.CancelledError` propagates to the caller, and no further request is issued
+
+#### Scenario: Interrupt or provider retirement suppresses or discards the retry
+- **WHEN** automatic compaction's user interrupt is set before or during the permitted retry, or the provider was retired before the retry is issued
+- **THEN** every opened stream is closed, no further request is issued, the retried text is not returned, compaction reports aborted or handoff raises `RuntimeError`, and history and links are unchanged
