@@ -65,10 +65,10 @@ Install the latest commit on the default branch (`main`):
 uv tool install git+https://github.com/satoaki-ooto/kon
 ```
 
-Or pin a specific release tag (for example, `v26.12.29.0`):
+Or pin a specific release tag (for example, `v27.1.1.0`):
 
 ```bash
-uv tool install git+https://github.com/satoaki-ooto/kon@v26.12.29.0
+uv tool install git+https://github.com/satoaki-ooto/kon@v27.1.1.0
 ```
 
 To update an installed copy:
