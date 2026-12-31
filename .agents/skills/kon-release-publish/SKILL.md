@@ -25,6 +25,7 @@ Use this skill when the user asks to cut a new Kon version, tag it, and/or creat
 - `pyproject.toml` → `[project].version`
 - `src/kon/version.py` → fallback `VERSION = "..."`
 - `uv.lock` → local package version block
+- `README.md` → pinned install tag example `uv tool install git+https://github.com/satoaki-ooto/kon@v<version>` (and its surrounding `for example, \`v<version>\`` text)
 
 ## Release workflow
 
@@ -39,7 +40,7 @@ Use this skill when the user asks to cut a new Kon version, tag it, and/or creat
    - Commit message: `docs: update changelog for <version>`
 
 3. **Version bump**
-   - Update version in all 3 files above
+   - Update version in all files listed in "Files to bump" above
 
 4. **Quality gates**
    - `uv run ruff format .`
@@ -78,7 +79,7 @@ Use this skill when the user asks to cut a new Kon version, tag it, and/or creat
 ## Output checklist to report
 
 - Changelog updated for `<version>`
-- Version bumped in all files
+- Version bumped in all files (including the README pinned tag example)
 - Checks passed
 - Commit hash
 - Tag created and pushed
