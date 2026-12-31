@@ -32,12 +32,6 @@ from kon.tools import ReadTool, get_tool_definitions
 from kon.ui.commands import CommandsMixin
 
 
-@pytest.fixture
-def session_dir(tmp_path, monkeypatch):
-    monkeypatch.setattr(Session, "get_sessions_dir", staticmethod(lambda _cwd: tmp_path))
-    return tmp_path
-
-
 def _assistant(text: str) -> AssistantMessage:
     return AssistantMessage(content=[TextContent(text=text)], stop_reason=StopReason.STOP)
 
