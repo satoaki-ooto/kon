@@ -1672,3 +1672,463 @@ def test_load_cyclic_parent_id_raises_value_error(tmp_path, cyclic_entries):
     message = str(exc_info.value)
     assert str(path) in message
     assert cyclic_entries[-1]["id"] in message
+
+
+def test_confirmed_appends_in_memory_session():
+    session = Session.in_memory("/test/project")
+    user_id = session.append_message(UserMessage(content="hello"))
+    compaction_id = session.append_compaction_persisted(
+        summary="in-memory summary",
+        kept_from_entry_id=user_id,
+        tokens_before=42,
+        details={"usage": {"input_tokens": 40}},
+    )
+    continuation_id = session.append_message_persisted(UserMessage(content="continue"))
+
+    assert session.session_file is None
+    compaction = session.get_entry(compaction_id)
+    assert isinstance(compaction, CompactionEntry)
+    assert compaction.summary == "in-memory summary"
+    assert compaction.kept_from_entry_id == user_id
+    assert compaction.tokens_before == 42
+    assert compaction.details == {"usage": {"input_tokens": 40}}
+    assert compaction.parent_id == user_id
+
+    continuation = session.get_entry(continuation_id)
+    assert isinstance(continuation, MessageEntry)
+    assert continuation.parent_id == compaction_id
+    assert session.leaf_id == continuation_id
+
+    assert session.messages == [
+        UserMessage(content="What did we do so far?"),
+        AssistantMessage(
+            content=[TextContent(text="in-memory summary")], stop_reason=StopReason.STOP
+        ),
+        UserMessage(content="hello"),
+        UserMessage(content="continue"),
+    ]
+
+
+def test_confirmed_appends_force_initial_write_and_continue(tmp_path, monkeypatch, user_message):
+    monkeypatch.setattr("kon.session.Session.get_sessions_dir", lambda cwd: tmp_path)
+    session = Session.create("/test/project")
+    user_id = session.append_message(user_message)
+    assert session.session_file is not None
+    assert not session.session_file.exists()
+
+    compaction_id = session.append_compaction_persisted(
+        summary="first summary", kept_from_entry_id=user_id, tokens_before=100
+    )
+    # The confirmed write flushed the session, including the buffered user entry.
+    assert session.session_file.exists()
+    assert session._flushed is True
+    assert session._persisted_entries_count == 2
+
+    continuation_id = session.append_message_persisted(UserMessage(content="continue"))
+    assert session.leaf_id == continuation_id
+
+    saved = session.session_file.read_bytes()
+    session.ensure_persisted()
+    session.ensure_persisted()
+    assert session.session_file.read_bytes() == saved
+
+    loaded = Session.load(session.session_file)
+    assert [e.id for e in loaded.entries] == [user_id, compaction_id, continuation_id]
+    compaction = loaded.get_entry(compaction_id)
+    assert isinstance(compaction, CompactionEntry)
+    assert compaction.kept_from_entry_id == user_id
+    continuation = loaded.get_entry(continuation_id)
+    assert isinstance(continuation, MessageEntry)
+    assert continuation.parent_id == compaction_id
+    assert loaded.leaf_id == continuation_id
+
+
+def test_confirmed_appends_on_resumed_session_preserve_prefix(v1_session_path, user_message):
+    session = Session.load(v1_session_path)
+    original = v1_session_path.read_bytes()
+
+    new_user = session.append_message(user_message)
+    compaction_id = session.append_compaction_persisted(
+        summary="resumed summary",
+        kept_from_entry_id=new_user,
+        tokens_before=800,
+        details={"tokens": {"input": 700}},
+    )
+    continuation_id = session.append_message_persisted(UserMessage(content="carry on"))
+
+    saved = v1_session_path.read_bytes()
+    assert saved.startswith(original)
+
+    loaded = Session.load(v1_session_path)
+    assert [e.id for e in loaded.entries] == [
+        "msg-1",
+        "cmp-1",
+        new_user,
+        compaction_id,
+        continuation_id,
+    ]
+    compaction = loaded.get_entry(compaction_id)
+    assert isinstance(compaction, CompactionEntry)
+    assert compaction.parent_id == new_user
+    assert compaction.kept_from_entry_id == new_user
+    assert compaction.tokens_before == 800
+    assert compaction.details == {"tokens": {"input": 700}}
+    continuation = loaded.get_entry(continuation_id)
+    assert isinstance(continuation, MessageEntry)
+    assert continuation.parent_id == compaction_id
+
+    assert loaded.messages == [
+        UserMessage(content="What did we do so far?"),
+        AssistantMessage(
+            content=[TextContent(text="resumed summary")], stop_reason=StopReason.STOP
+        ),
+        user_message,
+        UserMessage(content="carry on"),
+    ]
+
+
+@pytest.mark.parametrize("fail_at", ["write", "flush"])
+def test_confirmed_compaction_append_rolls_back_only_tail(
+    v1_session_path, user_message, monkeypatch, fail_at
+):
+    session = Session.load(v1_session_path)
+    original = v1_session_path.read_bytes()
+    persisted_size = session._persisted_size
+
+    # An ordinary append failure keeps its entry pending (#66 semantics).
+    _fail_next_open(monkeypatch, "a", "write")
+    with pytest.raises(OSError):
+        session.append_message(user_message)
+    pending_id = session.all_entries[-1].id
+    assert session.leaf_id == pending_id
+    assert session._persisted_entries_count == 2
+    assert v1_session_path.read_bytes() == original
+
+    view_before = session.compacted_view
+    by_id_before = set(session._by_id)
+
+    _fail_next_open(monkeypatch, "a", fail_at)
+    with pytest.raises(OSError):
+        session.append_compaction_persisted(summary="lost summary", tokens_before=1)
+
+    # Only the unconfirmed compaction tail is removed; the pending entry stays.
+    assert [e.id for e in session.entries] == ["msg-1", "cmp-1", pending_id]
+    assert session.leaf_id == pending_id
+    assert set(session._by_id) == by_id_before
+    assert session.get_entry(pending_id) is not None
+    assert session.compacted_view == view_before
+    assert session._persisted_entries_count == 2
+    assert session._persisted_size == persisted_size
+    assert session._append_blocked is False
+    assert v1_session_path.read_bytes() == original
+
+    # An unrelated append and repeated saves persist pending entries, never the failed one.
+    new_id = session.append_message(UserMessage(content="after failure"))
+    session.ensure_persisted()
+    session.ensure_persisted()
+
+    saved = v1_session_path.read_bytes()
+    assert saved.startswith(original)
+    loaded = Session.load(v1_session_path)
+    assert [e.id for e in loaded.entries] == ["msg-1", "cmp-1", pending_id, new_id]
+    assert all(
+        not (isinstance(e, CompactionEntry) and e.summary == "lost summary")
+        for e in loaded.entries
+    )
+    new_entry = loaded.get_entry(new_id)
+    assert isinstance(new_entry, MessageEntry)
+    assert new_entry.parent_id == pending_id
+
+
+def test_confirmed_append_open_failure_skips_rollback_and_block(v1_session_path, monkeypatch):
+    session = Session.load(v1_session_path)
+    original = v1_session_path.read_bytes()
+    truncate_calls = []
+    monkeypatch.setattr("os.truncate", lambda *args: truncate_calls.append(args))
+    _fail_next_open_call(monkeypatch, "a", PermissionError("simulated open failure"))
+
+    with pytest.raises(PermissionError, match="simulated open failure"):
+        session.append_compaction_persisted(summary="lost", tokens_before=1)
+
+    assert truncate_calls == []
+    assert session._append_blocked is False
+    assert session._persisted_entries_count == 2
+    assert session.leaf_id == "cmp-1"
+    assert [e.id for e in session.entries] == ["msg-1", "cmp-1"]
+    assert v1_session_path.read_bytes() == original
+
+    session.ensure_persisted()
+    loaded = Session.load(v1_session_path)
+    assert [e.id for e in loaded.entries] == ["msg-1", "cmp-1"]
+
+
+def test_confirmed_append_base_exception_rolls_back(v1_session_path, monkeypatch):
+    session = Session.load(v1_session_path)
+    original = v1_session_path.read_bytes()
+    truncate_sizes = []
+    real_truncate = os.truncate
+
+    def _record_truncate(path, size):
+        truncate_sizes.append(size)
+        return real_truncate(path, size)
+
+    monkeypatch.setattr("os.truncate", _record_truncate)
+    _fail_next_open(monkeypatch, "a", "write", KeyboardInterrupt())
+
+    with pytest.raises(KeyboardInterrupt):
+        session.append_message_persisted(UserMessage(content="continue"))
+
+    assert truncate_sizes == [len(original)]
+    assert v1_session_path.read_bytes() == original
+    assert session.leaf_id == "cmp-1"
+    assert [e.id for e in session.entries] == ["msg-1", "cmp-1"]
+    assert session._persisted_entries_count == 2
+
+    session.ensure_persisted()
+    loaded = Session.load(v1_session_path)
+    assert [e.id for e in loaded.entries] == ["msg-1", "cmp-1"]
+
+
+def test_confirmed_append_blocked_after_failed_rollback(v1_session_path, monkeypatch):
+    session = Session.load(v1_session_path)
+    _fail_next_open(monkeypatch, "a", "write")
+
+    def _fail_truncate(*args, **kwargs):
+        raise OSError("simulated truncate failure")
+
+    monkeypatch.setattr("os.truncate", _fail_truncate)
+
+    with pytest.raises(RuntimeError, match="unknown state") as exc_info:
+        session.append_compaction_persisted(summary="lost", tokens_before=1)
+    assert isinstance(exc_info.value.__cause__, OSError)
+    assert session._append_blocked is True
+
+    # In-memory rollback still removed only the unconfirmed entry.
+    assert session.leaf_id == "cmp-1"
+    assert [e.id for e in session.entries] == ["msg-1", "cmp-1"]
+
+    corrupted = v1_session_path.read_bytes()
+    open_calls = []
+
+    def _forbidden_open(*args, **kwargs):
+        open_calls.append((args, kwargs))
+        raise AssertionError("session file must not be opened while append is blocked")
+
+    monkeypatch.setattr("kon.session.open", _forbidden_open, raising=False)
+
+    with pytest.raises(RuntimeError, match="unknown state"):
+        session.ensure_persisted()
+    with pytest.raises(RuntimeError, match="unknown state"):
+        session.append_compaction_persisted(summary="again", tokens_before=1)
+    with pytest.raises(RuntimeError, match="unknown state"):
+        session.append_message_persisted(UserMessage(content="again"))
+    with pytest.raises(RuntimeError, match="unknown state"):
+        session.append_custom_message_persisted("note", "again")
+    with pytest.raises(RuntimeError, match="unknown state"):
+        session.append_message(UserMessage(content="again"))
+
+    assert open_calls == []
+    assert v1_session_path.read_bytes() == corrupted
+
+
+def test_failed_continuation_preserves_confirmed_compaction(
+    v1_session_path, user_message, monkeypatch
+):
+    session = Session.load(v1_session_path)
+    original = v1_session_path.read_bytes()
+    compaction_id = session.append_compaction_persisted(
+        summary="durable summary", kept_from_entry_id=None, tokens_before=900
+    )
+    assert session.leaf_id == compaction_id
+    after_compaction = v1_session_path.read_bytes()
+    assert after_compaction.startswith(original)
+
+    _fail_next_open(monkeypatch, "a", "write")
+    with pytest.raises(OSError):
+        session.append_message_persisted(UserMessage(content="continue"))
+
+    # The confirmed compaction stays active; the continuation is gone everywhere.
+    assert session.leaf_id == compaction_id
+    assert [e.id for e in session.entries] == ["msg-1", "cmp-1", compaction_id]
+    assert isinstance(session.entries[-1], CompactionEntry)
+    assert session.get_entry(compaction_id) is not None
+    assert session._persisted_entries_count == 3
+    assert session._append_blocked is False
+    assert v1_session_path.read_bytes() == after_compaction
+
+    loaded = Session.load(v1_session_path)
+    summaries = [e.summary for e in loaded.entries if isinstance(e, CompactionEntry)]
+    assert summaries == ["legacy summary", "durable summary"]
+
+    # A later unrelated save chains onto the confirmed compaction; no continuation appears.
+    new_id = session.append_message(user_message)
+    session.ensure_persisted()
+    loaded = Session.load(v1_session_path)
+    assert [e.id for e in loaded.entries] == ["msg-1", "cmp-1", compaction_id, new_id]
+    new_entry = loaded.get_entry(new_id)
+    assert isinstance(new_entry, MessageEntry)
+    assert new_entry.parent_id == compaction_id
+    latest = session.compacted_view.latest_compaction
+    assert latest is not None
+    assert latest.id == compaction_id
+
+
+def test_blocked_after_uncertain_continuation_rollback(v1_session_path, monkeypatch):
+    session = Session.load(v1_session_path)
+    compaction_id = session.append_compaction_persisted(
+        summary="kept summary", kept_from_entry_id=None, tokens_before=1
+    )
+    _fail_next_open(monkeypatch, "a", "write")
+
+    def _fail_truncate(*args, **kwargs):
+        raise OSError("simulated truncate failure")
+
+    monkeypatch.setattr("os.truncate", _fail_truncate)
+
+    with pytest.raises(RuntimeError, match="unknown state") as exc_info:
+        session.append_message_persisted(UserMessage(content="continue"))
+    assert isinstance(exc_info.value.__cause__, OSError)
+    assert session._append_blocked is True
+
+    # The last confirmed compaction remains exposed in memory.
+    assert session.leaf_id == compaction_id
+    assert isinstance(session.entries[-1], CompactionEntry)
+    latest = session.compacted_view.latest_compaction
+    assert latest is not None
+    assert latest.id == compaction_id
+
+    corrupted = v1_session_path.read_bytes()
+    open_calls = []
+
+    def _forbidden_open(*args, **kwargs):
+        open_calls.append((args, kwargs))
+        raise AssertionError("session file must not be opened while append is blocked")
+
+    monkeypatch.setattr("kon.session.open", _forbidden_open, raising=False)
+
+    with pytest.raises(RuntimeError, match="unknown state"):
+        session.ensure_persisted()
+    with pytest.raises(RuntimeError, match="unknown state"):
+        session.append_message_persisted(UserMessage(content="again"))
+
+    assert open_calls == []
+    assert v1_session_path.read_bytes() == corrupted
+
+
+@pytest.mark.parametrize("fail_at", ["write", "flush"])
+def test_confirmed_compaction_initial_write_failure_keeps_session_unflushed(
+    tmp_path, monkeypatch, fail_at, user_message
+):
+    monkeypatch.setattr("kon.session.Session.get_sessions_dir", lambda cwd: tmp_path)
+    session = Session.create("/test/project")
+    user_id = session.append_message(user_message)
+    assert session.session_file is not None
+    assert not session.session_file.exists()
+
+    _fail_next_open(monkeypatch, "w", fail_at)
+    with pytest.raises(OSError):
+        session.append_compaction_persisted(
+            summary="lost", tokens_before=1, kept_from_entry_id=user_id
+        )
+
+    # Only the unconfirmed compaction is removed; the buffered user entry stays pending.
+    assert [e.id for e in session.all_entries] == [user_id]
+    assert session.leaf_id == user_id
+    assert session._flushed is False
+    assert session._persisted_entries_count == 0
+    assert session._persisted_size == 0
+    assert session._append_blocked is False
+
+    # The next ordinary write rewrites the whole file without the failed compaction.
+    assistant_id = session.append_message(AssistantMessage(content=[TextContent(text="hi")]))
+    assert session.session_file.exists()
+    loaded = Session.load(session.session_file)
+    assert [e.id for e in loaded.entries] == [user_id, assistant_id]
+
+
+def test_confirmed_append_indexes_entry_before_persisting(tmp_path, monkeypatch, user_message):
+    monkeypatch.setattr("kon.session.Session.get_sessions_dir", lambda cwd: tmp_path)
+    session = Session.create("/test/project")
+    session.append_message(user_message)
+    session.append_message(AssistantMessage(content=[TextContent(text="hi")]))
+    assert session.session_file is not None
+    assert session.session_file.exists()
+
+    lengths_seen = []
+    real_ensure = session.ensure_persisted
+
+    def spy():
+        lengths_seen.append(len(session._entries))
+        return real_ensure()
+
+    monkeypatch.setattr(session, "ensure_persisted", spy)
+
+    before_len = len(session._entries)
+    compaction_id = session.append_compaction_persisted(summary="s", tokens_before=1)
+    continuation_id = session.append_message_persisted(UserMessage(content="c"))
+
+    # Each confirmed append indexed its entry first, then persisted exactly once.
+    assert lengths_seen == [before_len + 1, before_len + 2]
+    assert session.get_entry(compaction_id) is not None
+    assert session.get_entry(continuation_id) is not None
+
+
+def test_append_custom_message_persisted_forces_initial_write(tmp_path, monkeypatch):
+    monkeypatch.setattr("kon.session.Session.get_sessions_dir", lambda cwd: tmp_path)
+    session = Session.create("/test/project")
+    user_id = session.append_message(UserMessage(content="hello"))
+    assert session.session_file is not None
+    assert not session.session_file.exists()
+
+    entry_id = session.append_custom_message_persisted("handoff_note", "confirmed", display=False)
+
+    assert session.session_file.exists()
+    loaded = Session.load(session.session_file)
+    assert [e.id for e in loaded.entries] == [user_id, entry_id]
+    custom = loaded.get_entry(entry_id)
+    assert isinstance(custom, CustomMessageEntry)
+    assert custom.custom_type == "handoff_note"
+    assert custom.display is False
+    assert loaded.leaf_id == entry_id
+
+
+@pytest.mark.parametrize("fail_at", ["write", "flush"])
+def test_append_custom_message_persisted_rolls_back_unconfirmed_tail(
+    v1_session_path, monkeypatch, fail_at
+):
+    session = Session.load(v1_session_path)
+    original = v1_session_path.read_bytes()
+    _fail_next_open(monkeypatch, "a", fail_at)
+
+    with pytest.raises(OSError):
+        session.append_custom_message_persisted("note", "lost")
+
+    assert v1_session_path.read_bytes() == original
+    assert session.leaf_id == "cmp-1"
+    assert [e.id for e in session.entries] == ["msg-1", "cmp-1"]
+    assert session._persisted_entries_count == 2
+
+    session.ensure_persisted()
+    loaded = Session.load(v1_session_path)
+    assert [e.id for e in loaded.entries] == ["msg-1", "cmp-1"]
+
+
+def test_plain_appends_keep_delayed_initial_write(tmp_path, monkeypatch, user_message):
+    monkeypatch.setattr("kon.session.Session.get_sessions_dir", lambda cwd: tmp_path)
+    session = Session.create("/test/project")
+    user_id = session.append_message(user_message)
+    compaction_id = session.append_compaction(
+        summary="buffered", kept_from_entry_id=user_id, tokens_before=10
+    )
+    second_user_id = session.append_message(UserMessage(content="still buffered"))
+    assert session.session_file is not None
+    assert not session.session_file.exists()
+
+    assistant_id = session.append_message(AssistantMessage(content=[TextContent(text="hi")]))
+    assert session.session_file.exists()
+
+    loaded = Session.load(session.session_file)
+    assert [e.id for e in loaded.entries] == [user_id, compaction_id, second_user_id, assistant_id]
+    assert isinstance(loaded.entries[1], CompactionEntry)
+    assert loaded.entries[1].summary == "buffered"
+    assert isinstance(loaded.entries[3], MessageEntry)

@@ -447,6 +447,31 @@ class Session:
         self._leaf_id = entry.target_id if isinstance(entry, LeafEntry) else entry.id
         self._persist_entry(entry)
 
+    def _append_entry_confirmed(self, entry: SessionEntry) -> str:
+        """Append ``entry`` only once its persistence is confirmed.
+
+        Provisional append + index + leaf advance, then a single
+        ``ensure_persisted()`` which also forces the first write of an
+        unflushed session and is a no-op for memory-only sessions. On
+        ``BaseException`` the unconfirmed tail is popped only while the
+        persisted count has not covered it; earlier pending entries, the
+        persisted count/size and the ``_append_blocked`` latch are preserved.
+        """
+        prev_len = len(self._entries)
+        prev_leaf_id = self._leaf_id
+        self._entries.append(entry)
+        self._by_id[entry.id] = entry
+        self._leaf_id = entry.target_id if isinstance(entry, LeafEntry) else entry.id
+        try:
+            self.ensure_persisted()
+        except BaseException:
+            if self._persisted_entries_count <= prev_len:
+                self._entries.pop()
+                self._by_id.pop(entry.id, None)
+                self._leaf_id = prev_leaf_id
+            raise
+        return entry.id
+
     def _persist_entry(self, entry: SessionEntry) -> None:
         path = self._session_file
         if not self._persist or path is None:
@@ -560,6 +585,16 @@ class Session:
         self._append_entry(entry)
         return entry.id
 
+    def append_message_persisted(self, message: Message) -> str:
+        """Append a message, confirming persistence or rolling back in-memory state."""
+        entry = MessageEntry(
+            id=self._generate_entry_id(),
+            parent_id=self._leaf_id,
+            timestamp=_now_iso(),
+            message=message,
+        )
+        return self._append_entry_confirmed(entry)
+
     def append_thinking_level_change(self, thinking_level: str) -> str:
         entry = ThinkingLevelChangeEntry(
             id=self._generate_entry_id(),
@@ -603,6 +638,25 @@ class Session:
         self._append_entry(entry)
         return entry.id
 
+    def append_compaction_persisted(
+        self,
+        summary: str,
+        tokens_before: int,
+        kept_from_entry_id: str | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> str:
+        """Append a compaction, confirming persistence or rolling back in-memory state."""
+        entry = CompactionEntry(
+            id=self._generate_entry_id(),
+            parent_id=self._leaf_id,
+            timestamp=_now_iso(),
+            summary=summary,
+            kept_from_entry_id=kept_from_entry_id,
+            tokens_before=tokens_before,
+            details=details,
+        )
+        return self._append_entry_confirmed(entry)
+
     def append_custom_message(
         self,
         custom_type: str,
@@ -630,8 +684,6 @@ class Session:
         details: dict[str, Any] | None = None,
     ) -> str:
         """Append a custom message, confirming persistence or rolling back in-memory state."""
-        prev_len = len(self._entries)
-        prev_leaf_id = self._leaf_id
         entry = CustomMessageEntry(
             id=self._generate_entry_id(),
             parent_id=self._leaf_id,
@@ -641,18 +693,7 @@ class Session:
             display=display,
             details=details,
         )
-        self._entries.append(entry)
-        self._by_id[entry.id] = entry
-        self._leaf_id = entry.id
-        try:
-            self.ensure_persisted()
-        except BaseException:
-            if self._persisted_entries_count <= prev_len:
-                self._entries.pop()
-                self._by_id.pop(entry.id, None)
-                self._leaf_id = prev_leaf_id
-            raise
-        return entry.id
+        return self._append_entry_confirmed(entry)
 
     def append_session_info(self, name: str) -> str:
         entry = SessionInfoEntry(
