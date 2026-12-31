@@ -336,7 +336,7 @@ class ConversationRuntime:
             or (target_model is not None and current.config.model != target_model)
         )
 
-    def create_session(self) -> Session:
+    def create_session(self, system_prompt: str | None = None) -> Session:
         selected_model = _catalog_model(self.model, self.model_provider)
         model_provider = self._resolve_provider(self.model, self.model_provider) or (
             self.provider.name if self.provider else "openai"
@@ -352,23 +352,27 @@ class ConversationRuntime:
             provider=model_provider,
             model_id=self.model,
             thinking_level=self.thinking_level,
-            system_prompt=self.resolve_system_prompt(),
+            system_prompt=(
+                system_prompt if system_prompt is not None else self.resolve_system_prompt()
+            ),
             tools=[t.name for t in self.tools],
         )
         session.append_model_change(model_provider, self.model, model_base_url)
         return session
 
-    def new_session(self, *, reload_context: bool = False) -> Session:
-        session = self.create_session()
+    def new_session(self) -> Session:
+        context = Context.load(self.cwd)
+        system_prompt = build_system_prompt(self.cwd, context=context, tools=self.tools)
+        session = self.create_session(system_prompt=system_prompt)
         self.session = session
+        self.context = context
         self.model_provider = session.model[0] if session.model else self.model_provider
         self._sync_provider_session_id()
         if self.agent is not None:
             self.agent.session = session
-            if reload_context:
-                self.agent.reload_context()
+            self.agent.apply_context(context, system_prompt)
         elif self.provider is not None:
-            self.agent = self._new_agent(self.provider, session)
+            self.agent = self._new_agent(self.provider, session, context=context)
         return session
 
     def switch_model(self, model: Model) -> None:
@@ -535,13 +539,6 @@ class ConversationRuntime:
         self.agent.config.max_output_tokens = model_info.max_tokens if model_info else None
         return self.agent
 
-    def reload_context(self) -> None:
-        if self.agent is not None:
-            self.agent.reload_context()
-            self.context = self.agent.context
-        else:
-            self.context = Context.load(self.cwd)
-
     def latest_assistant_usage_tokens(self) -> int:
         if self.session is None:
             return 0
@@ -629,8 +626,11 @@ class ConversationRuntime:
             max_tokens=budget.max_tokens,
         )
 
+        context = Context.load(self.cwd)
+        system_prompt = build_system_prompt(self.cwd, context=context, tools=self.tools)
+
         source_session_id = source_session.id
-        new_session = self.create_session()
+        new_session = self.create_session(system_prompt=system_prompt)
         new_session.append_custom_message(
             "handoff_backlink",
             f"Handoff from {source_session_id[:8]}",
@@ -647,8 +647,10 @@ class ConversationRuntime:
         )
 
         self.session = new_session
+        self.context = context
         self._sync_provider_session_id()
         if self.agent is not None:
             self.agent.session = new_session
+            self.agent.apply_context(context, system_prompt)
 
         return HandoffResult(prompt=prompt, source_session=source_session, new_session=new_session)
