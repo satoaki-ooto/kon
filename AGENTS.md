@@ -43,3 +43,4 @@
 - `hk` runs `pre-push` hooks (`ruff`, `ruff-format`, `ty`, `uv-lock`, `pytest`) automatically on push.
 - If the user asks you to push code, run `mise run check` first before doing so
 - Only if all checks pass without issues should you push; otherwise report the warnings/errors back to user and ask for next steps
+- This repository has an `upstream` remote in addition to `origin`. Run `gh repo set-default origin` once per clone (it is also run by `mise run setup`) so `gh` commands target `satoaki-ooto/kon` instead of the upstream fork.
