@@ -6,7 +6,7 @@ from typing import Annotated, Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from .config import PermissionMode, get_config_dir
+from .config import CONFIG_DIR_NAME, PermissionMode, get_config_dir
 from .llm.base import DEFAULT_THINKING_LEVELS
 
 _NAME_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
@@ -133,10 +133,20 @@ def _listed_entries(directory: Path) -> list[Path]:
         ) from exc
 
 
+def _agents_dir() -> Path:
+    config_dir = get_config_dir()
+    if not config_dir.is_absolute():
+        # A relative XDG_CONFIG_HOME would resolve against the working directory
+        # and let a project shadow user-wide definitions; fall back to the
+        # user-wide home root instead, per XDG Base Directory conventions.
+        config_dir = Path.home() / ".config" / CONFIG_DIR_NAME
+    return config_dir / "agents"
+
+
 def load_agent_definition(name: str) -> AgentDefinition:
     if not _NAME_PATTERN.fullmatch(name):
         raise InvalidAgentNameError(name)
-    directory = get_config_dir() / "agents"
+    directory = _agents_dir()
     path = directory / f"{name}{_SUFFIX}"
     try:
         entries = _listed_entries(directory)
@@ -149,7 +159,7 @@ def load_agent_definition(name: str) -> AgentDefinition:
 
 
 def list_agent_definitions() -> list[AgentDefinition]:
-    directory = get_config_dir() / "agents"
+    directory = _agents_dir()
     try:
         entries = sorted(_listed_entries(directory), key=lambda entry: entry.name)
     except FileNotFoundError:

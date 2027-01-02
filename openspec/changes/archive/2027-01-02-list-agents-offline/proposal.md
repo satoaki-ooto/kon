@@ -18,7 +18,7 @@ Agent schemas, selected-agent details, connection checks, startup semantics, con
 
 ### Modified Capabilities
 
-None.
+- `agent-definitions`: Resolve list and named lookup to `get_config_dir()` when absolute, silently falling back to `~/.config/kon` when relative so working-directory-local configuration cannot shadow user-wide agents.
 
 ## Impact
 

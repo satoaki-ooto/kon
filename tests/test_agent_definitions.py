@@ -103,6 +103,56 @@ def test_user_definitions_only(agents, tmp_path, monkeypatch):
     assert list(agents.parent.iterdir()) == [agents]
 
 
+@pytest.mark.parametrize("xdg_config_home", [None, "", "absolute"])
+def test_unset_empty_and_absolute_agents_roots(tmp_path, monkeypatch, xdg_config_home):
+    home = tmp_path / "home"
+    absolute_base = tmp_path / "settings"
+    monkeypatch.setattr(Path, "home", lambda: home)
+    if xdg_config_home is None:
+        monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+        agents = home / ".config" / "kon" / "agents"
+    elif xdg_config_home == "":
+        monkeypatch.setenv("XDG_CONFIG_HOME", "")
+        agents = home / ".config" / "kon" / "agents"
+    else:
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(absolute_base))
+        agents = absolute_base / "kon" / "agents"
+
+    assert list_agent_definitions() == []
+    with pytest.raises(UnknownAgentError) as error:
+        load_agent_definition("coder")
+    assert error.value.path == agents / "coder.toml"
+    assert not agents.parent.exists()
+
+    agents.mkdir(parents=True)
+    (agents / "coder.toml").write_text(CODER)
+    assert [agent.name for agent in list_agent_definitions()] == ["coder"]
+    assert load_agent_definition("coder").name == "coder"
+
+
+def test_relative_xdg_config_home_uses_home_root(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    cwd = tmp_path / "project"
+    home_agents = home / ".config" / "kon" / "agents"
+    cwd_agents = cwd / ".config" / "kon" / "agents"
+    home_agents.mkdir(parents=True)
+    cwd_agents.mkdir(parents=True)
+    (home_agents / "reviewer.toml").write_text(REVIEWER)
+    (home_agents / "coder.toml").write_text(CODER)
+    (cwd_agents / "coder.toml").write_text(REVIEWER)
+    (cwd_agents / "only.toml").write_text(CODER)
+
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setenv("XDG_CONFIG_HOME", ".config")
+    monkeypatch.chdir(cwd)
+
+    assert [agent.name for agent in list_agent_definitions()] == ["coder", "reviewer"]
+    assert load_agent_definition("coder").description.startswith("Implement")
+    with pytest.raises(UnknownAgentError) as error:
+        load_agent_definition("only")
+    assert error.value.path == home_agents / "only.toml"
+
+
 def test_rename_and_legacy_config(agents):
     agents.mkdir(parents=True)
     legacy = agents.parent / "config.toml"

@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from kon.agent_definitions import UnknownAgentError, load_agent_definition
 from kon.cli import main
 
 DEFINITION = """\
@@ -108,6 +109,32 @@ def test_empty_and_missing_directory(run_cli):
     assert run_cli("agent", "list") == ""
     assert run_cli("agent", "list", "--json") == "[]\n"
     assert list(directory.iterdir()) == []
+
+
+def test_relative_xdg_config_home_lists_home_agents(tmp_path, monkeypatch, run_cli):
+    home = tmp_path / "home"
+    cwd = tmp_path / "project"
+    home_agents = home / ".config" / "kon" / "agents"
+    cwd_agents = cwd / ".config" / "kon" / "agents"
+    home_agents.mkdir(parents=True)
+    cwd_agents.mkdir(parents=True)
+    (home_agents / "reviewer.toml").write_text(DEFINITION.format(description="Review changes"))
+    (home_agents / "coder.toml").write_text(DEFINITION.format(description="Write code"))
+    (cwd_agents / "coder.toml").write_text(DEFINITION.format(description="Local"))
+    (cwd_agents / "only.toml").write_text(DEFINITION.format(description="Only"))
+
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setenv("XDG_CONFIG_HOME", ".config")
+    monkeypatch.chdir(cwd)
+
+    assert json.loads(run_cli("agent", "list", "--json")) == [
+        {"name": "coder", "description": "Write code"},
+        {"name": "reviewer", "description": "Review changes"},
+    ]
+    assert load_agent_definition("coder").description == "Write code"
+    with pytest.raises(UnknownAgentError) as error:
+        load_agent_definition("only")
+    assert error.value.path == home_agents / "only.toml"
 
 
 @pytest.mark.parametrize("flags", [[], ["--json"]])
