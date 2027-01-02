@@ -321,12 +321,16 @@ main()
 sys.setprofile(None)
 """
 
-    def run(*args):
+    def run(*args, io_encoding=None):
+        env = {"HOME": str(Path.home())}
+        if io_encoding:
+            env["PYTHONIOENCODING"] = io_encoding
         return subprocess.run(
             [sys.executable, "-c", script, *args],
-            env={"HOME": str(Path.home())},
+            env=env,
             capture_output=True,
             text=True,
+            encoding=io_encoding,
             timeout=30,
         )
 
@@ -386,6 +390,40 @@ def test_get_text_escapes_values_and_ignores_invalid_sibling(agents, providers, 
     )
     payload = json.loads(run_cli("agent", "get", "reviewer", "--json"))
     assert payload["llm"]["model"] == "model\x1b"
+
+
+@pytest.mark.parametrize("io_encoding", ["cp1252", "utf-8"])
+def test_get_text_output_encoding(agents, providers, offline_cli, io_encoding):
+    (agents / "reviewer.toml").write_text(
+        DEFINITION.format(description="Review café").replace(
+            'file = "missing.md"', 'file = "指示.md"'
+        )
+    )
+    prompt = {"cp1252": r"\u6307\u793a.md", "utf-8": "指示.md"}[io_encoding]
+    result = offline_cli("agent", "get", "reviewer", io_encoding=io_encoding)
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == ""
+    assert result.stdout == (
+        "name\treviewer\n"
+        "description\tReview café\n"
+        "llm.provider\toffline\n"
+        "llm.model\tunused\n"
+        "llm.thinking_level\tmedium\n"
+        f"system_prompt.file\t{prompt}\n"
+        "tools.enabled\tread, grep, find\n"
+        "permissions.mode\tprompt\n"
+    )
+    assert len(result.stdout.splitlines()) == 8
+
+    payload = json.loads(
+        offline_cli("agent", "get", "reviewer", "--json", io_encoding="cp1252").stdout
+    )
+    assert payload["system_prompt"]["file"] == "指示.md"
+
+    listing = offline_cli("agent", "list", io_encoding="cp1252")
+    assert listing.returncode == 0, listing.stderr
+    assert listing.stderr == ""
+    assert listing.stdout == "coder\tWrite code\nreviewer\tReview café\n"
 
 
 def test_get_empty_tools(agents, providers, run_cli):

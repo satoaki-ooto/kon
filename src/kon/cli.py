@@ -99,6 +99,14 @@ def _escape_text(value: str) -> str:
     return "".join(escaped)
 
 
+def _escape_unencodable(text: str) -> str:
+    # A redirected stream may use a legacy codec that cannot represent every
+    # Unicode character; escape only those instead of aborting after both
+    # lookups succeeded. JSON is already ASCII-safe via json.dumps.
+    encoding = sys.stdout.encoding or "utf-8"
+    return text.encode(encoding, errors="backslashreplace").decode(encoding)
+
+
 def _get_agent(name: str, *, as_json: bool) -> str:
     from .agent_definitions import InvalidAgentNameError, UnknownAgentError, load_agent_definition
     from .provider_connections import ProviderConnectionError, load_provider_connection
@@ -155,7 +163,8 @@ def _inspect_agents(args: list[str]) -> None:
             case ["get", name] | ["get", name, "--json"] | ["get", "--json", name] if (
                 not name.startswith("-")
             ):
-                print(_get_agent(name, as_json="--json" in args))
+                output = _get_agent(name, as_json="--json" in args)
+                print(output if "--json" in args else _escape_unencodable(output))
                 return
             case ["list"] | ["list", "--json"]:
                 agents = list_agent_definitions()
