@@ -76,7 +76,15 @@ The primary pdk and Herdr workflow runs the interactive TUI in a pane. This mile
 
 **Before.** The caller supplies model selections and role instructions. kon starts from shared settings and looks up the latest session by cwd.
 
-![Shared settings and session lookup by working directory](images/agent-harness-before.en.png)
+```mermaid
+flowchart LR
+    C["config.toml<br/>Model, prompt, tools, approvals"] --> K["kon<br/>Load shared settings"]
+    U["User or caller<br/>Model, role instructions, task"] --> K
+    K --> P["Built-in provider<br/>Connection and authentication"]
+    K --> S[("Session v1 / v2<br/>Lookup by cwd")]
+    classDef shared fill:#EFF4F9,stroke:#57748D,color:#102D45
+    class C,U,K,P,S shared
+```
 
 <details>
 <summary>Reproducible source (Graphviz DOT)</summary>
@@ -98,24 +106,21 @@ digraph kon {
 
 </details>
 
-<details>
-<summary>Equivalent Mermaid diagram</summary>
+**After.** Green highlights the changed boundaries. An agent definition selects a named connection, and each session records its agent name. Existing provider implementations continue to handle API-specific communication and authentication.
 
 ```mermaid
 flowchart LR
-    C["config.toml<br/>Model, prompt, tools, approvals"] --> K["kon<br/>Load shared settings"]
-    U["User or caller<br/>Model, role instructions, task"] --> K
-    K --> P["Built-in provider<br/>Connection and authentication"]
-    K --> S[("Session v1 / v2<br/>Lookup by cwd")]
+    U["User or future pdk integration<br/>Agent name, task, overrides"] --> K["kon<br/>Resolve agent"]
+    C["config.toml<br/>Shared settings"] --> K
+    A["Agent definition and Markdown<br/>Role, model, tools, approvals"] --> K
+    K --> P["Named provider<br/>Endpoint and credential reference"]
+    P --> L["Existing provider implementation<br/>Catalog, transport, OAuth"]
+    K --> S[("Session v3<br/>Lookup by cwd and agent")]
     classDef shared fill:#EFF4F9,stroke:#57748D,color:#102D45
-    class C,U,K,P,S shared
+    classDef changed fill:#DCF6EF,stroke:#148373,color:#08493F,stroke-width:2px
+    class U,C,L shared
+    class K,A,P,S changed
 ```
-
-</details>
-
-**After.** Green highlights the changed boundaries. An agent definition selects a named connection, and each session records its agent name. Existing provider implementations continue to handle API-specific communication and authentication.
-
-![Agent definitions, named connections, and session v3](images/agent-harness-after.en.png)
 
 <details>
 <summary>Reproducible source (Graphviz DOT)</summary>
@@ -141,30 +146,33 @@ digraph kon {
 
 </details>
 
-<details>
-<summary>Equivalent Mermaid diagram</summary>
-
-```mermaid
-flowchart LR
-    U["User or future pdk integration<br/>Agent name, task, overrides"] --> K["kon<br/>Resolve agent"]
-    C["config.toml<br/>Shared settings"] --> K
-    A["Agent definition and Markdown<br/>Role, model, tools, approvals"] --> K
-    K --> P["Named provider<br/>Endpoint and credential reference"]
-    P --> L["Existing provider implementation<br/>Catalog, transport, OAuth"]
-    K --> S[("Session v3<br/>Lookup by cwd and agent")]
-    classDef shared fill:#EFF4F9,stroke:#57748D,color:#102D45
-    classDef changed fill:#DCF6EF,stroke:#148373,color:#08493F,stroke-width:2px
-    class U,C,L shared
-    class K,A,P,S changed
-```
-
-</details>
-
 ### Session lookup and startup flow
 
 With `-c`, kon starts a new session if no matching session exists. An unresolved ID, corrupt data, or an ownership mismatch is an error. A failed launch leaves existing conversations intact.
 
-![Success and error paths for resuming by recency or by ID](images/agent-harness-resume.en.png)
+```mermaid
+sequenceDiagram
+    participant U as Caller
+    participant K as kon
+    participant S as Session store
+    participant D as Agent and provider definitions
+    U->>K: --agent coder -c or -r ID
+    K->>S: Find latest by cwd and agent, or look up ID
+    alt No matching session for -c
+        K->>D: Load the coder definition
+        K->>K: Apply explicit CLI overrides to the definition
+    else Valid v3 session found
+        S-->>K: Owner, state, saved system prompt
+        K->>D: Check that the owning agent still exists
+        K->>K: Apply explicit CLI overrides to saved state
+    else Unknown ID, ownership mismatch, or corrupt data
+        K-->>U: Exit with an error
+    end
+    opt Startup can proceed
+        K->>D: Resolve credentials for the selected connection
+        K-->>U: Start or resume only on success
+    end
+```
 
 <details>
 <summary>Reproducible source (Graphviz DOT)</summary>
@@ -193,35 +201,6 @@ digraph kon {
   K -> OK [label="Success"]
   K -> E [label="Config or auth error", constraint=false]
 }
-```
-
-</details>
-
-<details>
-<summary>Equivalent Mermaid diagram</summary>
-
-```mermaid
-sequenceDiagram
-    participant U as Caller
-    participant K as kon
-    participant S as Session store
-    participant D as Agent and provider definitions
-    U->>K: --agent coder -c or -r ID
-    K->>S: Find latest by cwd and agent, or look up ID
-    alt No matching session for -c
-        K->>D: Load the coder definition
-        K->>K: Apply explicit CLI overrides to the definition
-    else Valid v3 session found
-        S-->>K: Owner, state, saved system prompt
-        K->>D: Check that the owning agent still exists
-        K->>K: Apply explicit CLI overrides to saved state
-    else Unknown ID, ownership mismatch, or corrupt data
-        K-->>U: Exit with an error
-    end
-    opt Startup can proceed
-        K->>D: Resolve credentials for the selected connection
-        K-->>U: Start or resume only on success
-    end
 ```
 
 </details>
