@@ -100,7 +100,9 @@ def _read_toml(path: Path) -> dict[str, Any]:
     try:
         with path.open("rb") as stream:
             return tomllib.load(stream)
-    except (tomllib.TOMLDecodeError, UnicodeDecodeError, RecursionError) as exc:
+    # ValueError covers TOMLDecodeError and UnicodeDecodeError, plus interpreter
+    # limits such as the integer-string conversion cap.
+    except (ValueError, RecursionError) as exc:
         raise AgentDefinitionError(path, None, f"invalid TOML: {exc}") from None
     except OSError as exc:
         raise AgentDefinitionError(path, None, f"cannot read agent definition: {exc}") from exc

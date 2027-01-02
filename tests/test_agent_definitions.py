@@ -1,4 +1,5 @@
 import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -386,6 +387,24 @@ def test_deeply_nested_toml_broken_sibling(agents):
     assert error.value.field is None
     assert "invalid TOML" in str(error.value)
     assert load_agent_definition("coder").name == "coder"
+
+
+def test_oversized_integer_toml(agents):
+    # Pin the interpreter limit so the regression reproduces even when the
+    # environment raises or disables the default integer-string limit.
+    previous_limit = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(4_300)
+    try:
+        agents.mkdir(parents=True)
+        broken = agents / "reviewer.toml"
+        broken.write_text(f"value = {'9' * 5_000}\n")
+        with pytest.raises(AgentDefinitionError) as error:
+            load_agent_definition("reviewer")
+        assert error.value.path == broken
+        assert error.value.field is None
+        assert "invalid TOML" in str(error.value)
+    finally:
+        sys.set_int_max_str_digits(previous_limit)
 
 
 def test_missing_section_reports_section(agents):
