@@ -2,7 +2,7 @@
 
 ### Requirement: User-wide lookup preserves connection identity
 
-The loader SHALL read only the requested `providers/<name>.toml` under `get_config_dir()`, using the filename stem as the connection name. It SHALL validate the requested name as one safe filename stem before filesystem access and SHALL NOT discover providers from the working directory.
+The loader SHALL read only the requested `providers/<name>.toml` under `get_config_dir()`, using the filename stem as the connection name. Before filesystem access it SHALL require a nonblank, single-component filename stem and reject dot segments, path separators, absolute and drive-qualified paths, colons, and control characters including NUL. It SHALL NOT discover providers from the working directory.
 
 #### Scenario: Two connections share one implementation
 
@@ -16,8 +16,8 @@ The loader SHALL read only the requested `providers/<name>.toml` under `get_conf
 
 #### Scenario: Requested name is unsafe
 
-- **WHEN** the requested name contains traversal, a path separator, or an absolute or drive-qualified path
-- **THEN** lookup fails before filesystem access
+- **WHEN** the requested name is blank, is a dot segment, contains a path separator, colon, or control character, or is an absolute or drive-qualified path
+- **THEN** lookup raises `ProviderConnectionError` before filesystem access and identifies the connection-name field without echoing the rejected input
 
 #### Scenario: An unrelated definition is malformed
 
@@ -26,7 +26,7 @@ The loader SHALL read only the requested `providers/<name>.toml` under `get_conf
 
 ### Requirement: User-configured links are followed
 
-Lookup SHALL follow symlinks for the user-configured providers directory and selected file, including targets outside the configuration root. It SHALL read only regular selected-file targets and SHALL omit resolved paths from diagnostics.
+Lookup SHALL follow symlinks for the user-configured providers directory and selected file, including targets outside the configuration root. It SHALL verify that the opened target is a regular file before reading it and SHALL omit resolved paths from diagnostics.
 
 #### Scenario: A configured link points outside the configuration root
 
@@ -43,14 +43,24 @@ Lookup SHALL follow symlinks for the user-configured providers directory and sel
 - **WHEN** the selected path directly or through a symlink refers to a FIFO, directory, or other nonregular file
 - **THEN** lookup raises `ProviderConnectionError` without blocking, reading the target contents, or reporting the resolved path
 
+#### Scenario: The selected target changes during lookup
+
+- **WHEN** a selected path initially resolves to a regular file but resolves to a nonregular file when opened
+- **THEN** lookup raises `ProviderConnectionError` without blocking, reading the nonregular target, or reporting the resolved path
+
 ### Requirement: Provider metadata is validated before return
 
-The loader SHALL require an explicit string `type` in `PROVIDER_API_BY_NAME`. It SHALL require an absolute HTTP(S) endpoint with a host and no embedded user information when an endpoint is supplied. It SHALL require that endpoint for Azure, and SHALL reject a configured endpoint for Copilot. It SHALL reject unsupported fields.
+The loader SHALL require an explicit string `type` in `PROVIDER_API_BY_NAME` and reject unsupported fields. Azure SHALL require an endpoint and Copilot SHALL reject one. A supplied endpoint SHALL be an absolute HTTP(S) URL with a host and any explicit port SHALL be an integer from 1 through 65535. The URL SHALL contain no userinfo, query, or fragment (including empty components), whitespace, control characters, or backslash.
 
 #### Scenario: Endpoint metadata is invalid
 
-- **WHEN** Azure has no endpoint or any connection supplies an endpoint that violates the URL rules
-- **THEN** lookup fails with a base_url diagnostic
+- **WHEN** Azure has no endpoint or a supplied endpoint is relative, uses a scheme other than HTTP(S), lacks a host, has an empty, nonnumeric, or out-of-range explicit port, or includes userinfo, a query, a fragment, whitespace, a control character, or a backslash
+- **THEN** lookup raises `ProviderConnectionError` with a `base_url` diagnostic that omits the supplied value and any synthetic sensitive marker it contains
+
+#### Scenario: A valid endpoint includes a path and an optional port
+
+- **WHEN** a provider that accepts endpoints has a valid absolute HTTP(S) URL with a host and path and either no explicit port or an explicit port from 1 through 65535
+- **THEN** lookup returns the configured endpoint intact
 
 #### Scenario: Copilot defines an endpoint
 

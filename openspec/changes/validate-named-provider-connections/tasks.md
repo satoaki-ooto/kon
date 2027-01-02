@@ -5,6 +5,9 @@
 - [ ] 1.3 Add a registry completeness test that compares the set of implementation keys covered by the metadata cases with the keys of `PROVIDER_API_BY_NAME`. Fail on any missing or stale case.
 - [ ] 1.4 Test providers-directory and selected-file symlinks to regular definitions outside the configuration root, including an explicit link into a repository. Assert the connection name matches the requested stem when the target has a different filename. Cover dangling links as unknown connections and FIFO and directory targets as failures without blocking, and assert that failure diagnostics omit resolved paths.
 - [ ] 1.5 Verify successful and failed lookup leave fixture files unchanged. Use guards that fail if lookup reads credential variables or OAuth storage, refreshes credentials, starts a provider, makes a model request, or creates a session.
+- [ ] 1.6 Extend unsafe-name coverage to colons outside drive prefixes and control characters beyond NUL. Assert rejection before filesystem access and verify the diagnostic identifies the connection-name field without echoing the rejected name.
+- [ ] 1.7 Exercise endpoint validation through the loader. Cover accepted HTTP and HTTPS endpoints with paths, omitted ports, and boundary ports 1 and 65535. Reject relative URLs, unsupported schemes, missing hosts, empty and nonnumeric explicit ports, ports 0 and 65536, userinfo, queries, fragments, whitespace, control characters, and backslashes. Include empty userinfo, query, and fragment cases. Verify invalid endpoints produce a `base_url` diagnostic that omits synthetic sensitive markers, including a marker in a query value.
+- [ ] 1.8 Exercise replacement of a selected regular target with a nonregular target during lookup. Verify the check applies to the opened target and failure does not block, read the target, or disclose its resolved path.
 
   検証: The focused suite passes without agent or CLI integration, and repository checks pass.
 
