@@ -1,7 +1,10 @@
+import contextlib
 import json
 import os
 import platform
+import sys
 import traceback
+from collections.abc import Generator
 from dataclasses import asdict, fields
 from pathlib import Path
 
@@ -85,6 +88,16 @@ def providers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 def _diagnostic(error: BaseException) -> str:
     return "".join(traceback.format_exception(error))
+
+
+@contextlib.contextmanager
+def _int_max_str_digits(limit: int) -> Generator[None, None, None]:
+    original = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(limit)
+    try:
+        yield
+    finally:
+        sys.set_int_max_str_digits(original)
 
 
 def _snapshot(root: Path) -> dict[str, tuple[int, int, bytes | None]]:
@@ -458,6 +471,7 @@ VALID_ENDPOINTS = [
     "https://[::1]:8080/v1",
     "HTTPS://EXAMPLE.COM/PATH",
     "https://example.com/api%20",
+    "https://bücher.example",
 ]
 
 
@@ -497,6 +511,7 @@ INVALID_ENDPOINTS = [
     "https://exa|mple.org",
     "https://example.com/api%2",
     "https://example.com/api%GG",
+    "https://☃.example.com",
 ]
 
 
@@ -682,10 +697,28 @@ def test_selected_decode_failures_are_actionable(
     assert failure in diagnostic
 
 
-@pytest.mark.parametrize(
-    "definition", [f"type = {'1' * 4301}\n", f"type = {'[' * 600}{PARSER_MARKER}{']' * 600}\n"]
-)
-def test_toml_parser_failures_become_connection_errors(providers: Path, definition: str) -> None:
+INT_LIMIT_CASES = [(640, "TOML"), (10000, "type"), (0, "type")]
+
+
+@pytest.mark.parametrize(("limit", "expected"), INT_LIMIT_CASES)
+def test_toml_integer_limit_failures_are_redacted(
+    providers: Path, limit: int, expected: str
+) -> None:
+    digits = "1" * 4301
+    (providers / "broken.toml").write_text(f"type = {digits}\n", encoding="utf-8")
+
+    with _int_max_str_digits(limit), pytest.raises(ProviderConnectionError) as error:
+        load_provider_connection("broken")
+
+    diagnostic = _diagnostic(error.value)
+    assert "broken" in diagnostic
+    assert expected in diagnostic
+    assert digits not in diagnostic
+
+
+def test_toml_recursion_failure_is_redacted(providers: Path) -> None:
+    depth = sys.getrecursionlimit() + 100
+    definition = f"type = {'[' * depth}{PARSER_MARKER}{']' * depth}\n"
     (providers / "broken.toml").write_text(definition, encoding="utf-8")
 
     with pytest.raises(ProviderConnectionError) as error:

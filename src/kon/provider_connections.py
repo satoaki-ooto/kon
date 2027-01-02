@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import Any, Literal, cast
 from urllib.parse import urlsplit
 
+import idna
+
 from kon import CONFIG_DIR_NAME, get_config_dir
 from kon.llm.providers import PROVIDER_API_BY_NAME
 
@@ -59,6 +61,18 @@ def _reject_unsafe_name(name: str) -> None:
 _HOSTNAME = re.compile(r"(?:[A-Za-z0-9!$&'()*+,;=._~-]|%[0-9A-Fa-f]{2})+")
 
 
+def _valid_host(host: str) -> bool:
+    if _HOSTNAME.fullmatch(host) is not None:
+        return True
+    # Non-ASCII internationalized hosts follow the IDNA encoding the HTTP client
+    # applies; IDNA failures stay suppressed inside the generic base_url failure.
+    try:
+        idna.encode(host.lower())
+    except UnicodeError:
+        return False
+    return True
+
+
 def _valid_base_url(value: str) -> bool:
     # Reject forbidden characters and incomplete percent escapes before urlsplit
     # because it strips some leading whitespace and control characters instead of
@@ -71,9 +85,9 @@ def _valid_base_url(value: str) -> bool:
         host = endpoint.hostname
         if not host:
             return False
-        # Bracketed IP literals are validated by urlsplit; reg-name hosts must
-        # use only characters RFC 3986 permits.
-        if ":" not in host and _HOSTNAME.fullmatch(host) is None:
+        # Bracketed IP literals are validated by urlsplit; reg-name hosts must use
+        # RFC 3986 characters or encode as internationalized names.
+        if ":" not in host and not _valid_host(host):
             return False
         hostport = endpoint.netloc.rsplit("@", 1)[-1]
         return (

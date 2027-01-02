@@ -28,6 +28,7 @@ dependencies = [
     "ddgs>=9.0.0",
     "html-to-markdown>=4.2.0,<4.3.0",
     "httpx2>=2.18.2,<3",
+    "idna>=3.22,<4",
     "lxml-html-clean>=0.4.3",
     "openai>=3.76.1",
     "pillow>=12.1.1",
