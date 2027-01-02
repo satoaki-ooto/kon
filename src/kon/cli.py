@@ -2,6 +2,7 @@ import argparse
 import asyncio
 import json
 import sys
+import unicodedata
 from itertools import pairwise
 
 from kon import config
@@ -92,8 +93,8 @@ def _escape_text(value: str) -> str:
             escaped.append("\\r")
         elif code < 0x20 or 0x7F <= code <= 0x9F:
             escaped.append(f"\\x{code:02x}")
-        elif code in {0x2028, 0x2029}:
-            escaped.append(f"\\u{code:04x}")
+        elif code in {0x2028, 0x2029} or unicodedata.category(char) == "Cf":
+            escaped.append(f"\\u{code:04x}" if code <= 0xFFFF else f"\\U{code:08x}")
         else:
             escaped.append(char)
     return "".join(escaped)
@@ -101,8 +102,8 @@ def _escape_text(value: str) -> str:
 
 def _escape_unencodable(text: str) -> str:
     # A redirected stream may use a legacy codec that cannot represent every
-    # Unicode character; escape only those instead of aborting after both
-    # lookups succeeded. JSON is already ASCII-safe via json.dumps.
+    # Unicode character; escape only those instead of aborting after
+    # validation succeeds. JSON is already ASCII-safe via json.dumps.
     encoding = sys.stdout.encoding or "utf-8"
     return text.encode(encoding, errors="backslashreplace").decode(encoding)
 
@@ -122,8 +123,8 @@ def _get_agent(name: str, *, as_json: bool) -> str:
         print(f"Unknown agent: {_escape_text(name)}", file=sys.stderr)
         raise SystemExit(1) from None
     except ProviderConnectionError as exc:
-        # The loader diagnostic names only the user-chosen connection, never field values.
-        print(f"Invalid provider connection: {_escape_text(str(exc))}", file=sys.stderr)
+        # The loader already uses repr for the connection name and omits field values.
+        print(f"Invalid provider connection: {exc}", file=sys.stderr)
         raise SystemExit(1) from None
 
     if as_json:
@@ -184,7 +185,7 @@ def _inspect_agents(args: list[str]) -> None:
         print(json.dumps(payload))
     elif agents:
         rows = [f"{agent.name}\t{_escape_text(agent.description)}" for agent in agents]
-        print("\n".join(rows))
+        print(_escape_unencodable("\n".join(rows)))
 
 
 def main() -> None:
