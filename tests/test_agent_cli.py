@@ -84,6 +84,8 @@ def test_list_user_agents(agents, run_cli, flags):
         (r"del\u007f", r"del\x7f", "del\x7f"),
         (r"c1\u0080", r"c1\x80", "c1\x80"),
         (r"c1\u009f", r"c1\x9f", "c1\x9f"),
+        (r"line\u2028separator", r"line\u2028separator", "line\u2028separator"),
+        (r"para\u2029graph", r"para\u2029graph", "para\u2029graph"),
     ],
 )
 def test_description_escaping(

@@ -92,6 +92,8 @@ def _escape_text(value: str) -> str:
             escaped.append("\\r")
         elif code < 0x20 or 0x7F <= code <= 0x9F:
             escaped.append(f"\\x{code:02x}")
+        elif code in {0x2028, 0x2029}:
+            escaped.append(f"\\u{code:04x}")
         else:
             escaped.append(char)
     return "".join(escaped)
