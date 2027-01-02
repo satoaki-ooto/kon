@@ -246,6 +246,30 @@ def test_user_wide_roots_cwd_shadowing_and_rename(
         load_provider_connection("local")
 
 
+def test_relative_xdg_falls_back_to_home_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    cwd = tmp_path / "project"
+    home_root = home / ".config" / "kon" / "providers"
+    cwd_root = cwd / ".config" / "kon" / "providers"
+    home_root.mkdir(parents=True)
+    cwd_root.mkdir(parents=True)
+    (home_root / "work.toml").write_text(CODEX, encoding="utf-8")
+    (cwd_root / "work.toml").write_text(_definition("xai"), encoding="utf-8")
+    (cwd_root / "only.toml").write_text(_definition("xai"), encoding="utf-8")
+
+    monkeypatch.setattr("pathlib.Path.home", lambda: home)
+    monkeypatch.setenv("XDG_CONFIG_HOME", ".config")
+    monkeypatch.chdir(cwd)
+
+    assert load_provider_connection("work") == ProviderConnection(
+        "work", "openai-codex", None, None
+    )
+    with pytest.raises(ProviderConnectionError, match="only"):
+        load_provider_connection("only")
+
+
 @pytest.mark.parametrize(
     "name",
     [
@@ -302,6 +326,7 @@ def test_malformed_selected_file_does_not_affect_unrelated_lookup(providers: Pat
         (AUTH, "type"),
         ('type = ["TOP-SECRET"]\n', "type"),
         ('type = "TOP-SECRET"\n', "type"),
+        ("type = 1\n", "type"),
         (f'type = "azure-ai-foundry"\n{AUTH}', "base_url"),
         (f'type = "openai"\nauth = "{VALUE_MARKER}"\n', "auth"),
         ('type = "openai"\n[auth]\n', "auth.type"),
@@ -432,6 +457,7 @@ VALID_ENDPOINTS = [
     "https://example.com:65535",
     "https://[::1]:8080/v1",
     "HTTPS://EXAMPLE.COM/PATH",
+    "https://example.com/api%20",
 ]
 
 
@@ -468,6 +494,9 @@ INVALID_ENDPOINTS = [
     "https://example.com/a\nb",
     "https://example.com/a\x07b",
     "https://example.com/a\x00b",
+    "https://exa|mple.org",
+    "https://example.com/api%2",
+    "https://example.com/api%GG",
 ]
 
 
@@ -651,6 +680,22 @@ def test_selected_decode_failures_are_actionable(
     diagnostic = _diagnostic(error.value)
     assert "broken" in diagnostic
     assert failure in diagnostic
+
+
+@pytest.mark.parametrize(
+    "definition", [f"type = {'1' * 4301}\n", f"type = {'[' * 600}{PARSER_MARKER}{']' * 600}\n"]
+)
+def test_toml_parser_failures_become_connection_errors(providers: Path, definition: str) -> None:
+    (providers / "broken.toml").write_text(definition, encoding="utf-8")
+
+    with pytest.raises(ProviderConnectionError) as error:
+        load_provider_connection("broken")
+
+    diagnostic = _diagnostic(error.value)
+    assert "broken" in diagnostic
+    assert "TOML" in diagnostic
+    assert PARSER_MARKER not in diagnostic
+    assert definition not in diagnostic
 
 
 def test_offline_lookup_leaves_files_and_runtime_untouched(

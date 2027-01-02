@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Literal, cast
 from urllib.parse import urlsplit
 
-from kon import get_config_dir
+from kon import CONFIG_DIR_NAME, get_config_dir
 from kon.llm.providers import PROVIDER_API_BY_NAME
 
 _OAUTH_TYPES = frozenset({"openai-codex", "github-copilot", "xai"})
@@ -56,18 +56,28 @@ def _reject_unsafe_name(name: str) -> None:
         )
 
 
+_HOSTNAME = re.compile(r"(?:[A-Za-z0-9!$&'()*+,;=._~-]|%[0-9A-Fa-f]{2})+")
+
+
 def _valid_base_url(value: str) -> bool:
-    # Reject forbidden characters before urlsplit because it strips some leading
-    # whitespace and control characters instead of preserving them.
-    if _has_control_characters(value) or re.search(r"[\s\\?#]", value):
+    # Reject forbidden characters and incomplete percent escapes before urlsplit
+    # because it strips some leading whitespace and control characters instead of
+    # preserving them.
+    if _has_control_characters(value) or re.search(r"[\s\\?#]|%(?![0-9A-Fa-f]{2})", value):
         return False
 
     try:
         endpoint = urlsplit(value)
+        host = endpoint.hostname
+        if not host:
+            return False
+        # Bracketed IP literals are validated by urlsplit; reg-name hosts must
+        # use only characters RFC 3986 permits.
+        if ":" not in host and _HOSTNAME.fullmatch(host) is None:
+            return False
         hostport = endpoint.netloc.rsplit("@", 1)[-1]
         return (
             endpoint.scheme in {"http", "https"}
-            and bool(endpoint.hostname)
             and endpoint.username is None
             and endpoint.password is None
             and not hostport.endswith(":")
@@ -164,10 +174,12 @@ def _read_definition(name: str, path: Path) -> dict[str, Any]:
             fd = -1
             try:
                 return tomllib.load(definition_file)
-            except tomllib.TOMLDecodeError:
-                raise ProviderConnectionError(name, "definition is not valid TOML") from None
             except UnicodeDecodeError:
                 raise ProviderConnectionError(name, "definition is not valid UTF-8") from None
+            except (ValueError, RecursionError):
+                # tomllib.TOMLDecodeError is a ValueError; this also covers the
+                # integer-digit and recursion limits that escape it unwrapped.
+                raise ProviderConnectionError(name, "definition is not valid TOML") from None
     except OSError:
         raise ProviderConnectionError(name, "cannot read provider definition") from None
     finally:
@@ -177,7 +189,13 @@ def _read_definition(name: str, path: Path) -> dict[str, Any]:
 
 def load_provider_connection(name: str) -> ProviderConnection:
     _reject_unsafe_name(name)
-    path = get_config_dir() / "providers" / f"{name}.toml"
+    config_dir = get_config_dir()
+    if not config_dir.is_absolute():
+        # A relative XDG_CONFIG_HOME would resolve against the working directory
+        # and let a project shadow user-wide definitions; fall back to the
+        # user-wide home root instead, per XDG Base Directory conventions.
+        config_dir = Path.home() / ".config" / CONFIG_DIR_NAME
+    path = config_dir / "providers" / f"{name}.toml"
     data = _read_definition(name, path)
     provider_type, base_url, auth = _validate_definition(name, data)
     return ProviderConnection(name, provider_type, base_url, auth)
