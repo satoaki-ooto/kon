@@ -393,20 +393,22 @@ def test_get_text_escapes_values_and_ignores_invalid_sibling(agents, providers, 
 
 
 @pytest.mark.parametrize("io_encoding", ["cp1252", "utf-8"])
-def test_get_text_output_encoding(agents, providers, offline_cli, io_encoding):
+def test_inspection_output_encoding(agents, providers, offline_cli, io_encoding):
     (agents / "reviewer.toml").write_text(
-        DEFINITION.format(description="Review café").replace(
+        DEFINITION.format(description="Review café 日本\u202e\u200b\U000e0001").replace(
             'file = "missing.md"', 'file = "指示.md"'
         ),
         encoding="utf-8",
     )
+    language = r"\u65e5\u672c" if io_encoding == "cp1252" else "日本"
+    description = f"Review café {language}" + r"\u202e\u200b\U000e0001"
     prompt = {"cp1252": r"\u6307\u793a.md", "utf-8": "指示.md"}[io_encoding]
     result = offline_cli("agent", "get", "reviewer", io_encoding=io_encoding)
     assert result.returncode == 0, result.stderr
     assert result.stderr == ""
     assert result.stdout == (
         "name\treviewer\n"
-        "description\tReview café\n"
+        f"description\t{description}\n"
         "llm.provider\toffline\n"
         "llm.model\tunused\n"
         "llm.thinking_level\tmedium\n"
@@ -416,15 +418,36 @@ def test_get_text_output_encoding(agents, providers, offline_cli, io_encoding):
     )
     assert len(result.stdout.splitlines()) == 8
 
-    payload = json.loads(
-        offline_cli("agent", "get", "reviewer", "--json", io_encoding="cp1252").stdout
-    )
-    assert payload["system_prompt"]["file"] == "指示.md"
-
-    listing = offline_cli("agent", "list", io_encoding="cp1252")
+    listing = offline_cli("agent", "list", io_encoding=io_encoding)
     assert listing.returncode == 0, listing.stderr
     assert listing.stderr == ""
-    assert listing.stdout == "coder\tWrite code\nreviewer\tReview café\n"
+    assert listing.stdout == f"coder\tWrite code\nreviewer\t{description}\n"
+
+    for args in [("list",), ("get", "reviewer")]:
+        result = offline_cli("agent", *args, "--json", io_encoding=io_encoding)
+        assert result.returncode == 0, result.stderr
+        assert result.stderr == ""
+        payload = json.loads(result.stdout)
+        if args == ("list",):
+            payload = payload[1]
+        else:
+            assert payload["system_prompt"]["file"] == "指示.md"
+        assert payload["description"] == "Review café 日本\u202e\u200b\U000e0001"
+
+
+@pytest.mark.parametrize("flags", [[], ["--json"]])
+def test_get_connection_diagnostic_escapes_once(agents, offline_cli, flags):
+    (agents / "reviewer.toml").write_text(
+        DEFINITION.format(description="SECRET_MARKER").replace("offline", r"work\u202e\u200b"),
+        encoding="utf-8",
+    )
+    result = offline_cli("agent", "get", "reviewer", *flags, io_encoding="utf-8")
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert result.stderr == (
+        r"Invalid provider connection: provider connection 'work\u202e\u200b': "
+        "unknown provider connection\n"
+    )
 
 
 def test_get_empty_tools(agents, providers, run_cli):
