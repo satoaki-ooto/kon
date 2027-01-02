@@ -64,6 +64,7 @@ def test_resume_flags_rejected_with_prompt(monkeypatch, flag):
         (["-p", "agent"], "agent", None),
         (["-p"], "piped", None),
         (["-p", "agent", "-m", "list"], "agent", "list"),
+        (["-p", "agent", "-m", "get"], "agent", "get"),
     ],
 )
 def test_headless_dispatch(monkeypatch, args, expected_prompt, expected_model):
@@ -86,7 +87,11 @@ def test_headless_dispatch(monkeypatch, args, expected_prompt, expected_model):
 
 @pytest.mark.parametrize(
     ("args", "expected_resume", "expected_model"),
-    [([], None, None), (["-r", "agent", "-m", "list"], "agent", "list")],
+    [
+        ([], None, None),
+        (["-r", "agent", "-m", "list"], "agent", "list"),
+        (["-r", "agent", "-m", "get"], "agent", "get"),
+    ],
 )
 def test_tui_dispatch(monkeypatch, args, expected_resume, expected_model):
     from unittest.mock import Mock

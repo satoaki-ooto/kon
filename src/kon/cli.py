@@ -99,16 +99,68 @@ def _escape_text(value: str) -> str:
     return "".join(escaped)
 
 
-def _inspect_agents(args: list[str]) -> None:
-    # Never include rejected arguments in diagnostics: they may contain credentials.
-    if args not in (["list"], ["list", "--json"]):
-        print("usage: kon agent list [--json]", file=sys.stderr)
-        raise SystemExit(2)
+def _get_agent(name: str, *, as_json: bool) -> str:
+    from .agent_definitions import InvalidAgentNameError, UnknownAgentError, load_agent_definition
+    from .provider_connections import ProviderConnectionError, load_provider_connection
 
+    try:
+        agent = load_agent_definition(name)
+        load_provider_connection(agent.llm.provider)
+    except InvalidAgentNameError:
+        print("Invalid agent name", file=sys.stderr)
+        raise SystemExit(1) from None
+    except UnknownAgentError:
+        print("Unknown agent", file=sys.stderr)
+        raise SystemExit(1) from None
+    except ProviderConnectionError as exc:
+        # The full error includes the connection name supplied by the definition.
+        print(f"Invalid provider connection: {exc.problem}", file=sys.stderr)
+        raise SystemExit(1) from None
+
+    if as_json:
+        return agent.model_dump_json(
+            ensure_ascii=True,
+            include={
+                "name": True,
+                "description": True,
+                "llm": {"provider", "model", "thinking_level"},
+                "system_prompt": {"file"},
+                "tools": {"enabled"},
+                "permissions": {"mode"},
+            },
+        )
+
+    return "\n".join(
+        [
+            f"Name: {agent.name}",
+            f"Description: {_escape_text(agent.description)}",
+            f"Provider: {_escape_text(agent.llm.provider)}",
+            f"Model: {_escape_text(agent.llm.model)}",
+            f"Thinking level: {_escape_text(agent.llm.thinking_level)}",
+            f"System prompt file: {_escape_text(agent.system_prompt.file)}",
+            f"Enabled tools: {', '.join(map(_escape_text, agent.tools.enabled)) or '(none)'}",
+            f"Permission mode: {agent.permissions.mode}",
+        ]
+    )
+
+
+def _inspect_agents(args: list[str]) -> None:
     from .agent_definitions import AgentDefinitionError, list_agent_definitions
 
     try:
-        agents = list_agent_definitions()
+        match args:
+            case ["get", name] | ["get", name, "--json"] if not name.startswith("-"):
+                print(_get_agent(name, as_json=len(args) == 3))
+                return
+            case ["list"] | ["list", "--json"]:
+                agents = list_agent_definitions()
+            case _:
+                # Never echo rejected arguments: they may contain credentials.
+                print(
+                    "usage: kon agent list [--json]\n       kon agent get <name> [--json]",
+                    file=sys.stderr,
+                )
+                raise SystemExit(2)
     except AgentDefinitionError as exc:
         # Loader messages may contain values from a definition; show only the escaped path.
         print(f"Invalid agent definition: {_escape_text(str(exc.path))}", file=sys.stderr)
@@ -129,9 +181,10 @@ def main() -> None:
 
     # A startup option may consume "agent" as its value (e.g. -p agent).
     # Only the full command pair is unambiguously invalid after startup options.
-    if ("agent", "list") in pairwise(argv):
-        print("Cannot combine startup options with agent list", file=sys.stderr)
-        raise SystemExit(2)
+    for first, command in pairwise(argv):
+        if first == "agent" and command in ("list", "get"):
+            print(f"Cannot combine startup options with agent {command}", file=sys.stderr)
+            raise SystemExit(2)
 
     parser = build_parser()
     args = parser.parse_args()

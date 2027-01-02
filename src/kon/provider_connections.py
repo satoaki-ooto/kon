@@ -36,6 +36,7 @@ class ProviderConnection:
 
 class ProviderConnectionError(ValueError):
     def __init__(self, name: str | None, problem: str) -> None:
+        self.problem = problem
         subject = "connection name" if name is None else f"provider connection {name!r}"
         super().__init__(f"{subject}: {problem}")
 
