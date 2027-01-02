@@ -56,3 +56,47 @@ def test_resume_flags_rejected_with_prompt(monkeypatch, flag):
     with pytest.raises(SystemExit) as exc:
         main()
     assert exc.value.code == 2
+
+
+@pytest.mark.parametrize(
+    ("args", "expected_prompt", "expected_model"),
+    [
+        (["-p", "agent"], "agent", None),
+        (["-p"], "piped", None),
+        (["-p", "agent", "-m", "list"], "agent", "list"),
+    ],
+)
+def test_headless_dispatch(monkeypatch, args, expected_prompt, expected_model):
+    from io import StringIO
+    from unittest.mock import AsyncMock
+
+    from kon.headless import resolve_prompt
+
+    run = AsyncMock(return_value=0)
+    monkeypatch.setattr("kon.headless.run_headless", run)
+    monkeypatch.setattr(sys, "argv", ["kon", *args])
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 0
+    assert run.await_args is not None
+    kwargs = run.await_args.kwargs
+    assert resolve_prompt(kwargs["prompt_arg"], stdin=StringIO("piped")) == expected_prompt
+    assert kwargs["model"] == expected_model
+
+
+@pytest.mark.parametrize(
+    ("args", "expected_resume", "expected_model"),
+    [([], None, None), (["-r", "agent", "-m", "list"], "agent", "list")],
+)
+def test_tui_dispatch(monkeypatch, args, expected_resume, expected_model):
+    from unittest.mock import Mock
+
+    run = Mock()
+    monkeypatch.setattr("kon.ui.launch.run_tui", run)
+    monkeypatch.setattr(sys, "argv", ["kon", *args])
+    main()
+    run.assert_called_once()
+    parsed_args = run.call_args.args[0]
+    assert parsed_args.prompt is None
+    assert parsed_args.resume_session == expected_resume
+    assert parsed_args.model == expected_model

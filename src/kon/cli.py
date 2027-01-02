@@ -1,5 +1,8 @@
 import argparse
 import asyncio
+import json
+import sys
+from itertools import pairwise
 
 from kon import config
 
@@ -74,7 +77,62 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _escape_text(value: str) -> str:
+    # Keep descriptions on one row and locations on one diagnostic line.
+    escaped = []
+    for char in value:
+        code = ord(char)
+        if char == "\\":
+            escaped.append("\\\\")
+        elif char == "\t":
+            escaped.append("\\t")
+        elif char == "\n":
+            escaped.append("\\n")
+        elif char == "\r":
+            escaped.append("\\r")
+        elif code < 0x20 or 0x7F <= code <= 0x9F:
+            escaped.append(f"\\x{code:02x}")
+        elif code in {0x2028, 0x2029}:
+            escaped.append(f"\\u{code:04x}")
+        else:
+            escaped.append(char)
+    return "".join(escaped)
+
+
+def _inspect_agents(args: list[str]) -> None:
+    # Never include rejected arguments in diagnostics: they may contain credentials.
+    if args not in (["list"], ["list", "--json"]):
+        print("usage: kon agent list [--json]", file=sys.stderr)
+        raise SystemExit(2)
+
+    from .agent_definitions import AgentDefinitionError, list_agent_definitions
+
+    try:
+        agents = list_agent_definitions()
+    except AgentDefinitionError as exc:
+        # Loader messages may contain values from a definition; show only the escaped path.
+        print(f"Invalid agent definition: {_escape_text(str(exc.path))}", file=sys.stderr)
+        raise SystemExit(1) from None
+
+    if "--json" in args:
+        payload = [{"name": agent.name, "description": agent.description} for agent in agents]
+        print(json.dumps(payload))
+    elif agents:
+        rows = [f"{agent.name}\t{_escape_text(agent.description)}" for agent in agents]
+        print("\n".join(rows))
+
+
 def main() -> None:
+    argv = sys.argv[1:]
+    if argv and argv[0] == "agent":
+        return _inspect_agents(argv[1:])
+
+    # A startup option may consume "agent" as its value (e.g. -p agent).
+    # Only the full command pair is unambiguously invalid after startup options.
+    if ("agent", "list") in pairwise(argv):
+        print("Cannot combine startup options with agent list", file=sys.stderr)
+        raise SystemExit(2)
+
     parser = build_parser()
     args = parser.parse_args()
 
