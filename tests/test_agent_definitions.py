@@ -226,6 +226,30 @@ def test_dangling_symlink_named_lookup(agents):
     assert "dangling" in str(error.value)
 
 
+def test_dangling_symlink_broken_sibling(agents):
+    agents.mkdir(parents=True)
+    (agents / "coder.toml").write_text(CODER)
+    broken = agents / "reviewer.toml"
+    broken.symlink_to(agents.parent / "missing.toml")
+    with pytest.raises(AgentDefinitionError) as error:
+        list_agent_definitions()
+    assert error.value.path == broken
+    assert error.value.field is None
+    assert "dangling" in str(error.value)
+    assert load_agent_definition("coder").name == "coder"
+
+
+def test_dangling_agents_symlink(agents):
+    agents.parent.mkdir(parents=True)
+    agents.symlink_to(agents.parent / "missing")
+    for operation in (list_agent_definitions, lambda: load_agent_definition("coder")):
+        with pytest.raises(AgentDefinitionError) as error:
+            operation()
+        assert error.value.path == agents
+        assert error.value.field is None
+        assert "dangling" in str(error.value)
+
+
 @pytest.mark.parametrize("stem", ["Coder", "bad stem", "déjà", "-lead", "a.b"])
 def test_invalid_discovered_stem(agents, stem):
     agents.mkdir(parents=True)
@@ -310,11 +334,10 @@ def test_fifo_rejected_before_open(agents, monkeypatch):
     fifo = agents / "pipe.toml"
     os.mkfifo(fifo)
     opened = []
-    original_open = Path.open
 
     def tracking_open(self, *args, **kwargs):
         opened.append(self)
-        return original_open(self, *args, **kwargs)
+        raise AssertionError("agent definition opened before regular-file check")
 
     monkeypatch.setattr(Path, "open", tracking_open)
     with pytest.raises(AgentDefinitionError, match="not a regular file"):
@@ -351,6 +374,20 @@ def test_malformed_toml_and_utf8(agents):
     assert utf8_error.value.field is None
 
 
+def test_deeply_nested_toml_broken_sibling(agents):
+    # tomllib raises RecursionError, not TOMLDecodeError, on deeply nested arrays.
+    agents.mkdir(parents=True)
+    (agents / "coder.toml").write_text(CODER)
+    broken = agents / "reviewer.toml"
+    broken.write_text("a=" + "[" * 100_000 + "]" * 100_000)
+    with pytest.raises(AgentDefinitionError) as error:
+        list_agent_definitions()
+    assert error.value.path == broken
+    assert error.value.field is None
+    assert "invalid TOML" in str(error.value)
+    assert load_agent_definition("coder").name == "coder"
+
+
 def test_missing_section_reports_section(agents):
     agents.mkdir(parents=True)
     (agents / "broken.toml").write_text('description = "x"\n')
@@ -360,7 +397,8 @@ def test_missing_section_reports_section(agents):
 
 
 @pytest.mark.parametrize(
-    ("injection", "field"), [('name = "x"', "name"), ('prompt = "inline"', "prompt")]
+    ("injection", "field"),
+    [('name = "x"', "name"), ('prompt = "inline"', "prompt"), ('name = "reviewer"', "name")],
 )
 def test_unknown_root_keys(agents, injection, field):
     agents.mkdir(parents=True)

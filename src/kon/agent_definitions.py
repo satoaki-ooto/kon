@@ -100,7 +100,7 @@ def _read_toml(path: Path) -> dict[str, Any]:
     try:
         with path.open("rb") as stream:
             return tomllib.load(stream)
-    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError, RecursionError) as exc:
         raise AgentDefinitionError(path, None, f"invalid TOML: {exc}") from None
     except OSError as exc:
         raise AgentDefinitionError(path, None, f"cannot read agent definition: {exc}") from exc
@@ -122,6 +122,8 @@ def _listed_entries(directory: Path) -> list[Path]:
     try:
         return list(directory.iterdir())
     except FileNotFoundError as exc:
+        if directory.is_symlink():
+            raise AgentDefinitionError(directory, None, "dangling symlink") from None
         raise FileNotFoundError(directory) from exc
     except OSError as exc:
         raise AgentDefinitionError(
@@ -147,13 +149,9 @@ def load_agent_definition(name: str) -> AgentDefinition:
 def list_agent_definitions() -> list[AgentDefinition]:
     directory = get_config_dir() / "agents"
     try:
-        entries = sorted(directory.iterdir(), key=lambda entry: entry.name)
+        entries = sorted(_listed_entries(directory), key=lambda entry: entry.name)
     except FileNotFoundError:
         return []
-    except OSError as exc:
-        raise AgentDefinitionError(
-            directory, None, f"cannot list agent definitions: {exc}"
-        ) from exc
     definitions = []
     for entry in entries:
         if entry.name.startswith(".") or not entry.name.endswith(_SUFFIX):
