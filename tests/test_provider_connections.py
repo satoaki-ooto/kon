@@ -227,8 +227,8 @@ def test_user_wide_roots_cwd_shadowing_and_rename(
         (user / f"azure-{suffix}.toml").write_text(
             _definition("azure-ai-foundry", endpoint), encoding="utf-8"
         )
-    (cwd / "azure-work.toml").write_text(CODEX, encoding="utf-8")
-    (cwd / "local.toml").write_text(CODEX, encoding="utf-8")
+    (cwd_providers / "azure-work.toml").write_text(CODEX, encoding="utf-8")
+    (cwd_providers / "local.toml").write_text(CODEX, encoding="utf-8")
     (user / "broken.toml").write_text(f'"{PARSER_MARKER}" = [', encoding="utf-8")
     monkeypatch.chdir(cwd)
 
