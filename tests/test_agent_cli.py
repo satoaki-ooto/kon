@@ -397,7 +397,8 @@ def test_get_text_output_encoding(agents, providers, offline_cli, io_encoding):
     (agents / "reviewer.toml").write_text(
         DEFINITION.format(description="Review café").replace(
             'file = "missing.md"', 'file = "指示.md"'
-        )
+        ),
+        encoding="utf-8",
     )
     prompt = {"cp1252": r"\u6307\u793a.md", "utf-8": "指示.md"}[io_encoding]
     result = offline_cli("agent", "get", "reviewer", io_encoding=io_encoding)
