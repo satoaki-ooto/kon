@@ -1,5 +1,8 @@
 import argparse
 import asyncio
+import json
+import sys
+from itertools import pairwise
 
 from kon import config
 
@@ -74,7 +77,38 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _inspect_agents(args: list[str]) -> None:
+    # Never include rejected arguments in diagnostics: they may contain credentials.
+    if args not in (["list"], ["list", "--json"]):
+        print("usage: kon agent list [--json]", file=sys.stderr)
+        raise SystemExit(2)
+
+    from .agent_definitions import AgentDefinitionError, list_agent_definitions
+
+    try:
+        agents = list_agent_definitions()
+    except AgentDefinitionError as exc:
+        # Validation messages may include values from the definition.
+        print(f"Invalid agent definition: {str(exc.path)!r}", file=sys.stderr)
+        raise SystemExit(1) from None
+
+    if "--json" in args:
+        print(json.dumps([{"name": a.name, "description": a.description} for a in agents]))
+    elif agents:
+        print("\n".join(f"{a.name}\t{a.description}" for a in agents))
+
+
 def main() -> None:
+    argv = sys.argv[1:]
+    if argv and argv[0] == "agent":
+        return _inspect_agents(argv[1:])
+
+    # A startup option may consume "agent" as its value (e.g. -p agent).
+    # Only the full command pair is unambiguously invalid after startup options.
+    if ("agent", "list") in pairwise(argv):
+        print("Cannot combine startup options with agent list", file=sys.stderr)
+        raise SystemExit(2)
+
     parser = build_parser()
     args = parser.parse_args()
 

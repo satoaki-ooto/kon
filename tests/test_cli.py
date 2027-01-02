@@ -56,3 +56,31 @@ def test_resume_flags_rejected_with_prompt(monkeypatch, flag):
     with pytest.raises(SystemExit) as exc:
         main()
     assert exc.value.code == 2
+
+
+@pytest.mark.parametrize(("args", "expected"), [(["-p", "agent"], "agent"), (["-p"], "piped")])
+def test_headless_dispatch(monkeypatch, args, expected):
+    from io import StringIO
+    from unittest.mock import AsyncMock
+
+    from kon.headless import resolve_prompt
+
+    run = AsyncMock(return_value=0)
+    monkeypatch.setattr("kon.headless.run_headless", run)
+    monkeypatch.setattr(sys, "argv", ["kon", *args])
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 0
+    assert run.await_args is not None
+    assert resolve_prompt(run.await_args.kwargs["prompt_arg"], stdin=StringIO("piped")) == expected
+
+
+def test_tui_dispatch(monkeypatch):
+    from unittest.mock import Mock
+
+    run = Mock()
+    monkeypatch.setattr("kon.ui.launch.run_tui", run)
+    monkeypatch.setattr(sys, "argv", ["kon"])
+    main()
+    run.assert_called_once()
+    assert run.call_args.args[0].prompt is None
