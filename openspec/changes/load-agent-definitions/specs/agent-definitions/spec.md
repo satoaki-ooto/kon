@@ -55,12 +55,17 @@ The loader SHALL validate a requested name before filesystem access and SHALL re
 
 ### Requirement: Validate declared fields without defaults
 
-The loader SHALL require a nonblank description, a provider identifier matching the name grammar, a nonblank model, a thinking level from `DEFAULT_THINKING_LEVELS`, a nonblank prompt file reference, a list of unique nonblank tool strings, and permission mode `prompt` or `auto`. It SHALL reject unknown keys and wrong types in every table. It SHALL preserve declared values without default substitution or prompt, provider, or tool resolution.
+The loader SHALL require a nonblank description, a nonblank provider name, a nonblank model, a thinking level from `DEFAULT_THINKING_LEVELS`, a nonblank prompt file reference, a list of unique nonblank tool strings, and permission mode `prompt` or `auto`. It SHALL reject unknown keys and wrong types in every table. It SHALL preserve declared values without default substitution or prompt, provider, or tool resolution.
 
 #### Scenario: Inspect a complete definition
 
 - **WHEN** a valid definition declares the fields used in the Phase 1 fixtures
 - **THEN** the result exposes the declared description, provider, model, thinking level, prompt reference, tools, and permission mode, preserving the prompt reference verbatim
+
+#### Scenario: Preserve a provider name as written
+
+- **WHEN** a valid definition declares `llm.provider = "Azure-Work"`
+- **THEN** the result exposes the provider name exactly as declared, without agent-grammar rejection
 
 #### Scenario: Declare zero tools
 

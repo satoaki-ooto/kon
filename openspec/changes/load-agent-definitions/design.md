@@ -35,7 +35,7 @@ Apply strict validation and forbid extra keys at every level with `ConfigDict(ex
 | Field | Shape |
 | --- | --- |
 | `description` | Nonblank string |
-| `llm.provider` | String matching the same identifier grammar as agent names |
+| `llm.provider` | Nonblank string preserved verbatim; name validation by #109 at lookup |
 | `llm.model` | Nonblank string, including deployment names with punctuation |
 | `llm.thinking_level` | Member of the existing `DEFAULT_THINKING_LEVELS` |
 | `system_prompt.file` | Nonblank string preserved verbatim |
@@ -44,7 +44,7 @@ Apply strict validation and forbid extra keys at every level with `ConfigDict(ex
 
 Reject extra fields including duplicate identity via `name` and inline prompt text via `prompt` or `system_prompt.content`. Use the existing permission type without using the shared settings model, whose defaults would fill in missing values.
 
-Coordinate the provider identifier grammar with #109. If #109 settles on a different grammar, whichever change merges second adopts #109’s rule. Defer provider lookup to 1.3 and connection-specific thinking-level validation to 1.3 or #104. Defer prompt path resolution, suffix and existence checks, and tool registry validation to #104.
+Preserve the declared provider name as a nonblank string verbatim; #109 validates the provider name at lookup. Defer provider lookup to 1.3 and connection-specific thinking-level validation to 1.3 or #104. Defer prompt path resolution, suffix and existence checks, and tool registry validation to #104.
 
 ### Work item boundary
 
