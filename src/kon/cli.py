@@ -99,16 +99,81 @@ def _escape_text(value: str) -> str:
     return "".join(escaped)
 
 
-def _inspect_agents(args: list[str]) -> None:
-    # Never include rejected arguments in diagnostics: they may contain credentials.
-    if args not in (["list"], ["list", "--json"]):
-        print("usage: kon agent list [--json]", file=sys.stderr)
-        raise SystemExit(2)
+def _escape_unencodable(text: str) -> str:
+    # A redirected stream may use a legacy codec that cannot represent every
+    # Unicode character; escape only those instead of aborting after both
+    # lookups succeeded. JSON is already ASCII-safe via json.dumps.
+    encoding = sys.stdout.encoding or "utf-8"
+    return text.encode(encoding, errors="backslashreplace").decode(encoding)
 
+
+def _get_agent(name: str, *, as_json: bool) -> str:
+    from .agent_definitions import InvalidAgentNameError, UnknownAgentError, load_agent_definition
+    from .provider_connections import ProviderConnectionError, load_provider_connection
+
+    try:
+        agent = load_agent_definition(name)
+        load_provider_connection(agent.llm.provider)
+    except InvalidAgentNameError:
+        print("Invalid agent name", file=sys.stderr)
+        raise SystemExit(1) from None
+    except UnknownAgentError:
+        # The name has already passed the identifier grammar before lookup.
+        print(f"Unknown agent: {_escape_text(name)}", file=sys.stderr)
+        raise SystemExit(1) from None
+    except ProviderConnectionError as exc:
+        # The loader diagnostic names only the user-chosen connection, never field values.
+        print(f"Invalid provider connection: {_escape_text(str(exc))}", file=sys.stderr)
+        raise SystemExit(1) from None
+
+    if as_json:
+        payload = {
+            "name": agent.name,
+            "description": agent.description,
+            "llm": {
+                "provider": agent.llm.provider,
+                "model": agent.llm.model,
+                "thinking_level": agent.llm.thinking_level,
+            },
+            "system_prompt": {"file": agent.system_prompt.file},
+            "tools": {"enabled": agent.tools.enabled},
+            "permissions": {"mode": agent.permissions.mode},
+        }
+        return json.dumps(payload)
+
+    return "\n".join(
+        [
+            f"name\t{_escape_text(agent.name)}",
+            f"description\t{_escape_text(agent.description)}",
+            f"llm.provider\t{_escape_text(agent.llm.provider)}",
+            f"llm.model\t{_escape_text(agent.llm.model)}",
+            f"llm.thinking_level\t{_escape_text(agent.llm.thinking_level)}",
+            f"system_prompt.file\t{_escape_text(agent.system_prompt.file)}",
+            f"tools.enabled\t{', '.join(_escape_text(tool) for tool in agent.tools.enabled)}",
+            f"permissions.mode\t{_escape_text(agent.permissions.mode)}",
+        ]
+    )
+
+
+def _inspect_agents(args: list[str]) -> None:
     from .agent_definitions import AgentDefinitionError, list_agent_definitions
 
     try:
-        agents = list_agent_definitions()
+        match args:
+            case ["get", name] | ["get", name, "--json"] | ["get", "--json", name] if (
+                not name.startswith("-")
+            ):
+                output = _get_agent(name, as_json="--json" in args)
+                print(output if "--json" in args else _escape_unencodable(output))
+                return
+            case ["list"] | ["list", "--json"]:
+                agents = list_agent_definitions()
+            case _:
+                # Never echo rejected arguments: they may contain credentials.
+                print(
+                    "usage: kon agent list [--json] | kon agent get NAME [--json]", file=sys.stderr
+                )
+                raise SystemExit(2)
     except AgentDefinitionError as exc:
         # Loader messages may contain values from a definition; show only the escaped path.
         print(f"Invalid agent definition: {_escape_text(str(exc.path))}", file=sys.stderr)
@@ -129,9 +194,10 @@ def main() -> None:
 
     # A startup option may consume "agent" as its value (e.g. -p agent).
     # Only the full command pair is unambiguously invalid after startup options.
-    if ("agent", "list") in pairwise(argv):
-        print("Cannot combine startup options with agent list", file=sys.stderr)
-        raise SystemExit(2)
+    for first, command in pairwise(argv):
+        if first == "agent" and command in ("list", "get"):
+            print(f"Cannot combine startup options with agent {command}", file=sys.stderr)
+            raise SystemExit(2)
 
     parser = build_parser()
     args = parser.parse_args()
